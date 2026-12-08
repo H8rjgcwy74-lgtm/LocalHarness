@@ -19,7 +19,7 @@ A single-window desktop application named **Local Harness**, using the bundled L
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-- **Fully automatic first launch**: Python 3.11+ is detected automatically; if missing, a standalone Python 3.12 is downloaded via the official `uv` (no admin rights, no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 6 system skills are installed. Internet access is needed only once; afterwards the app works offline.
+- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 6 system skills are installed. Internet access is needed only once; afterwards the app works offline.
 - **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
 - **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
 - `bootstrap.py --force` forces an environment rebuild.
