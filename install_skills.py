@@ -22,8 +22,10 @@ import sys
 import shutil
 from pathlib import Path
 
+import app_paths
+
 HERE = Path(__file__).resolve().parent
-SEED = HERE / "seed_skills"
+SEED = app_paths.resource("seed_skills")
 
 
 def list_skills() -> list[Path]:

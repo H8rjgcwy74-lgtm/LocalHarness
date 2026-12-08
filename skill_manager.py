@@ -18,8 +18,11 @@ from typing import Any
 
 from skills_catalog import discover_skills, parse_frontmatter
 
+import app_paths
+
 HERE = Path(__file__).resolve().parent
-SEED = HERE / "seed_skills"
+# 种子 skill 是只读资源，打包后从 bundle 读
+SEED = app_paths.resource("seed_skills")
 
 
 def _safe_name(name: str) -> str:

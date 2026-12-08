@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""
+build_app.py — 把 Local Harness 打包成【完全自包含】的 macOS .app
+
+与 make_app.py 的区别：
+  * make_app.py 只生成一个"外壳"，运行时仍依赖本文件夹的 .venv + Python
+    → 在受 TCC 保护的目录（桌面等）双击会被系统拦，因为 app 要读外部文件
+  * build_app.py 用 PyInstaller 把 Python 解释器 + 全部依赖 + 资源封进 app
+    → 双击时零外部依赖，不读程序文件夹任何东西，彻底避开 TCC 问题
+
+打包后：
+  * 资源（logo / seed_skills）随 bundle 走
+  * 数据（.env / 会话 / 审计 / 上传）写到用户数据目录
+    ~/Library/Application Support/Local Harness/（可用 LOCAL_HARNESS_HOME 覆盖）
+
+用法：
+    .venv/bin/python build_app.py            # 生成 dist/Local Harness.app
+    .venv/bin/python build_app.py --install  # 顺便拷到 ~/Applications
+
+前提：先在 .venv 装好 pyinstaller 和 requirements.txt 的全部依赖。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import shutil
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+APP_NAME = "Local Harness"
+BUILD = ROOT / "build"
+DIST = ROOT / "dist"
+SPEC = ROOT / "LocalHarness.spec"
+ASSETS = ROOT / "assets"
+SEED = ROOT / "seed_skills"
+
+# PyInstaller 入口：splash 先画启动画面，再加载 harness_gui
+ENTRY = ROOT / "splash.py"
+
+# 需要一起打进 bundle 的纯资源
+DATA_SPECS = [
+    (ASSETS, "assets"),
+    (SEED, "seed_skills"),
+]
+
+# 动态/隐式导入，PyInstaller 静态分析可能漏掉
+HIDDEN_IMPORTS = [
+    "tkinter", "tkinter.ttk", "tkinter.scrolledtext", "tkinter.filedialog",
+    "langchain", "langchain_core", "langchain_openai",
+    "langchain.agents", "langchain.agents.middleware",
+    "langgraph", "langgraph.checkpoint", "langgraph.prebuilt",
+    "openai", "httpx", "httpx2", "pydantic", "dotenv",
+    "markitdown", "magika", "onnxruntime",
+    "pdfminer", "pdfplumber", "pypdfium2", "mammoth", "markdownify",
+    "docx", "pptx", "openpyxl", "reportlab",
+    "PIL", "numpy", "imageio_ffmpeg", "lxml",
+    "minicpm_compat", "skills_catalog", "audit_log", "session_store",
+    "config_store", "file_bridge", "vision_bridge", "frame_sampler",
+    "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
+]
+
+
+def check_env():
+    try:
+        import PyInstaller  # noqa: F401
+    except Exception:
+        print("❌ 缺少 PyInstaller。请先运行：.venv/bin/pip install pyinstaller")
+        raise SystemExit(1)
+    py = ROOT / ".venv" / "bin" / "python"
+    if not py.exists():
+        print("❌ 缺少 .venv。请先运行 bootstrap.py 安装依赖。")
+        raise SystemExit(1)
+    if sys.platform != "darwin":
+        print("⚠️ 本脚本生成 macOS .app，当前不是 macOS。")
+    for src, _ in DATA_SPECS:
+        if not src.exists():
+            print(f"⚠️ 资源目录不存在：{src}")
+
+
+def build_spec() -> str:
+    datas = ",\n        ".join(
+        f"(r'{src}', '{dst}')" for src, dst in DATA_SPECS if src.exists()
+    )
+    hidden = ",\n        ".join(f"'{m}'" for m in HIDDEN_IMPORTS)
+    icns = ASSETS / "logo.icns"
+    icon_line = ("icon=r'" + str(icns) + "',") if icns.exists() else "icon=None,"
+    return f"""# -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+block_cipher = None
+
+datas = [
+        {datas},
+    ]
+datas += collect_data_files('markitdown')
+datas += collect_data_files('magika')
+datas += collect_data_files('imageio_ffmpeg')
+
+hiddenimports = [
+        {hidden},
+    ]
+hiddenimports += collect_submodules('langchain')
+hiddenimports += collect_submodules('langchain_core')
+hiddenimports += collect_submodules('langgraph')
+
+a = Analysis(
+    [r'{ENTRY}'],
+    pathex=[r'{ROOT}'],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={{}},
+    runtime_hooks=[],
+    excludes=['matplotlib', 'torch', 'tensorflow'],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+)
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='Local Harness',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='Local Harness',
+)
+# 注意：不在这里用 BUNDLE()。BUNDLE 会让 bootloader 按 Contents/Frameworks 布局找 dylib，
+# 我们改用纯 onedir（EXE+COLLECT），再在 build_app.py 里手动组装成 .app，
+# 保持可执行文件与 _internal 同级，避免路径错乱。
+"""
+
+
+PLIST_APP = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Local Harness</string>
+  <key>CFBundleDisplayName</key><string>Local Harness</string>
+  <key>CFBundleIdentifier</key><string>local.harness.desktop</string>
+  <key>CFBundleVersion</key><string>2.0</string>
+  <key>CFBundleShortVersionString</key><string>2.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>Local Harness</string>
+  <key>CFBundleIconFile</key><string>logo.icns</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+'''
+
+
+LAUNCHER_SH = '''#!/bin/bash
+# PyInstaller 的 bootloader 若发现自己位于 *.app/Contents/MacOS 会切换 bundle 模式，
+# 转去 Contents/Frameworks 找 dylib 而失败。因此把真正的 onedir 放在 Resources 下，
+# 这里只做一个薄转发，让 bootloader 看到的是普通路径。
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec "$DIR/../Resources/Local Harness/Local Harness" "$@"
+'''
+
+
+def assemble_app(onedir: Path, app: Path):
+    """
+    把 onedir 放进 Contents/Resources，Contents/MacOS 放薄转发脚本。
+    避免 PyInstaller bootloader 的 .app 检测导致路径错乱。
+    """
+    macos = app / "Contents" / "MacOS"
+    resources = app / "Contents" / "Resources"
+    macos.mkdir(parents=True, exist_ok=True)
+    resources.mkdir(parents=True, exist_ok=True)
+    # onedir（exe + _internal 同级）整体放 Resources/Local Harness/
+    shutil.copytree(onedir, resources / APP_NAME, dirs_exist_ok=True)
+    # Contents/MacOS 放转发脚本（名字与 CFBundleExecutable 一致）
+    launcher = macos / APP_NAME
+    launcher.write_text(LAUNCHER_SH, encoding="utf-8")
+    launcher.chmod(0o755)
+    (app / "Contents" / "Info.plist").write_text(PLIST_APP, encoding="utf-8")
+    icns = ASSETS / "logo.icns"
+    if icns.exists():
+        shutil.copy2(icns, resources / "logo.icns")
+
+
+def main():
+    check_env()
+    print("== 打包自包含 Local Harness.app（PyInstaller onedir）==")
+    print(f"入口: {ENTRY}")
+
+    # 每次用一个全新的输出目录，避免 PyInstaller 删旧目录触发批量删除保护
+    import time
+    tag = time.strftime("%H%M%S")
+    out_dir = DIST / f"build-{tag}"
+    work_dir = BUILD / f"build-{tag}"
+    onedir = out_dir / APP_NAME
+
+    SPEC.write_text(build_spec(), encoding="utf-8")
+    print(f"已生成 spec: {SPEC.name}")
+    print(f"输出目录: {out_dir}")
+
+    # PyInstaller 缓存重定向到工作区，避开 TCC 锁住的 ~/Library/Application Support
+    cache = ROOT / ".pyi_cache"
+    if not cache.exists():
+        cache.mkdir(exist_ok=True)
+    env = dict(os.environ)
+    env["PYINSTALLER_CONFIG_DIR"] = str(cache)
+
+    pyinstaller = ROOT / ".venv" / "bin" / "pyinstaller"
+    cmd = [str(pyinstaller), "--noconfirm",
+           "--distpath", str(out_dir), "--workpath", str(work_dir), str(SPEC)]
+    print("运行:", " ".join(cmd))
+    ret = subprocess.call(cmd, cwd=str(ROOT), env=env)
+    if ret != 0:
+        print(f"❌ PyInstaller 失败（rc={ret}）")
+        return ret
+    if not onedir.exists():
+        print(f"❌ 未生成 onedir: {onedir}")
+        return 1
+
+    # 组装成 .app：输出到 dist 根目录
+    app = DIST / (APP_NAME + ".app")
+    if app.exists():
+        # 已存在则换名，避免删除保护
+        app = DIST / f"{APP_NAME} {tag}.app"
+    assemble_app(onedir, app)
+
+    print(f"\n✅ 打包完成: {app}")
+    size = sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
+    print(f"   体积: {size / 1024 / 1024:.0f} MB")
+    inner_py = list(app.rglob("libpython*"))
+    print(f"   内含 Python 运行时: {'是' if inner_py else '否'}")
+
+    if "--install" in sys.argv:
+        dst = Path.home() / "Applications" / app.name
+        if not dst.exists():
+            shutil.copytree(app, dst)
+            print(f"   已安装到 {dst}")
+
+    print(f"\n双击 {app} 即可，无需 .venv / 无需系统 Python。")
+    print("数据写在 ~/Library/Application Support/Local Harness/。")
+    # 把最终 app 路径写到文件，便于脚本读取
+    (DIST / "latest_app_path.txt").write_text(str(app), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

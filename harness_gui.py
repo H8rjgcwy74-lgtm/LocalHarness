@@ -40,7 +40,8 @@ TEXT = "#1E2D3D"
 MUTED = "#7B8CA0"
 LINE = "#E2EAF3"
 
-ASSETS = Path(__file__).resolve().parent / "assets"
+import app_paths
+ASSETS = app_paths.resource("assets")
 
 
 def _short(sid: str | None) -> str:
@@ -1221,6 +1222,19 @@ def main(splash=None):
     ap.add_argument("--base-url", default=None)
     ap.add_argument("--env", default=None)
     args = ap.parse_args()
+
+    # 打包后默认 env 指向用户数据目录；显式 --env 仍优先
+    if args.env is None:
+        args.env = str(config_store.env_path())
+        # 确保文件存在（空文件），i18n/配置读写才有落点
+        ep = Path(args.env)
+        if not ep.exists():
+            try:
+                ep.parent.mkdir(parents=True, exist_ok=True)
+                ep.write_text("", encoding="utf-8")
+                ep.chmod(0o600)
+            except Exception:
+                pass
 
     ws = init_workspace(args.workspace)
     for sub in SUBDIRS:

@@ -27,8 +27,37 @@
 
 ## 2. 像应用程序一样启动（Logo + 名称 Local Harness）
 
-不打包整个 Python 运行时（体积达数百 MB，且需为每个平台分别构建），而是生成一个**原生应用外壳**指向本文件夹的
-`.venv + harness_gui.py`。代码、数据、skill 仍随文件夹走。
+有两种方式，推荐 **A（自包含 app）**：
+
+### A. 自包含 app（推荐，macOS）
+
+把 Python 解释器、全部依赖、代码和资源**全部封进一个 `.app`**。双击时零外部依赖——不需要 `.venv`、不需要系统 Python、不读程序文件夹任何东西。这样 app 可以放在任意位置（包括受系统隐私保护的桌面），随便拖动都不影响。
+
+**自己构建**（需先装好依赖和 PyInstaller）：
+
+```bash
+.venv/bin/pip install pyinstaller
+.venv/bin/python build_app.py
+```
+
+产物在 `dist/Local Harness.app`（约 250 MB，含 Python 运行时）。`build_app.py --install` 会顺便装到 `~/Applications`。
+
+**数据放哪里**：与 app 位置无关，统一在用户数据目录（不会丢、不散落）：
+
+```
+~/Library/Application Support/Local Harness/
+├── .env                    # API key / 模型配置（0600 权限）
+└── data/                   # 会话 / 审计 / 上传 / skill / 缓存
+```
+
+可用环境变量 `LOCAL_HARNESS_HOME` 改写数据位置（一般无需）。换机器时把这个目录拷过去即完整迁移。
+
+- 构建脚本：`build_app.py`（PyInstaller，含 macOS 特定的 bundle 布局处理）。
+- 体积约 250 MB 是自包含的代价；介意体积可用下面的轻量外壳方案。
+
+### B. 轻量应用外壳（默认，跨平台）
+
+不打包 Python 运行时（体积仅数 MB），生成一个**应用外壳**指向本文件夹的 `.venv + harness_gui.py`。代码、数据、skill 随文件夹走。
 
 | 系统 | 生成方式（双击优先） | 应用入口 | 图标 |
 |---|---|---|---|
@@ -36,12 +65,13 @@
 | Windows | 双击 `make_app.bat` | `Local Harness.lnk`（可固定到任务栏/开始菜单） | `assets/logo.ico` |
 | Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo.png` |
 
-- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本，无需命令行操作。`start.command/.bat/sh` 首次启动时会自动调用它生成外壳（不装到系统目录），所以你双击启动器一次之后，就可以一直双击应用启动了。
-- 加 `--install`（双击包装已带）会尝试安装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
-- Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上双击包装脚本**现场生成**（路径需写本机绝对路径）。
-- ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**。整个文件夹移动位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。
-- 首次双击应用若需安装依赖，会发系统通知说明正在安装；安装可能需要几分钟。若启动失败会弹出提示，具体原因写在文件夹里的 `launcher_error.log`（通常是网络问题，联网后重试即可）。
-- GUI 使用 Python 自带的 tkinter：macOS/Windows 一般直接可用；少数 Linux 发行版需先安装系统包 `python3-tk`（系统级包，bootstrap 不会代为安装）。
+- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本。`start.command/.bat/sh` 首次启动会自动调用它生成外壳，所以双击启动器一次后即可一直双击应用启动。
+- 加 `--install` 会尝试装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
+- Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上现场生成（路径写本机绝对路径）。
+- ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**；整个文件夹挪位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。
+- ⚠️ macOS 上若文件夹位于系统隐私保护的目录（如桌面），Finder 双击的外壳可能被 TCC 拦截读不到 `.venv`——这种情况请用方案 A 的自包含 app，或把文件夹放到主目录等非保护位置。
+- 首次双击应用若需装依赖，会发系统通知；失败会弹窗提示，原因写在文件夹里的 `launcher_error.log`（多为网络问题，联网重试即可）。
+- GUI 用 Python 自带 tkinter：macOS/Windows 一般可用；少数 Linux 发行版需装系统包 `python3-tk`（bootstrap 不代为安装）。
 
 ## 3. 界面导览
 
@@ -108,6 +138,7 @@
 - **`.venv/` 不入库、不跨平台**：里面是本机编译的二进制，Mac/Linux/Windows 不能互用；新机器会自动按 `requirements.txt` 重建。
 - **`.gitignore` 排除**：`.env`（key）、`.venv/`、`.tools/`、`data/workspace/`（上传与产物）、`data/skills/`（运行时 skill 目录，含用户自行导入的 skill）、`data/audit/`、`data/sessions/`、`SKILL_AUDIT.md`、缓存、`.DS_Store`、本机生成的 `.app/.lnk/.desktop`。
 - 想用别的工作区位置可显式 `--workspace /path/to/other`（默认脚本同级 `data/`）。
+- **自包含 app（方案 A）的数据在 `~/Library/Application Support/Local Harness/`**，与 app 位置无关；换机器只需拷这个目录，app 本身可随便放/随便拖。
 - 依赖清单是标准的 **`requirements.txt`**。
 
 ---

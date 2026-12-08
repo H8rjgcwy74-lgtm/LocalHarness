@@ -42,3 +42,9 @@ launcher_error.log
 # - .env 含 API key，必须用户自己填，绝不入库。
 # - 系统 skill 从 seed_skills/ 随仓库分发，首次启动自动装到 data/skills/；
 #   data/skills/ 是运行时生成目录（含用户自行导入的 skill），不入库；SKILL_AUDIT.md 同理。
+
+# PyInstaller 打包缓存与产物（本机生成，不入库）
+.pyi_cache/
+build/
+dist/
+LocalHarness.spec
