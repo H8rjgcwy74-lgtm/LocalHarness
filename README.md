@@ -5,6 +5,8 @@
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
+**English documentation**: [README_EN.md](README_EN.md)
+
 ---
 
 # 使用指南
@@ -45,6 +47,7 @@
 
 - **侧栏**：Logo + "Local Harness" 标识；会话列表（点选切换、双击改名）；新建 / 删除 / 清空 / 改名；本地 / 云模型状态卡片；底部「纯本地化运行·安全日志审计」。
 - **顶栏**：当前会话标题 + 右上角「仅本地运行」青色徽标。
+- **界面语言**：侧栏左下角「Language」按钮一键切换**中文 / English**，即时生效、无需重启；选择写入 `.env` 的 `HARNESS_LANG`，下次启动保持。启动画面也跟随该语言。
 - 视觉：白底圆角 Logo；分段圆角 tab（选中白底深蓝字）；对话按角色着色；空会话居中 Logo 欢迎页；日志按类型彩色徽标。
 
 ## 4. 会话管理
@@ -64,6 +67,7 @@
 - 保存到脚本同级的 `.env`（Unix 权限 0600，已 gitignore），**`.env` 绝不入库**
 - 云三项留空 → `ask_cloud` 自动禁用，其余照常本地运行
 - 也可不使用 GUI：复制 `.env.example` 为 `.env` 手动修改；`--model` / `--base-url` 可临时覆盖配置
+- `HARNESS_LANG=zh|en` 设置界面语言（也可在侧栏按钮切换）
 - 本地模型默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`（需本地模型服务在该地址提供 OpenAI 兼容接口）。也支持 Ollama / LM Studio 等任意 OpenAI 兼容端点，修改 URL + model 即可。
 
 ## 6. 文件与产物（「对话」tab 输入框上方）

@@ -26,6 +26,8 @@ from harness_core import (
 import config_store
 import skill_manager
 import file_bridge
+import i18n
+from i18n import t
 
 NAVY = "#122A47"
 NAVY_DEEP = "#0C1E33"
@@ -158,27 +160,34 @@ class RoundWidget(tk.Canvas):
                         fg=NAVY_DEEP if enabled else "#F2F6FA")
 
 
-EVENT_LABELS = {
-    "session.create": "新建会话", "session.switch": "切换会话",
-    "session.delete": "删除会话", "session.clear": "清空会话",
-    "session.rename": "重命名会话", "session.title_error": "标题生成失败",
-    "message.user": "用户消息", "message.assistant": "助手回复",
-    "tool.call": "调用工具", "tool.result": "工具结果", "tool.error": "工具错误",
-    "chat.error": "对话错误", "warning": "警告",
-    "file.upload": "上传文件", "file.save_as": "另存产物",
+# 日志分类：颜色（名称走 i18n，按当前语言动态取）
+LOG_CATEGORY_COLORS = {
+    "session": ("#1B6FA8", "#E7F2FB"),
+    "message": ("#158C83", "#E3F6F3"),
+    "tool":    ("#A86414", "#FDF1E0"),
+    "cloud":   ("#1B6FA8", "#E7F2FB"),
+    "config":  ("#7B4FA8", "#F1E9F8"),
+    "skill":   ("#7B4FA8", "#F1E9F8"),
+    "file":    ("#158C83", "#E3F6F3"),
+    "warn":    ("#C0392B", "#FDECEA"),
 }
 
-# 日志分类：名称 / 前景色 / 背景色（用于事件徽标）
-LOG_CATEGORIES = {
-    "session": ("会话", "#1B6FA8", "#E7F2FB"),
-    "message": ("消息", "#158C83", "#E3F6F3"),
-    "tool":    ("工具", "#A86414", "#FDF1E0"),
-    "cloud":   ("云请求", "#1B6FA8", "#E7F2FB"),
-    "config":  ("配置", "#7B4FA8", "#F1E9F8"),
-    "skill":   ("技能", "#7B4FA8", "#F1E9F8"),
-    "file":    ("文件", "#158C83", "#E3F6F3"),
-    "warn":    ("警告", "#C0392B", "#FDECEA"),
-}
+
+def log_category_name(key: str) -> str:
+    return t("cat." + key)
+
+
+def event_label(ev: str) -> str:
+    key = "ev." + ev
+    if key in i18n.TEXT:
+        return t(key)
+    if ev.startswith("cloud."):
+        return t("ev.cloud", name=ev.split(".", 1)[1])
+    if ev.startswith("config."):
+        return t("ev.config", name=ev.split(".", 1)[1])
+    if ev.startswith("skill."):
+        return t("ev.skill", name=ev.split(".", 1)[1])
+    return ev
 
 
 def _log_category(e: dict) -> str:
@@ -205,7 +214,7 @@ def _log_category(e: dict) -> str:
 def _audit_value(v) -> str:
     if isinstance(v, dict):
         if "sha256" in v and "len" in v:
-            return f"摘要 {v['len']} 字符"
+            return t("digest", n=v["len"])
         return "，".join(f"{k}={_audit_value(x)}" for k, x in v.items())
     if isinstance(v, list):
         return "、".join(_audit_value(x) for x in v[:6])
@@ -214,33 +223,19 @@ def _audit_value(v) -> str:
 
 
 def _format_audit(e: dict) -> str:
-    ev = str(e.get("event", ""))
-    label = EVENT_LABELS.get(ev)
-    if not label:
-        if ev.startswith("cloud."):
-            label = "云请求 " + ev.split(".", 1)[1]
-        elif ev.startswith("config."):
-            label = "配置更新 " + ev.split(".", 1)[1]
-        elif ev.startswith("skill."):
-            label = "技能 " + ev.split(".", 1)[1]
-        else:
-            label = ev
-    return label + (" · " + _audit_parts(e) if _audit_parts(e) else "")
+    label = event_label(str(e.get("event", "")))
+    parts = _audit_parts(e)
+    return label + (" · " + parts if parts else "")
 
 
 def _audit_parts(e: dict) -> str:
     """只要详情部分（不含事件名），用于徽标+详情分离的日志渲染。"""
-    keys = {"tool": "工具", "args": "参数", "ms": "耗时", "ok": "结果",
-            "error": "错误", "query": "查询", "title": "标题", "name": "名称",
-            "base_url": "地址", "model": "模型", "count": "数量",
-            "trusted": "可信", "changed": "变更", "len": "长度",
-            "level": "级别", "message": "消息", "path": "路径",
-            "bytes": "大小", "dest": "目标", "restored": "恢复", "source": "来源"}
     parts = []
     for k, v in (e.get("data") or {}).items():
         if k == "sha256":
             continue
-        parts.append(f"{keys.get(k, k)}={_audit_value(v)}")
+        label = t("k." + k) if ("k." + k) in i18n.TEXT else k
+        parts.append(f"{label}={_audit_value(v)}")
     return " · ".join(parts)
 
 
@@ -257,16 +252,29 @@ class HarnessGUI:
         self._pending_action = None
         self._toast_seq = 0
         self.current_tab = "chat"
+        # 语言：从 .env / 环境载入（在任何 t() 调用之前）
+        i18n.load_from_env(self.env_path)
 
         self.logo = tk.PhotoImage(file=str(ASSETS / "logo.png"))
         self.logo_side = tk.PhotoImage(file=str(ASSETS / "logo_side_round.png"))
         self.icon = tk.PhotoImage(file=str(ASSETS / "logo_icon.png"))
         root.iconphoto(True, self.icon)
-        root.title("Local Harness — 本地运行 · 私密工作区")
+        root.title(t("app.title"))
         root.geometry("1320x820")
         root.minsize(1100, 700)
 
         self._setup_style()
+        self._build_ui()
+        root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+
+    def _build_ui(self):
+        """构建整套界面；语言切换时销毁旧控件后调用本方法重建。"""
+        root = self.root
+        # 销毁旧 UI（root 的直接子控件），PhotoImage 引用保留在 self 上
+        for w in list(root.winfo_children()):
+            w.destroy()
+        root.title(t("app.title"))
+
         main = ttk.Frame(root, style="Main.TFrame")
         main.pack(fill="both", expand=True)
 
@@ -286,7 +294,17 @@ class HarnessGUI:
         self._refresh_skills()
         self._load_settings()
         self._update_model_status()
-        root.after(100, self._poll)
+        self._show_tab(getattr(self, "current_tab", "chat"))
+
+    def _switch_language(self):
+        """切换中文/英文，写回 .env 并即时重建界面。"""
+        if self._busy_guard():
+            return
+        new = "en" if i18n.current() == "zh" else "zh"
+        i18n.set_lang(new, self.env_path, persist=True)
+        self._build_ui()
+        # 重建后 toast_lbl 是新的，提示切换结果
+        self._toast(t("toast.lang"))
 
     def _setup_style(self):
         s = ttk.Style(self.root)
@@ -335,14 +353,14 @@ class HarnessGUI:
         txt.pack(side="left", padx=(12, 0))
         tk.Label(txt, text="Local Harness", bg=NAVY, fg="white",
                  font=("PingFang SC", 16, "bold")).pack(anchor="w")
-        tk.Label(txt, text="本地运行 · 私密工作区", bg=NAVY, fg="#9FB3C8",
+        tk.Label(txt, text=t("brand.sub"), bg=NAVY, fg="#9FB3C8",
                  font=("PingFang SC", 9)).pack(anchor="w", pady=(3, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
 
         head = tk.Frame(side, bg=NAVY)
         head.pack(side="top", fill="x", padx=20)
-        tk.Label(head, text="会 话", bg=NAVY, fg=CYAN,
+        tk.Label(head, text=t("sessions"), bg=NAVY, fg=CYAN,
                  font=("PingFang SC", 10, "bold")).pack(side="left")
         self.session_count = tk.Label(head, text="", bg=NAVY, fg="#7E94AC",
                                       font=("PingFang SC", 9))
@@ -358,8 +376,8 @@ class HarnessGUI:
 
         sb = tk.Frame(side, bg=NAVY)
         sb.pack(side="top", fill="x", padx=14)
-        for label, cmd in (("新建", self._new_session), ("删除", self._delete_session),
-                           ("清空", self._clear), ("改名", self._start_rename)):
+        for label, cmd in ((t("new"), self._new_session), (t("delete"), self._delete_session),
+                           (t("clear"), self._clear), (t("rename"), self._start_rename)):
             self._btn(sb, label, cmd, kind="side", parent_bg=NAVY,
                       radius=10, padx=8, pady=6).pack(side="left", padx=3)
 
@@ -375,7 +393,7 @@ class HarnessGUI:
         self.rename_bar.pack_forget()
 
         tk.Frame(side, bg=CYAN, height=1).pack(side="top", fill="x", padx=20, pady=18)
-        tk.Label(side, text="模 型", bg=NAVY, fg=CYAN,
+        tk.Label(side, text=t("models"), bg=NAVY, fg=CYAN,
                  font=("PingFang SC", 10, "bold")).pack(side="top", anchor="w", padx=20)
         self.local_status = RoundWidget(
             side, "", fill=NAVY_LIGHT, fg="#DCE9F5", parent_bg=NAVY,
@@ -385,26 +403,36 @@ class HarnessGUI:
             side, "", fill=NAVY_LIGHT, fg="#DCE9F5", parent_bg=NAVY,
             radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
         self.cloud_status.pack(side="top", fill="x", padx=14, pady=6)
-        tk.Label(side, text="纯本地化运行·安全日志审计",
+        # 语言切换：中文 / English，即时重建界面（写在 .env 里，重启保持）
+        lang_row = tk.Frame(side, bg=NAVY)
+        lang_row.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
+        tk.Label(lang_row, text=t("language") + ":", bg=NAVY, fg="#7E94AC",
+                 font=("PingFang SC", 9)).pack(side="left", padx=(6, 8))
+        lang_text = "EN" if i18n.current() == "zh" else "中文"
+        self._btn(lang_row, lang_text, self._switch_language, kind="side",
+                  parent_bg=NAVY, radius=9, padx=10, pady=5,
+                  font=("PingFang SC", 9, "bold")).pack(side="left")
+
+        tk.Label(side, text=t("sidebar.footer"),
                  bg=NAVY, fg="#7E94AC", font=("PingFang SC", 9),
-                 justify="left").pack(side="bottom", anchor="w", padx=20, pady=20)
+                 justify="left").pack(side="bottom", anchor="w", padx=20, pady=(20, 20))
 
     # ---------------- 主区 ----------------
     def _build_area(self, area: ttk.Frame):
         header = tk.Frame(area, bg=CARD)
         header.pack(side="top", fill="x", padx=18, pady=(14, 0))
-        self.header_session = tk.Label(header, text="工作区", bg=CARD, fg=NAVY,
+        self.header_session = tk.Label(header, text=t("workspace"), bg=CARD, fg=NAVY,
                                        font=("PingFang SC", 15, "bold"))
         self.header_session.pack(side="left", padx=18, pady=12)
-        RoundWidget(header, "●  仅本地运行", fill="#E3F6F3", fg=CYAN_DARK,
+        RoundWidget(header, t("local.only"), fill="#E3F6F3", fg=CYAN_DARK,
                     parent_bg=CARD, radius=12, padx=14, pady=7,
                     font=("PingFang SC", 9, "bold")).pack(side="right", padx=18)
 
         tabbar = tk.Frame(area, bg=BG)
         tabbar.pack(side="top", fill="x", padx=18, pady=(12, 0))
         self.tab_buttons: dict[str, ttk.Button] = {}
-        for key, label in (("chat", "对 话"), ("skills", "技 能"),
-                           ("settings", "设 置"), ("audit", "日 志")):
+        for key, label in (("chat", t("tab.chat")), ("skills", t("tab.skills")),
+                           ("settings", t("tab.settings")), ("audit", t("tab.logs"))):
             btn = ttk.Button(tabbar, text=label, style="Tab.TButton",
                              command=lambda k=key: self._show_tab(k))
             btn.pack(side="left", padx=(0, 4))
@@ -426,9 +454,9 @@ class HarnessGUI:
         self.confirm_bar = tk.Frame(area, bg=CARD)
         self.confirm_lbl = ttk.Label(self.confirm_bar, text="", style="Field.TLabel")
         self.confirm_lbl.pack(side="left", padx=14, pady=8)
-        self._btn(self.confirm_bar, "取消", self._hide_confirm, parent_bg=CARD).pack(
+        self._btn(self.confirm_bar, t("cancel"), self._hide_confirm, parent_bg=CARD).pack(
             side="right", padx=(4, 14), pady=6)
-        self._btn(self.confirm_bar, "确认", self._confirm_yes, kind="accent",
+        self._btn(self.confirm_bar, t("confirm"), self._confirm_yes, kind="accent",
                   parent_bg=CARD, radius=10).pack(side="right", padx=4, pady=6)
         self.confirm_bar.pack_forget()
 
@@ -452,7 +480,7 @@ class HarnessGUI:
         tk.Label(self.welcome, image=self.logo, bg=CARD).pack(pady=(60, 14))
         tk.Label(self.welcome, text="Local Harness", bg=CARD, fg=NAVY,
                  font=("PingFang SC", 22, "bold")).pack()
-        tk.Label(self.welcome, text="本地运行 · 私密工作区", bg=CARD, fg=CYAN_DARK,
+        tk.Label(self.welcome, text=t("welcome.sub"), bg=CARD, fg=CYAN_DARK,
                  font=("PingFang SC", 12)).pack(pady=(6, 0))
 
         self.chat_wrap = tk.Frame(card, bg=CARD)
@@ -475,13 +503,13 @@ class HarnessGUI:
         inp.pack(side="bottom", fill="x")
         tools = tk.Frame(inp, bg=CARD)
         tools.pack(side="top", fill="x", padx=(8, 12), pady=(4, 0))
-        self._btn(tools, "＋ 上传文件", self._upload_files, parent_bg=CARD,
+        self._btn(tools, t("upload"), self._upload_files, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
                   font=("PingFang SC", 9)).pack(side="left", padx=(0, 4))
-        self._btn(tools, "产物另存为", self._save_artifact, parent_bg=CARD,
+        self._btn(tools, t("save.as"), self._save_artifact, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
                   font=("PingFang SC", 9)).pack(side="left", padx=4)
-        tk.Label(tools, text="（图片直接看；大视频自动抽帧；纯文本模型按路径处理）",
+        tk.Label(tools, text=t("media.hint"),
                  bg=CARD, fg=MUTED, font=("PingFang SC", 8)).pack(side="left", padx=8)
         self.entry = tk.Text(inp, height=3, wrap="word", font=("PingFang SC", 12),
                              bg=CARD, fg=TEXT, insertbackground=NAVY,
@@ -490,7 +518,7 @@ class HarnessGUI:
         self.entry.bind("<Return>", self._on_return)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
-        self.send_btn = self._btn(inp, "发 送", self._send, kind="accent",
+        self.send_btn = self._btn(inp, t("send"), self._send, kind="accent",
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
                                   font=("PingFang SC", 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
@@ -503,10 +531,10 @@ class HarnessGUI:
     def _build_skills_tab(self, tab: tk.Frame):
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(bar, text="技能管理", bg=CARD, fg=NAVY,
+        tk.Label(bar, text=t("skills.title"), bg=CARD, fg=NAVY,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
-        for label, cmd in (("导入技能…", self._skill_import), ("切换可信", self._skill_trust),
-                           ("删除", self._skill_delete), ("打开目录", self._skill_open_dir)):
+        for label, cmd in ((t("skill.import"), self._skill_import), (t("skill.trust"), self._skill_trust),
+                           (t("delete"), self._skill_delete), (t("skill.open_dir"), self._skill_open_dir)):
             self._btn(bar, label, cmd, parent_bg=CARD, radius=10, padx=12).pack(
                 side="right", padx=3, pady=8)
 
@@ -518,9 +546,9 @@ class HarnessGUI:
         pane.add(bottom)
         self.skill_tree = ttk.Treeview(
             top, columns=("name", "author", "desc", "trust", "dir"), show="headings", height=10)
-        for col, text, width in (("name", "名称", 150), ("author", "作者", 130),
-                                 ("desc", "描述", 330), ("trust", "信任", 80),
-                                 ("dir", "目录", 130)):
+        for col, text, width in (("name", t("col.name"), 150), ("author", t("col.author"), 130),
+                                 ("desc", t("col.desc"), 330), ("trust", t("col.trust"), 80),
+                                 ("dir", t("col.dir"), 130)):
             self.skill_tree.heading(col, text=text)
             self.skill_tree.column(col, width=width, anchor="w")
         self.skill_tree.pack(side="left", fill="both", expand=True, padx=10, pady=10)
@@ -530,7 +558,7 @@ class HarnessGUI:
         self.skill_tree.tag_configure("odd", background="#F8FBFD")
         self.skill_tree.tag_configure("even", background=CARD)
         self.skill_tree.bind("<<TreeviewSelect>>", self._skill_selected)
-        tk.Label(bottom, text="SKILL.md 预览", bg=CARD, fg=MUTED,
+        tk.Label(bottom, text=t("skill.preview"), bg=CARD, fg=MUTED,
                  font=("PingFang SC", 10)).pack(side="top", anchor="w", padx=14, pady=(8, 2))
         self.skill_view = scrolledtext.ScrolledText(
             bottom, wrap="word", font=("Menlo", 10), bg=CARD, fg=TEXT,
@@ -542,7 +570,7 @@ class HarnessGUI:
     def _build_settings_tab(self, tab: tk.Frame):
         top = tk.Frame(tab, bg=CARD)
         top.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(top, text="模型设置", bg=CARD, fg=NAVY,
+        tk.Label(top, text=t("settings.title"), bg=CARD, fg=NAVY,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
         canvas = tk.Canvas(tab, bg=BG, highlightthickness=0)
         canvas.pack(side="left", fill="both", expand=True)
@@ -581,25 +609,25 @@ class HarnessGUI:
             self.setting_entries[key] = ent
             r += 1
 
-        section("本地模型")
-        field("Base URL", "LOCAL_BASE_URL")
-        field("Model", "LOCAL_MODEL")
-        field("API key", "LOCAL_API_KEY", secret=True)
-        field("Temperature", "LOCAL_TEMPERATURE")
-        field("Max tokens", "LOCAL_MAX_TOKENS")
-        field("Timeout（秒）", "LOCAL_TIMEOUT")
-        section("云模型（仅用于搜索功能）")
-        field("Base URL", "DATA_BASE_URL")
-        field("Model", "DATA_MODEL")
-        field("API key", "DASHSCOPE_API_KEY", secret=True)
+        section(t("section.local"))
+        field(t("field.base_url"), "LOCAL_BASE_URL")
+        field(t("field.model"), "LOCAL_MODEL")
+        field(t("field.api_key"), "LOCAL_API_KEY", secret=True)
+        field(t("field.temperature"), "LOCAL_TEMPERATURE")
+        field(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
+        field(t("field.timeout"), "LOCAL_TIMEOUT")
+        section(t("section.cloud"))
+        field(t("field.base_url"), "DATA_BASE_URL")
+        field(t("field.model"), "DATA_MODEL")
+        field(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
         show = tk.BooleanVar(value=False)
         def toggle():
             for k in ("LOCAL_API_KEY", "DASHSCOPE_API_KEY"):
                 self.setting_entries[k].configure(show="" if show.get() else "*")
-        ttk.Checkbutton(card, text="显示 API key", variable=show,
+        ttk.Checkbutton(card, text=t("show.key"), variable=show,
                         command=toggle).grid(row=r, column=0, sticky="w", padx=20, pady=8)
         r += 1
-        self._btn(card, "保存并应用", self._save_settings, kind="accent",
+        self._btn(card, t("save.apply"), self._save_settings, kind="accent",
                   parent_bg=CARD, radius=11, padx=20, pady=9,
                   font=("PingFang SC", 11, "bold")).grid(
             row=r, column=0, columnspan=2, sticky="e", padx=20, pady=(4, 18))
@@ -609,25 +637,26 @@ class HarnessGUI:
     def _build_audit_tab(self, tab: tk.Frame):
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(bar, text="日 志", bg=CARD, fg=NAVY,
+        tk.Label(bar, text=t("logs.title"), bg=CARD, fg=NAVY,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
         self.chain_lbl = RoundWidget(bar, "", fill="#E3F6F3", fg=CYAN_DARK,
                                      parent_bg=CARD, radius=12, padx=12, pady=7,
                                      font=("PingFang SC", 9, "bold"))
         self.chain_lbl.pack(side="left", padx=10)
-        self._btn(bar, "刷新", self._render_audit, parent_bg=CARD,
+        self._btn(bar, t("refresh"), self._render_audit, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=(4, 12), pady=8)
-        self._btn(bar, "导出", self._export_log, parent_bg=CARD,
+        self._btn(bar, t("export"), self._export_log, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=4, pady=8)
 
         # 分类过滤条
         filt = tk.Frame(tab, bg=CARD)
         filt.pack(side="top", fill="x", padx=14)
-        tk.Label(filt, text="筛选", bg=CARD, fg=MUTED,
+        tk.Label(filt, text=t("filter"), bg=CARD, fg=MUTED,
                  font=("PingFang SC", 9)).pack(side="left", padx=(0, 8))
         self.log_filter = "all"
         self.log_filter_btns: dict[str, RoundWidget] = {}
-        for key, (name, _, _) in (("all", ("全部", "", "")), *LOG_CATEGORIES.items()):
+        for key in ("all", *LOG_CATEGORY_COLORS):
+            name = t("all") if key == "all" else log_category_name(key)
             self.log_filter_btns[key] = self._btn(
                 filt, name, lambda k=key: self._set_log_filter(k),
                 parent_bg=CARD, radius=9, padx=11, pady=5,
@@ -642,7 +671,7 @@ class HarnessGUI:
             relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3)
         self.audit_view.pack(fill="both", expand=True)
         # 事件徽标（彩色小标签）+ 正文 + 时间 + 交替行底色
-        for key, (_, fg, bg) in LOG_CATEGORIES.items():
+        for key, (fg, bg) in LOG_CATEGORY_COLORS.items():
             self.audit_view.tag_configure(
                 f"badge_{key}", foreground=fg, background=bg,
                 font=("PingFang SC", 9, "bold"), borderwidth=0,
@@ -683,16 +712,16 @@ class HarnessGUI:
 
     def _busy_guard(self):
         if self.busy:
-            self._toast("agent 正在回复，请等结束后再操作。", error=True)
+            self._toast(t("busy"), error=True)
             return True
         return False
 
     # ---------------- 状态 ----------------
     def _update_model_status(self):
         cfg = self.agent.cfg
-        self.local_status.set_text(f"●  本地  {cfg.model}")
+        self.local_status.set_text(f"●  {t('local')}  {cfg.model}")
         ok = self.agent.bridge.llm is not None
-        self.cloud_status.set_text("●  云端  已配置" if ok else "●  云端  未配置")
+        self.cloud_status.set_text(f"●  {t('cloud')}  {t('configured') if ok else t('not_configured')}")
         self.cloud_status.set_colors(fg=CYAN if ok else "#7E94AC")
 
     def _refresh_sessions(self):
@@ -704,16 +733,16 @@ class HarnessGUI:
             self.session_list.delete(0, "end")
             for m in metas:
                 self.session_list.insert(
-                    "end", f"  {m.get('title', '会话')}  {m.get('message_count', 0)} 条")
+                    "end", f"  {m.get('title', t('session.default'))}  {t('session.msg_count', n=m.get('message_count', 0))}")
             active = self.agent.active_session_id()
             if active in self.session_sids:
                 idx = self.session_sids.index(active)
                 self.session_list.selection_clear(0, "end")
                 self.session_list.selection_set(idx)
                 self.session_list.see(idx)
-            title = next((m.get("title", "会话") for m in metas
-                          if m["id"] == active), "会话")
-            self.session_count.configure(text=f"{len(metas)} 个")
+            title = next((m.get("title", t("session.default")) for m in metas
+                          if m["id"] == active), t("session.default"))
+            self.session_count.configure(text=t("session.count", n=len(metas)))
             self.header_session.configure(text=title)
         finally:
             self._setting_sessions = False
@@ -733,7 +762,7 @@ class HarnessGUI:
         self.chat.delete("1.0", "end")
         for m in msgs:
             ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
-            role = {"human": "你", "ai": "agent", "tool": "tool",
+            role = {"human": t("you"), "ai": t("agent"), "tool": "tool",
                     "system": "system"}.get(getattr(m, "type", ""), getattr(m, "type", "?"))
             text = _content_text(m)[:4000]
             calls = getattr(m, "tool_calls", None) or []
@@ -741,7 +770,7 @@ class HarnessGUI:
                 summary = "; ".join(
                     f"{c.get('name', '?')}({json.dumps(c.get('args', {}), ensure_ascii=False)[:120]})"
                     for c in calls if isinstance(c, dict))
-                text = (f"调用工具: {summary}\n{text}" if text else f"调用工具: {summary}")
+                text = (t("tool.calls", summary=summary) + "\n" + text if text else t("tool.calls", summary=summary))
             self._append_chat_msg(role, text, ts)
         self.chat.see("end")
         self.chat.configure(state="disabled")
@@ -778,7 +807,7 @@ class HarnessGUI:
             self.chat.insert("end", "\n", "system")
             if p.suffix.lower() in file_bridge.VIDEO_EXT:
                 # 视频无法用 PIL 抽帧，显示可点击的文件标签
-                self.chat.insert("end", f"  ▶ 视频 {p.name}（点击播放）  ", tag)
+                self.chat.insert("end", "  " + t("video.chip", name=p.name) + "  ", tag)
                 self.chat.tag_configure(tag, foreground="#1B6FA8",
                                         background="#E7F2FB",
                                         font=("PingFang SC", 10, "bold"))
@@ -796,8 +825,8 @@ class HarnessGUI:
 
     def _append_chat_msg(self, role, text, ts=""):
         self._ensure_chat_visible()
-        meta = {"你": "meta_you", "agent": "meta_agent"}.get(role, "system")
-        body = {"你": "you", "agent": "agent"}.get(role, "system")
+        meta = {t("you"): "meta_you", t("agent"): "meta_agent"}.get(role, "system")
+        body = {t("you"): "you", t("agent"): "agent"}.get(role, "system")
         self.chat.configure(state="normal")
         self.chat.insert("end", f"\n[{ts}] " if ts else "\n", "system")
         self.chat.insert("end", f"【{role}】 ", meta)
@@ -808,7 +837,7 @@ class HarnessGUI:
 
     # ---------------- 文件桥 ----------------
     def _upload_files(self):
-        paths = filedialog.askopenfilenames(title="选择要上传的文件（可多选）",
+        paths = filedialog.askopenfilenames(title=t("dlg.upload"),
                                             parent=self.root)
         if not paths:
             return
@@ -816,38 +845,38 @@ class HarnessGUI:
             items = file_bridge.upload_files(self.ws, list(paths),
                                              audit=self.agent.audit)
         except Exception as e:
-            self._toast(f"上传失败：{type(e).__name__}: {str(e)[:120]}", error=True)
+            self._toast(t("toast.upload_fail", e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
             return
         if not items:
-            self._toast("没有可上传的文件", error=True)
+            self._toast(t("toast.no_files"), error=True)
             return
         refs = "\n".join(f"`{i['path']}`" for i in items)
         cur = self.entry.get("1.0", "end").strip()
-        if cur and cur != "输入任务到 Local Harness…":
+        if cur and cur != t("entry.placeholder"):
             self.entry.delete("1.0", "end")
             self.entry.insert("1.0", cur + "\n" + refs)
         else:
             self.entry.delete("1.0", "end")
-            self.entry.insert("1.0", "请处理这些文件：\n" + refs)
+            self.entry.insert("1.0", t("toast.files_insert") + refs)
         self.entry.configure(fg=TEXT)
-        self._append_chat_msg("你", f"已上传 {len(items)} 个文件：\n" + refs)
+        self._append_chat_msg(t("you"), t("toast.uploaded_inline", n=len(items)) + refs)
         self._render_audit()
-        self._toast(f"已上传 {len(items)} 个文件到 workspace/uploads/")
+        self._toast(t("toast.uploaded", n=len(items)))
 
     def _save_media(self, path: Path):
         """把对话里点中的某个媒体另存到本机。"""
         try:
             rel = str(Path(path).resolve().relative_to(self.ws.resolve()))
         except Exception:
-            self._toast("只能另存工作区内的文件", error=True)
+            self._toast(t("toast.only_workspace"), error=True)
             return
         dest = filedialog.asksaveasfilename(
-            title="另存为", initialfile=Path(path).name,
+            title=t("dlg.save_media"), initialfile=Path(path).name,
             defaultextension=Path(path).suffix, parent=self.root)
         if not dest:
             return
         r = file_bridge.save_artifact(self.ws, rel, dest, audit=self.agent.audit)
-        self._toast("已另存" if r["ok"] else f"另存失败：{r.get('error', '')}",
+        self._toast(t("toast.saved") if r["ok"] else t("toast.save_fail", e=r.get("error", "")),
                     error=not r["ok"])
         if r["ok"]:
             self._render_audit()
@@ -855,30 +884,30 @@ class HarnessGUI:
     def _save_artifact(self):
         items = file_bridge.list_artifacts(self.ws)
         if not items:
-            self._toast("workspace/ 里还没有产物文件", error=True)
+            self._toast(t("toast.no_artifacts"), error=True)
             return
         # 用原生对话框选产物（默认定位到 workspace）
         src = filedialog.askopenfilename(
-            title="选择要另存的产物", initialdir=str(self.ws / "workspace"),
+            title=t("dlg.save_artifact_src"), initialdir=str(self.ws / "workspace"),
             parent=self.root)
         if not src:
             return
         try:
             rel = str(Path(src).resolve().relative_to(self.ws.resolve()))
         except Exception:
-            self._toast("只能另存 workspace/ 里的产物", error=True)
+            self._toast(t("toast.only_artifacts"), error=True)
             return
         dest = filedialog.asksaveasfilename(
-            title="另存到本机", initialfile=Path(src).name,
+            title=t("dlg.save_artifact_dst"), initialfile=Path(src).name,
             defaultextension=Path(src).suffix, parent=self.root)
         if not dest:
             return
         r = file_bridge.save_artifact(self.ws, rel, dest, audit=self.agent.audit)
         if not r["ok"]:
-            self._toast(f"另存失败：{r['error']}", error=True)
+            self._toast(t("toast.save_fail", e=r["error"]), error=True)
             return
         self._render_audit()
-        self._toast(f"已另存到 {dest}")
+        self._toast(t("toast.saved_to", p=dest))
 
     def _set_log_filter(self, key: str, render: bool = True):
         self.log_filter = key
@@ -893,8 +922,7 @@ class HarnessGUI:
         events = self.agent.audit_events(300)
         v = self.agent.verify_audit()
         ok = v.get("ok")
-        self.chain_lbl.set_text(f"● 链校验通过 · {v.get('count', 0)} 条" if ok
-                                else "● 链校验异常 · 请检查日志")
+        self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)) if ok else t("chain.fail"))
         self.chain_lbl.set_colors(fill="#E3F6F3" if ok else "#FDECEA",
                                   fg=CYAN_DARK if ok else "#C0392B")
         shown = [e for e in events
@@ -906,23 +934,23 @@ class HarnessGUI:
             row_tag = "log_odd" if i % 2 else "log_even"
             self.audit_view.insert("end", " ", row_tag)
             self.audit_view.insert("end", f"{e.get('ts_local', '')}  ", "log_time")
-            badge = EVENT_LABELS.get(str(e.get("event", "")))
+            badge = event_label(str(e.get("event", "")))
             if not badge:
-                badge = LOG_CATEGORIES.get(cat, ("事件",))[0]
+                badge = log_category_name(cat)
             self.audit_view.insert("end", f" {badge} ", f"badge_{cat}")
-            detail = _audit_parts(e) or "（无详情）"
+            detail = _audit_parts(e) or t("no.detail")
             self.audit_view.insert("end", "\n", row_tag)
             self.audit_view.insert("end", detail + "\n", "log_detail")
         if not shown:
             self.audit_view.insert(
-                "end", "（该分类暂无事件，试试「全部」或产生一些操作）\n", "log_time")
+                "end", t("no.events") + "\n", "log_time")
         self.audit_view.see("end")
         self.audit_view.configure(state="disabled")
 
     def _export_log(self):
         path = filedialog.asksaveasfilename(
-            title="导出日志", defaultextension=".txt",
-            filetypes=[("文本", "*.txt"), ("All", "*.*")], parent=self.root)
+            title=t("log.export"), defaultextension=".txt",
+            filetypes=[(t("filetype.text"), "*.txt"), ("All", "*.*")], parent=self.root)
         if not path:
             return
         try:
@@ -933,9 +961,9 @@ class HarnessGUI:
             Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
             self.agent.audit.log("log.export", actor="user",
                                  data={"count": len(lines)})
-            self._toast(f"已导出 {len(lines)} 条日志")
+            self._toast(t("toast.exported", n=len(lines)))
         except Exception as e:
-            self._toast(f"导出失败：{type(e).__name__}: {str(e)[:120]}", error=True)
+            self._toast(t("toast.export_fail", e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
 
     # ---------------- 会话 ----------------
     def _on_session_selected(self, event=None):
@@ -954,7 +982,7 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
-        self._toast("已切换会话")
+        self._toast(t("toast.switched"))
 
     def _start_rename(self):
         if self._busy_guard():
@@ -963,7 +991,7 @@ class HarnessGUI:
         if not sid:
             return
         meta = next((m for m in self.agent.list_sessions() if m["id"] == sid), None)
-        self.rename_var.set(meta.get("title", "会话") if meta else "会话")
+        self.rename_var.set(meta.get("title", t("session.default")) if meta else t("session.default"))
         self.rename_bar.pack(side="top", fill="x")
         self.rename_entry.focus_set()
         self.rename_entry.select_range(0, "end")
@@ -979,7 +1007,7 @@ class HarnessGUI:
         if self.agent.rename_session(title):
             self._refresh_sessions()
             self._render_audit()
-            self._toast(f"会话已改名为「{title[:20]}」")
+            self._toast(t("toast.renamed", t=title[:20]))
 
     def _new_session(self):
         if self._busy_guard():
@@ -988,14 +1016,14 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
-        self._toast("已新建会话")
+        self._toast(t("toast.created"))
 
     def _delete_session(self):
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
         if sid:
-            self._confirm(f"删除会话「{self.header_session.cget('text')}」？历史会归档。",
+            self._confirm(t("confirm.delete_session", t=self.header_session.cget("text")),
                           lambda: self._do_delete(sid))
 
     def _do_delete(self, sid):
@@ -1003,21 +1031,21 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
-        self._toast("会话已删除并归档")
+        self._toast(t("toast.deleted"))
 
     def _clear(self):
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
         if sid:
-            self._confirm("清空当前会话消息？旧消息会归档。", lambda: self._do_clear(sid))
+            self._confirm(t("confirm.clear"), lambda: self._do_clear(sid))
 
     def _do_clear(self, sid):
         self.agent.clear_history()
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
-        self._toast("当前会话已清空")
+        self._toast(t("toast.cleared"))
 
     # ---------------- 技能 ----------------
     def _refresh_skills(self):
@@ -1026,13 +1054,13 @@ class HarnessGUI:
             self.skill_tree.insert(
                 "", "end", iid=s["dir_name"], tags=("odd" if i % 2 else "even",),
                 values=(s["name"], s.get("author", ""), s["description"][:100],
-                        "可信" if s["trusted"] else "不可信", s["dir_name"]))
+                        t("trusted") if s["trusted"] else t("untrusted"), s["dir_name"]))
 
     def _skill_selected(self, event=None):
         sel = self.skill_tree.selection()
         if not sel:
             return
-        text = skill_manager.read_skill(self.ws, sel[0]) or "（读取失败）"
+        text = skill_manager.read_skill(self.ws, sel[0]) or t("skill.read_fail")
         self.skill_view.configure(state="normal")
         self.skill_view.delete("1.0", "end")
         self.skill_view.insert("end", text[:40000])
@@ -1041,7 +1069,7 @@ class HarnessGUI:
     def _skill_row(self):
         sel = self.skill_tree.selection()
         if not sel:
-            self._toast("先在列表里选一个技能。", error=True)
+            self._toast(t("toast.skill_select"), error=True)
             return None
         for s in skill_manager.list_skills(self.ws):
             if s["dir_name"] == sel[0]:
@@ -1051,50 +1079,50 @@ class HarnessGUI:
     def _skill_import(self):
         if self._busy_guard():
             return
-        src = filedialog.askdirectory(title="选择 skill 目录（需含 SKILL.md）", parent=self.root)
+        src = filedialog.askdirectory(title=t("dlg.skill_dir"), parent=self.root)
         if not src:
             src = filedialog.askopenfilename(
-                title="或选择 SKILL.md 文件",
+                title=t("dlg.skill_file"),
                 filetypes=[("Markdown", "*.md"), ("All", "*.*")], parent=self.root)
         if not src:
             return
         r = skill_manager.import_skill(self.ws, Path(src), audit=self.agent.audit)
         if not r["ok"]:
-            self._toast(f"导入失败：{r['error']}", error=True)
+            self._toast(t("toast.skill_import_fail", e=r["error"]), error=True)
         else:
             self._refresh_skills()
             self._render_audit()
-            self._toast(f"已导入 {r['name']}（默认不可信）")
+            self._toast(t("toast.skill_imported", n=r["name"]))
 
     def _skill_trust(self):
         s = self._skill_row()
         if not s:
             return
         want = not s["trusted"]
-        self._confirm(f"把 {s['name']} 设为{'可信' if want else '不可信'}？",
+        self._confirm(t("confirm.trust", n=s["name"], t=t("trusted") if want else t("untrusted")),
                       lambda: self._do_trust(s["dir_name"], want))
 
     def _do_trust(self, name, want):
         skill_manager.set_trusted(self.ws, name, want, audit=self.agent.audit)
         self._refresh_skills()
         self._render_audit()
-        self._toast(f"{name} 已设为{'可信' if want else '不可信'}")
+        self._toast(t("toast.skill_trust", n=name, t=t("trusted") if want else t("untrusted")))
 
     def _skill_delete(self):
         s = self._skill_row()
         if not s:
             return
-        self._confirm(f"删除技能 {s['name']}？会归档。",
+        self._confirm(t("confirm.skill_delete", n=s["name"]),
                       lambda: self._do_skill_delete(s["dir_name"]))
 
     def _do_skill_delete(self, name):
         r = skill_manager.remove_skill(self.ws, name, audit=self.agent.audit)
         if not r["ok"]:
-            self._toast(f"删除失败：{r['error']}", error=True)
+            self._toast(t("toast.skill_delete_fail", e=r["error"]), error=True)
             return
         self._refresh_skills()
         self._render_audit()
-        self._toast(f"技能 {name} 已删除并归档")
+        self._toast(t("toast.skill_deleted", n=name))
 
     def _skill_open_dir(self):
         _open_path(self.ws / "skills")
@@ -1110,28 +1138,28 @@ class HarnessGUI:
             return
         new = {k: self.setting_vars[k].get().strip() for k in config_store.DEFAULTS}
         if not new["LOCAL_BASE_URL"] or not new["LOCAL_MODEL"]:
-            self._toast("本地模型的 Base URL 和 Model 不能为空。", error=True)
+            self._toast(t("toast.config_empty"), error=True)
             return
         try:
             path = config_store.save_values(new, self.env_path)
             self.agent.apply_local_config(config_store.local_config(new))
             self.agent.apply_cloud_config(config_store.build_cloud(new))
         except Exception as e:
-            self._toast(f"保存失败：{type(e).__name__}: {str(e)[:160]}", error=True)
+            self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
             return
         self._update_model_status()
         self._render_audit()
-        self._toast(f"配置已写入 {path}（key 未记录），立即生效")
+        self._toast(t("toast.config_ok", p=path))
 
     # ---------------- 输入 / 聊天 ----------------
     def _entry_focus_in(self, event=None):
-        if self.entry.get("1.0", "end").strip() == "输入任务到 Local Harness…":
+        if self.entry.get("1.0", "end").strip() == t("entry.placeholder"):
             self.entry.delete("1.0", "end")
             self.entry.configure(fg=TEXT)
 
     def _entry_focus_out(self, event=None):
         if not self.entry.get("1.0", "end").strip():
-            self.entry.insert("1.0", "输入任务到 Local Harness…")
+            self.entry.insert("1.0", t("entry.placeholder"))
             self.entry.configure(fg=MUTED)
 
     def _on_return(self, event):
@@ -1144,10 +1172,10 @@ class HarnessGUI:
         if self.busy:
             return
         text = self.entry.get("1.0", "end").strip()
-        if not text or text == "输入任务到 Local Harness…":
+        if not text or text == t("entry.placeholder"):
             return
         self.entry.delete("1.0", "end")
-        self._append_chat_msg("你", text)
+        self._append_chat_msg(t("you"), text)
         # 从消息里提取图片/视频路径：多模态模型直接看，纯文本模型自动降级为路径文字
         images = file_bridge.find_media_paths(self.ws, text)
         self.busy = True
