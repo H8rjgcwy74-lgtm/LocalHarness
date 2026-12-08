@@ -1,0 +1,182 @@
+"""
+skill_manager.py — GUI 用的技能管理（导入 / 删除 / 可信切换 / 恢复作者技能）
+
+安全约束：
+  * skill 名字只保留 A-Za-z0-9_-，杜绝 ../ 和绝对路径逃逸
+  * 导入时**绝不导入 .trusted**：社区 skill 不能靠导入自我提权
+  * 删除/清空走归档到 audit/skill_trash/，可追溯可找回
+  * 每次变更都写审计事件（只记名字和来源，不记正文）
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import datetime
+from pathlib import Path
+from typing import Any
+
+from skills_catalog import discover_skills, parse_frontmatter
+
+HERE = Path(__file__).resolve().parent
+SEED = HERE / "seed_skills"
+
+
+def _safe_name(name: str) -> str:
+    n = re.sub(r"[^A-Za-z0-9_-]+", "-", str(name or "")).strip("-")
+    return n[:60] or "skill"
+
+
+def _log(audit: Any, event: str, data: dict):
+    if audit is not None:
+        try:
+            audit.log(event, actor="user", data=data)
+        except Exception:
+            pass
+
+
+def _stamp() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _infer_author(path: Path) -> str:
+    """SKILL.md frontmatter 没写 author 时，从正文通用推断（不按名字硬编码）。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:3000]
+    except Exception:
+        text = ""
+    # "derived from [Name]" / "by Name" / 作者署名行
+    m = re.search(r"(?:derived from|based on|author[:\s]+|by)\s+\[?([A-Z][\w .'-]{2,40})\]?", text, re.I)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"https?://(?:x\.com|twitter\.com)/([A-Za-z0-9_]{2,30})", text)
+    if m:
+        return "@" + m.group(1)
+    return "未知作者"
+
+
+def list_skills(ws: Path) -> list[dict]:
+    """列出 skill，作者一律从 SKILL.md frontmatter 的 author 字段读取。"""
+    skills = discover_skills(ws)   # 已解析 frontmatter（含 author）
+    for s in skills:
+        s["dir_name"] = Path(s["path"]).parent.name
+        if not s.get("author"):
+            s["author"] = _infer_author(ws / s["path"])
+    return skills
+
+
+def read_skill(ws: Path, name: str, limit: int = 40000) -> str | None:
+    p = ws / "skills" / _safe_name(name) / "SKILL.md"
+    if not p.is_file():
+        return None
+    return p.read_text(encoding="utf-8", errors="replace")[:limit]
+
+
+def import_skill(ws: Path, source: Path, audit: Any = None) -> dict:
+    """从本地目录（含 SKILL.md）或 .md 文件导入一个 skill。"""
+    source = Path(source).resolve()
+    if source.is_dir():
+        md = source / "SKILL.md"
+    elif source.is_file() and source.suffix.lower() in (".md", ".markdown"):
+        md = source
+    else:
+        return {"ok": False, "error": "请选择 skill 目录或 .md 文件"}
+    if not md.is_file():
+        return {"ok": False, "error": "目录里没有 SKILL.md"}
+
+    meta = parse_frontmatter(md)
+    fallback = source.parent.name if source.is_dir() else source.stem
+    name = _safe_name(meta.get("name") or fallback)
+    dst = ws / "skills" / name
+    if dst.exists():
+        return {"ok": False, "error": f"同名 skill 已存在：{name}"}
+
+    dst.mkdir(parents=True, exist_ok=True)
+    try:
+        if source.is_dir():
+            for item in source.rglob("*"):
+                if not item.is_file():
+                    continue
+                rel = item.relative_to(source)
+                if ".trusted" in rel.parts:      # 不继承信任标记
+                    continue
+                target = dst / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+        else:
+            shutil.copy2(md, dst / "SKILL.md")
+    except Exception as e:
+        shutil.rmtree(dst, ignore_errors=True)
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+    _log(audit, "skill.import", {"name": name, "source": str(source)[:200],
+                                 "trusted": False})
+    return {"ok": True, "name": name, "path": str(dst)}
+
+
+def remove_skill(ws: Path, name: str, audit: Any = None) -> dict:
+    name = _safe_name(name)
+    src = ws / "skills" / name
+    if not src.is_dir():
+        return {"ok": False, "error": "skill 不存在"}
+    trash = ws / "audit" / "skill_trash"
+    trash.mkdir(parents=True, exist_ok=True)
+    target = trash / f"{name}_{_stamp()}"
+    try:
+        shutil.move(str(src), str(target))
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+    _log(audit, "skill.delete", {"name": name, "archived_to": target.name})
+    return {"ok": True, "name": name, "archived_to": str(target)}
+
+
+def set_trusted(ws: Path, name: str, trusted: bool, audit: Any = None) -> dict:
+    name = _safe_name(name)
+    d = ws / "skills" / name
+    if not d.is_dir():
+        return {"ok": False, "error": "skill 不存在"}
+    marker = d / ".trusted"
+    if trusted:
+        marker.write_text("user-granted via GUI\n", encoding="utf-8")
+    else:
+        marker.unlink(missing_ok=True)
+    _log(audit, "skill.trust", {"name": name, "trusted": bool(trusted)})
+    return {"ok": True, "name": name, "trusted": bool(trusted)}
+
+
+def reinstall_seed(ws: Path, audit: Any = None) -> dict:
+    """恢复/更新作者补强 skill（带 .trusted）。不碰其他 skill。"""
+    import hashlib
+    skills_dir = ws / "skills"
+    if not skills_dir.exists():
+        skills_dir.mkdir(parents=True)
+    names: list[str] = []
+    changed: list[str] = []
+
+    def fingerprint(d: Path) -> str:
+        h = hashlib.sha256()
+        for f in sorted(d.rglob("*")):
+            if f.is_file():
+                h.update(str(f.relative_to(d)).encode())
+                h.update(f.read_bytes())
+        return h.hexdigest()
+
+    for md in sorted(SEED.rglob("SKILL.md")):
+        src = md.parent
+        name = _safe_name(src.name)
+        dst = skills_dir / name
+        before = fingerprint(dst) if dst.is_dir() else ""
+        try:
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+            (dst / ".trusted").write_text("author-supplied\n", encoding="utf-8")
+        except Exception:
+            continue
+        names.append(name)
+        if fingerprint(dst) != before:
+            changed.append(name)
+    _log(audit, "skill.reinstall_seed", {
+        "count": len(names), "restored": names, "changed": changed,
+    })
+    return {"ok": True, "count": len(names), "names": names, "changed": changed}

@@ -1,0 +1,41 @@
+# 敏感：API key 绝不入库
+.env
+*.env
+
+# 用户私有数据：agent 自由读写区、上传文件、产物 —— 绝不入库
+data/workspace/
+
+# 运行时数据（会话历史 / 审计 / 缓存，含本机隐私，默认忽略）
+data/cloud_cache/
+data/doc_cache/
+data/audit/
+data/sessions/
+data/.seed_skills_installed
+
+# 运行时 skill 目录：首次启动从 seed_skills/ 自动复制生成（含本机导入的社区 skill），不入库
+data/skills/
+# 社区 skill 审查记录：仅本机保留，不随 git 分发
+SKILL_AUDIT.md
+
+# 本机生成的应用外壳（可在目标机双击 make_app.* 重建，且带本机痕迹）
+Local Harness.app/
+Local Harness.lnk
+Local Harness.desktop
+
+# Python 环境与缓存：跨平台不通用，不入库；到新机器用 bootstrap.py / bootstrap.command 重建
+.venv/
+# 自动下载的独立 Python（uv）与临时工具
+.tools/
+__pycache__/
+*.pyc
+
+# macOS 系统文件
+.DS_Store
+
+# 说明：
+# - .venv/ 含本机编译的二进制，Mac/Linux/Windows 之间不能互用，故忽略。
+#   整个文件夹拿走时代码+数据+skill 随行，环境由 bootstrap.py / bootstrap.command
+#   按 requirements.txt 自动重建（start 启动器也会在缺失时自动装）。
+# - .env 含 API key，必须用户自己填，绝不入库。
+# - 系统 skill 从 seed_skills/ 随仓库分发，首次启动自动装到 data/skills/；
+#   data/skills/ 是运行时生成目录（含用户自行导入的 skill），不入库；SKILL_AUDIT.md 同理。

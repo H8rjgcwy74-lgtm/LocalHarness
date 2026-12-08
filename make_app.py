@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""
+make_app.py — 把 Local Harness 变成"像一个应用"的启动器（跨平台）
+
+    python3 make_app.py             # 生成本平台的启动器
+    python3 make_app.py --install   # 生成后尝试安装到用户级应用目录
+
+产物：
+  macOS   Local Harness.app        双击启动，Dock 图标 = Logo，名称 = Local Harness
+  Windows Local Harness.lnk        双击启动，桌面/开始菜单图标 = Logo
+  Linux   Local Harness.desktop    应用菜单/停靠栏图标 = Logo
+
+原理：不做重型打包，生成一个原生外壳，指向本文件夹里的 .venv + harness_gui.py。
+      这样代码/数据/skill 仍然随文件夹走，换机器只需 bootstrap 重建 .venv。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ASSETS = ROOT / "assets"
+APP_NAME = "Local Harness"
+HI = ASSETS / "logo_hi.png"
+
+
+def _need_pillow():
+    try:
+        from PIL import Image  # noqa: F401
+    except Exception:
+        print("❌ 缺少 Pillow。请先运行 bootstrap.py 安装依赖。")
+        raise SystemExit(1)
+
+
+def make_png_assets():
+    """从高分辨率透明源生成各平台需要的 PNG。"""
+    _need_pillow()
+    from PIL import Image
+    if not HI.exists():
+        print(f"❌ 找不到 {HI}")
+        raise SystemExit(1)
+    hi = Image.open(HI).convert("RGBA")
+    hi.resize((180, 180), Image.LANCZOS).save(ASSETS / "logo.png")
+    hi.resize((64, 64), Image.LANCZOS).save(ASSETS / "logo_icon.png")
+    print("  PNG 资源已更新")
+
+
+def make_ico():
+    """Windows 快捷方式用的多尺寸 ICO。"""
+    _need_pillow()
+    from PIL import Image
+    hi = Image.open(HI).convert("RGBA")
+    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+    hi.save(ASSETS / "logo.ico", format="ICO", sizes=sizes)
+    print(f"  {ASSETS / 'logo.ico'}")
+
+
+def make_icns():
+    """macOS 应用图标：iconset -> iconutil。"""
+    if sys.platform != "darwin":
+        print("  ICNS 只在 macOS 上生成（本平台跳过）")
+        return
+    iconutil = shutil.which("iconutil")
+    if not iconutil:
+        print("  ⚠️ 找不到 iconutil，跳过 ICNS")
+        return
+    _need_pillow()
+    from PIL import Image
+    hi = Image.open(HI).convert("RGBA")
+    with tempfile.TemporaryDirectory(prefix="harness_iconset_") as td:
+        iconset = Path(td) / "AppIcon.iconset"
+        iconset.mkdir()
+        pairs = [(16, 1), (16, 2), (32, 1), (32, 2),
+                 (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)]
+        for base, scale in pairs:
+            size = base * scale
+            name = f"icon_{base}x{base}" + ("@2x" if scale == 2 else "") + ".png"
+            hi.resize((size, size), Image.LANCZOS).save(iconset / name)
+        out = ASSETS / "logo.icns"
+        try:
+            subprocess.check_call([iconutil, "-c", "icns", str(iconset), "-o", str(out)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            print(f"  {out}")
+        except Exception as e:
+            print(f"  ⚠️ ICNS 生成失败: {e}")
+
+
+PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Local Harness</string>
+  <key>CFBundleDisplayName</key><string>Local Harness</string>
+  <key>CFBundleIdentifier</key><string>local.harness.desktop</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>Local Harness</string>
+  <key>CFBundleIconFile</key><string>logo.icns</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+'''
+
+MAC_LAUNCHER = '''#!/bin/bash
+# Local Harness.app 启动器：指向本文件夹里的 .venv + harness_gui.py
+HERE="$(cd "$(dirname "$0")" && pwd)"
+RESOURCES="$(cd "$HERE/../Resources" && pwd)"
+ROOT_REL="$(cat "$RESOURCES/root.path" 2>/dev/null)"
+ROOT=""
+case "$ROOT_REL" in
+    /*) ROOT="$ROOT_REL" ;;
+    "") ;;
+    *) ROOT="$(cd "$HERE/$ROOT_REL" 2>/dev/null && pwd)" ;;
+esac
+if [ ! -f "$ROOT/harness_gui.py" ]; then
+    ROOT="$(cd "$HERE/../../.." && pwd)"
+fi
+if [ ! -f "$ROOT/harness_gui.py" ]; then
+    osascript -e 'display dialog "找不到 Local Harness 程序目录。请重新运行 make_app.command。" buttons {"好"} default button 1' >/dev/null 2>&1
+    exit 1
+fi
+cd "$ROOT" || exit 1
+
+source "$ROOT/ensure_python.sh" || exit 1
+PY="$ROOT/.venv/bin/python"
+if [ ! -x "$PY" ]; then
+    "$PY_BOOT" "$ROOT/bootstrap.py" || exit 1
+fi
+if [ ! -f "$ROOT/.venv/.deps_ok" ]; then
+    if ! "$PY" -c "import langchain, langchain_core" >/dev/null 2>&1; then
+        "$PY_BOOT" "$ROOT/bootstrap.py" --force || exit 1
+    fi
+    touch "$ROOT/.venv/.deps_ok" 2>/dev/null || true
+fi
+exec "$PY" splash.py "$@"
+'''
+
+
+def make_mac_app(install: bool = False):
+    if sys.platform != "darwin":
+        print("  macOS .app 只在 macOS 上生成（本平台跳过）")
+        return
+    app = ROOT / f"{APP_NAME}.app"
+    if app.exists():
+        shutil.rmtree(app)
+    macos = app / "Contents" / "MacOS"
+    resources = app / "Contents" / "Resources"
+    macos.mkdir(parents=True)
+    resources.mkdir(parents=True)
+
+    (app / "Contents" / "Info.plist").write_text(PLIST, encoding="utf-8")
+    # 存相对路径：整个文件夹搬走后 .app 仍能找到程序；旧版绝对路径也兼容
+    (resources / "root.path").write_text(
+        os.path.relpath(ROOT, start=macos) + "\n", encoding="utf-8")
+    icns = ASSETS / "logo.icns"
+    if icns.exists():
+        shutil.copy2(icns, resources / "logo.icns")
+    launcher = macos / APP_NAME
+    launcher.write_text(MAC_LAUNCHER, encoding="utf-8")
+    launcher.chmod(0o755)
+    print(f"  {app}")
+    if install:
+        dst = Path.home() / "Applications" / app.name
+        if dst.parent.exists():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(app, dst)
+            print(f"  已安装到 {dst}")
+        else:
+            print("  ⚠️ ~/Applications 不存在，跳过安装")
+
+
+DESKTOP = '''[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Local Harness
+GenericName=Local Agent Harness
+Comment=本地优先的私密 agent 工作区
+Exec={exec_path}
+Path={root}
+Icon={icon}
+Terminal=false
+Categories=Utility;Development;
+StartupNotify=true
+'''
+
+
+def make_linux_desktop(install: bool = False):
+    if sys.platform not in ("linux", "linux2"):
+        print("  Linux .desktop 只在 Linux 上生成（本平台可先看模板）")
+    entry = ROOT / f"{APP_NAME}.desktop"
+    entry.write_text(DESKTOP.format(
+        exec_path=str(ROOT / "start.sh"), root=str(ROOT),
+        icon=str(ASSETS / "logo.png")), encoding="utf-8")
+    entry.chmod(0o755)
+    print(f"  {entry}")
+    if install and sys.platform.startswith("linux"):
+        dst_dir = Path.home() / ".local" / "share" / "applications"
+        if not dst_dir.exists():
+            dst_dir.mkdir(parents=True)
+        shutil.copy2(entry, dst_dir / entry.name)
+        print(f"  已安装到 {dst_dir / entry.name}")
+
+
+PS_CREATE_LINK = '''$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut("{link}")
+$sc.TargetPath = "{target}"
+$sc.WorkingDirectory = "{root}"
+$sc.Arguments = ""
+$sc.IconLocation = "{icon},0"
+$sc.Description = "Local Harness - local-first private agent"
+$sc.WindowStyle = 7
+$sc.Save()
+'''
+
+
+def make_win_shortcut(install: bool = False):
+    if sys.platform != "win32":
+        print("  Windows .lnk 只在 Windows 上生成（本平台跳过）")
+        return
+    link = ROOT / f"{APP_NAME}.lnk"
+    ps = PS_CREATE_LINK.format(
+        link=str(link), target=str(ROOT / "start.bat"), root=str(ROOT),
+        icon=str(ASSETS / "logo.ico"))
+    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as f:
+        f.write(ps)
+        tmp = Path(f.name)
+    try:
+        subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                               "-File", str(tmp)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"  {link}")
+    except Exception as e:
+        print(f"  ⚠️ 快捷方式生成失败: {e}")
+    finally:
+        tmp.unlink(missing_ok=True)
+    if install:
+        desktop = Path.home() / "Desktop"
+        if desktop.exists():
+            shutil.copy2(link, desktop / link.name)
+            print(f"  已放到桌面 {desktop / link.name}")
+
+
+def main():
+    print(f"== 生成 {APP_NAME} 应用启动器 ==")
+    print(f"文件夹: {ROOT}")
+    if not ASSETS.exists():
+        ASSETS.mkdir(parents=True)
+    make_png_assets()
+    make_ico()
+    make_icns()
+    if sys.platform == "darwin":
+        make_mac_app("--install" in sys.argv)
+    elif sys.platform == "win32":
+        make_win_shortcut("--install" in sys.argv)
+    else:
+        make_linux_desktop("--install" in sys.argv)
+    print("\n完成。Mac 双击 Local Harness.app；Windows 双击 Local Harness.lnk；"
+          "Linux 右键 Local Harness.desktop 设为可执行后拖到停靠栏。")
+    print("注意：应用外壳指向本文件夹里的程序，别把 .app/.lnk 单独搬走；"
+          "换机器后先让启动器自动 bootstrap，或重新运行 make_app.py。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,177 @@
+"""
+config_store.py — 本地 / 云模型配置统一读写 .env
+
+目标：GUI 里改 URL、model、API key，不再手改文件或碰终端。
+  * .env 在脚本同级目录（跟随文件夹搬走），含 key，已 gitignore
+  * 保存时原子写 + 权限收紧（Unix 0600），并同步 os.environ → 立即生效
+  * 审计只记"哪些键变了 + key 的哈希",绝不记 key 明文
+"""
+
+from __future__ import annotations
+
+import os
+import hashlib
+import logging
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("harness")
+
+HERE = Path(__file__).resolve().parent
+ENV_PATH = HERE / ".env"
+
+DEFAULTS = {
+    "LOCAL_BASE_URL": "http://127.0.0.1:1235/v1",
+    "LOCAL_MODEL": "minicpm5-15b-a2.5b-mlx",
+    "LOCAL_API_KEY": "local",
+    "LOCAL_TEMPERATURE": "0.3",
+    "LOCAL_MAX_TOKENS": "8192",
+    "LOCAL_TIMEOUT": "240",
+    "DATA_BASE_URL": "",
+    "DATA_MODEL": "",
+    "DASHSCOPE_API_KEY": "",
+}
+SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY"}
+CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
+
+
+def env_path(path: str | None = None) -> Path:
+    return Path(path).resolve() if path else ENV_PATH
+
+
+def _parse(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if k in DEFAULTS:
+            out[k] = v.strip().strip('"\'')
+    return out
+
+
+def read_values(path: str | None = None) -> dict[str, str]:
+    """读配置：.env 优先（override），没写的值用默认 / 进程环境。"""
+    p = env_path(path)
+    file_vals: dict[str, str] = {}
+    if p.is_file():
+        try:
+            file_vals = _parse(p.read_text(encoding="utf-8"))
+        except Exception as e:
+            log.warning("read .env failed: %s", e)
+    # 与旧行为一致：.env 里的值覆盖进程环境
+    for k, v in file_vals.items():
+        os.environ[k] = v
+    vals = dict(DEFAULTS)
+    for k in vals:
+        envv = os.environ.get(k)
+        if envv is not None and envv != "":
+            vals[k] = envv
+    return vals
+
+
+def save_values(values: dict[str, str], path: str | None = None) -> Path:
+    """把配置写回 .env（保留未知键和注释），并让当前进程立即生效。"""
+    p = env_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if p.is_file():
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            lines = []
+    known = set(DEFAULTS)
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k = s.split("=", 1)[0].strip()
+            if k in known:
+                if k in seen:
+                    continue
+                seen.add(k)
+                v = str(values.get(k, DEFAULTS[k]))
+                out.append(f"{k}={v}")
+                continue
+        out.append(line)
+    for k in DEFAULTS:
+        if k not in seen:
+            out.append(f"{k}={str(values.get(k, DEFAULTS[k]))}")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    try:
+        tmp.chmod(0o600)          # API key 只有本用户可读
+    except Exception:
+        pass
+    tmp.replace(p)
+    for k in DEFAULTS:
+        os.environ[k] = str(values.get(k, DEFAULTS[k]))
+    return p
+
+
+def local_config(values: dict[str, str]):
+    """转成 LocalConfig（延迟导入避免循环）。"""
+    from harness_core import LocalConfig
+    def num(name: str, cast, default):
+        try:
+            return cast(values.get(name, default))
+        except Exception:
+            return cast(default)
+    return LocalConfig(
+        model=values.get("LOCAL_MODEL") or DEFAULTS["LOCAL_MODEL"],
+        base_url=values.get("LOCAL_BASE_URL") or DEFAULTS["LOCAL_BASE_URL"],
+        api_key=values.get("LOCAL_API_KEY") or DEFAULTS["LOCAL_API_KEY"],
+        temperature=num("LOCAL_TEMPERATURE", float, DEFAULTS["LOCAL_TEMPERATURE"]),
+        max_tokens=num("LOCAL_MAX_TOKENS", int, DEFAULTS["LOCAL_MAX_TOKENS"]),
+        timeout=num("LOCAL_TIMEOUT", int, DEFAULTS["LOCAL_TIMEOUT"]),
+    )
+
+
+def cloud_ready(values: dict[str, str]) -> bool:
+    """模板里的占位 key 不算配置好，避免拿假 key 真发请求。"""
+    def filled(k: str) -> bool:
+        v = str(values.get(k, "")).strip()
+        return bool(v) and "你的真实" not in v
+    return all(filled(k) for k in CLOUD_KEYS)
+
+
+def build_cloud(values: dict[str, str]):
+    """按当前配置构建云模型；缺字段/失败返回 None（ask_cloud 自动禁用）。"""
+    if not cloud_ready(values):
+        log.warning("cloud env incomplete; ask_cloud disabled")
+        return None
+    try:
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(
+            model=values["DATA_MODEL"].strip(),
+            api_key=values["DASHSCOPE_API_KEY"].strip(),
+            base_url=values["DATA_BASE_URL"].strip(),
+            temperature=0.7, timeout=120, max_tokens=600,
+        )
+    except Exception as e:
+        log.warning("cloud llm init failed: %s", e)
+        return None
+
+
+def mask(values: dict[str, str]) -> dict[str, str]:
+    """GUI 展示用：API key 只显示尾部 4 位。"""
+    out = dict(values)
+    for k in SECRET_KEYS:
+        v = str(values.get(k, ""))
+        out[k] = (f"（已配置 …{v[-4:]}）" if v else "（未配置）")
+    return out
+
+
+def audit_summary(values: dict[str, str]) -> dict[str, Any]:
+    """审计用：key 只记哈希，URL/model 明文（非敏感）。"""
+    out: dict[str, Any] = {k: values.get(k, "") for k in DEFAULTS if k not in SECRET_KEYS}
+    for k in SECRET_KEYS:
+        v = str(values.get(k, ""))
+        out[k] = {
+            "set": bool(v),
+            "sha256": hashlib.sha256(v.encode()).hexdigest()[:16] if v else "",
+        }
+    return out
