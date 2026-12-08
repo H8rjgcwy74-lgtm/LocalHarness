@@ -124,12 +124,15 @@ if [ ! -f "$ROOT/harness_gui.py" ]; then
 fi
 
 LOG="$ROOT/launcher_error.log"
+# 日志目录可能因系统权限(TCC)不可写；回退到 /tmp，避免重定向失败拖垮整个启动
+: > "$LOG" 2>/dev/null || LOG="/tmp/local_harness_launcher_error.log"
+: > "$LOG" 2>/dev/null || LOG="/dev/null"
 alert() {
     /usr/bin/osascript -e 'on run argv' -e 'display dialog (item 1 of argv) buttons {"好"} default button 1 with icon caution' -e 'end run' "$1" >/dev/null 2>&1
 }
 die() {
     printf '%s\n' "$1" >> "$LOG" 2>/dev/null
-    alert "Local Harness 启动失败：$1 —— 详情见本文件夹里的 launcher_error.log"
+    alert "Local Harness 启动失败：$1 —— 详情见 launcher_error.log"
     exit 1
 }
 
@@ -138,27 +141,30 @@ if [ ! -f "$ROOT/harness_gui.py" ]; then
 fi
 cd "$ROOT" || die "无法进入程序目录：$ROOT"
 
-: > "$LOG" 2>/dev/null || true
+PY="$ROOT/.venv/bin/python"
 
-# 检测/准备 Python；失败时弹窗显示原因（从 Finder 双击没有终端，不能静默退出）
-# ensure_python.sh 的探测/下载细节重定向进 LOG，弹窗提示才能对得上日志内容
+# 快路径：.venv 已就绪就直接启动，完全不 source 外部脚本。
+# 这样即使 Finder 双击的 app 受系统权限(TCC)限制、读不了目录里的 .sh，
+# 只要依赖已装好（例如用 start.command 装过）就能正常打开前端。
+if [ -x "$PY" ] && "$PY" -c "import langchain, langchain_core" >/dev/null 2>&1; then
+    exec "$PY" splash.py "$@"
+fi
+
+# 慢路径：需要创建/修复环境。这里才 source ensure_python.sh 探测 Python。
+# 从 Finder 双击无终端，任何失败都弹窗显示原因（细节写日志）。
 source "$ROOT/ensure_python.sh" >>"$LOG" 2>&1 || die "Python 检测失败（多为联网下载失败，详见日志）"
 [ -n "$PY_BOOT" ] || die "未找到 Python 3.13.15，且自动下载失败。请检查网络后重试。"
 
-PY="$ROOT/.venv/bin/python"
 if [ ! -x "$PY" ]; then
-    # 首次启动：没有终端窗口，发一条系统通知（不阻塞），再装依赖（写日志）
     osascript -e 'display notification "首次启动正在安装依赖，可能需要几分钟，请稍候。" with title "Local Harness"' >/dev/null 2>&1 || true
     "$PY_BOOT" "$ROOT/bootstrap.py" >>"$LOG" 2>&1 || die "依赖安装失败（通常是网络问题）"
 fi
 [ -x "$PY" ] || die "虚拟环境创建失败"
 
-if [ ! -f "$ROOT/.venv/.deps_ok" ]; then
-    if ! "$PY" -c "import langchain, langchain_core" >/dev/null 2>&1; then
-        "$PY_BOOT" "$ROOT/bootstrap.py" --force >>"$LOG" 2>&1 || die "依赖修复失败"
-    fi
-    touch "$ROOT/.venv/.deps_ok" 2>/dev/null || true
+if ! "$PY" -c "import langchain, langchain_core" >/dev/null 2>&1; then
+    "$PY_BOOT" "$ROOT/bootstrap.py" --force >>"$LOG" 2>&1 || die "依赖修复失败"
 fi
+touch "$ROOT/.venv/.deps_ok" 2>/dev/null || true
 
 exec "$PY" splash.py "$@"
 '''
