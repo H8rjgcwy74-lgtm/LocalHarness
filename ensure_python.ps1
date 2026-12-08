@@ -5,7 +5,7 @@ param([string]$Root = (Get-Location).Path)
 function Test-Version([string]$exe, [string[]]$argsPrefix) {
     try {
         $out = & $exe @argsPrefix -c "import sys;print(sys.version_info[0]*10+sys.version_info[1])" 2>$null
-        if ($LASTEXITCODE -eq 0 -and [int]$out -ge 31) {
+        if ($LASTEXITCODE -eq 0 -and [int]$out -ge 41) {
             # 返回真实解释器路径，避免 "py.exe -3" 这种带参数的字符串
             $real = & $exe @argsPrefix -c "import sys;print(sys.executable)" 2>$null
             return $real.Trim()
@@ -19,7 +19,7 @@ $py = $null
 $vpy = Join-Path $Root '.venv\Scripts\python.exe'
 if (Test-Path $vpy) {
     $v = & $vpy -c "import sys;print(sys.version_info[0]*10+sys.version_info[1])" 2>$null
-    if ($LASTEXITCODE -eq 0 -and [int]$v -ge 31) { $py = $vpy }
+    if ($LASTEXITCODE -eq 0 -and [int]$v -ge 41) { $py = $vpy }
 }
 # 系统 Python / py launcher
 if (-not $py) {
