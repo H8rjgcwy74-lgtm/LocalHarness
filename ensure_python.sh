@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# 跨 Mac/Linux 的 Python 探测与免管理员安装（被启动器 source）
-# 用法：ROOT="/path/to/pkg"; source "$ROOT/ensure_python.sh"
+# 跨 Mac/Linux 的 Python 探测与免管理员安装。
+# 两种用法都支持：
+#   1) 被启动器 source：ROOT="/path/to/pkg"; source "$ROOT/ensure_python.sh" → 结果在 $PY_BOOT
+#   2) 直接执行自检：   ./ensure_python.sh [包目录] → 打印探测到的解释器路径
 # 结果：$PY_BOOT 是可用的 Python 3.13.15（找不到时才退而用其它 3.11+）
 # 说明：Finder 双击 .app 时 PATH 只有 /usr/bin，看不到 Homebrew / python.org，
 #       所以除 PATH 外还主动扫描常见全局安装路径。
 
-ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+ROOT="${ROOT:-${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}}"
 PY_BOOT=""
+
+# 兼容两种运行方式：被 source 时用 return，直接执行时用 exit
+(return 0 2>/dev/null) && _SOURCED=1 || _SOURCED=0
+_fail() {
+    echo "$1"
+    if [ "$_SOURCED" -eq 1 ]; then return 1; else exit 1; fi
+}
 
 # 版本编码：3.13 -> 3*10+13 = 43（对齐 python 的 sys.version_info[0]*10+[1]）
 _version_ge() {  # $1=解释器路径 $2=最小编码；合格则回 0
@@ -65,24 +74,32 @@ if [ -z "$PY_BOOT" ]; then
     UV="$TOOLS/uv"
     if [ ! -x "$UV" ]; then
         if ! command -v curl >/dev/null 2>&1; then
-            echo "❌ 自动安装需要 curl，请先装 curl 或手动安装 Python 3.13.15。"
-            return 1
+            _fail "❌ 自动安装需要 curl，请先装 curl 或手动安装 Python 3.13.15。"
         fi
         # 官方安装脚本，UV_INSTALL_DIR 让 uv 只落在本文件夹里
-        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$TOOLS" sh || return 1
+        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$TOOLS" sh || _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
     fi
     if [ ! -x "$UV" ]; then
-        echo "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
-        return 1
+        _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
     fi
-    "$UV" python install 3.13.15 || return 1
+    "$UV" python install 3.13.15 || _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。"
     PYPATH="$("$UV" python find 3.13.15 2>/dev/null)"
     if [ -z "$PYPATH" ] || [ ! -x "$PYPATH" ]; then
-        echo "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。"
-        return 1
+        _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。"
     fi
     PY_BOOT="$PYPATH"
     echo "已安装独立 Python: $PY_BOOT"
 fi
 
 export PY_BOOT
+
+# 直接执行时打印结果，便于手动自检（source 时不打扰）
+if [ "$_SOURCED" -eq 0 ]; then
+    if [ -n "$PY_BOOT" ]; then
+        echo "PY_BOOT=$PY_BOOT"
+        "$PY_BOOT" -c 'import sys;print("Python 版本:", sys.version.split()[0])'
+    else
+        echo "未找到可用 Python。"
+        exit 1
+    fi
+fi
