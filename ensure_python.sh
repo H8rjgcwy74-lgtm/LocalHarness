@@ -10,7 +10,7 @@ PY_BOOT=""
 VPY="$ROOT/.venv/bin/python"
 if [ -x "$VPY" ]; then
     v="$("$VPY" -c 'import sys;print(sys.version_info[0]*10+sys.version_info[1])' 2>/dev/null || echo 0)"
-    if [ "$v" -ge 31 ] 2>/dev/null; then PY_BOOT="$VPY"; fi
+    if [ "$v" -ge 41 ] 2>/dev/null; then PY_BOOT="$VPY"; fi
 fi
 
 # 1) 系统里已有的 3.11+
@@ -18,7 +18,7 @@ if [ -z "$PY_BOOT" ]; then
 for c in python3.13 python3.12 python3.11 python3 python; do
     if command -v "$c" >/dev/null 2>&1; then
         v="$("$c" -c 'import sys;print(sys.version_info[0]*10+sys.version_info[1])' 2>/dev/null || echo 0)"
-        if [ "$v" -ge 31 ] 2>/dev/null; then
+        if [ "$v" -ge 41 ] 2>/dev/null; then
             PY_BOOT="$(command -v "$c")"
             break
         fi

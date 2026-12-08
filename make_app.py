@@ -124,9 +124,12 @@ if [ ! -f "$ROOT/harness_gui.py" ]; then
 fi
 
 LOG="$ROOT/launcher_error.log"
+alert() {
+    /usr/bin/osascript -e 'on run argv' -e 'display dialog (item 1 of argv) buttons {"好"} default button 1 with icon caution' -e 'end run' "$1" >/dev/null 2>&1
+}
 die() {
     printf '%s\n' "$1" >> "$LOG" 2>/dev/null
-    osascript -e 'display dialog "Local Harness 启动失败。详情见文件夹里的 launcher_error.log（多为网络/依赖问题，联网后重试即可）。" buttons {"好"} default button 1 with icon caution' >/dev/null 2>&1
+    alert "Local Harness 启动失败：$1（详情见本文件夹里的 launcher_error.log）"
     exit 1
 }
 
