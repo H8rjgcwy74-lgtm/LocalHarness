@@ -39,6 +39,7 @@ Rather than bundling the entire Python runtime (hundreds of MB, and a separate b
 - Adding `--install` (already included in the double-click wrappers) attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
 - The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** by double-clicking the wrapper script (they contain machine-specific absolute paths).
 - The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more to re-point it.
+- On first launch the app sends a system notification while it installs dependencies (this can take a few minutes). If startup fails, a dialog explains it and details are written to `launcher_error.log` in the folder (usually a network issue — retry once online).
 - The GUI uses Python's built-in tkinter: it generally works out of the box on macOS/Windows; a few Linux distributions require the system package `python3-tk` first (a system-level package that bootstrap cannot install for you).
 
 ## 3. Interface tour

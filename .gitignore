@@ -29,6 +29,9 @@ Local Harness.desktop
 __pycache__/
 *.pyc
 
+# 启动器错误日志（运行时生成，可能含本机路径）
+launcher_error.log
+
 # macOS 系统文件
 .DS_Store
 

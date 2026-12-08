@@ -122,23 +122,40 @@ esac
 if [ ! -f "$ROOT/harness_gui.py" ]; then
     ROOT="$(cd "$HERE/../../.." && pwd)"
 fi
-if [ ! -f "$ROOT/harness_gui.py" ]; then
-    osascript -e 'display dialog "找不到 Local Harness 程序目录。请重新运行 make_app.command。" buttons {"好"} default button 1' >/dev/null 2>&1
-    exit 1
-fi
-cd "$ROOT" || exit 1
 
-source "$ROOT/ensure_python.sh" || exit 1
+LOG="$ROOT/launcher_error.log"
+die() {
+    printf '%s\n' "$1" >> "$LOG" 2>/dev/null
+    osascript -e 'display dialog "Local Harness 启动失败。详情见文件夹里的 launcher_error.log（多为网络/依赖问题，联网后重试即可）。" buttons {"好"} default button 1 with icon caution' >/dev/null 2>&1
+    exit 1
+}
+
+if [ ! -f "$ROOT/harness_gui.py" ]; then
+    die "找不到 Local Harness 程序目录。请把整个文件夹一起移动，不要单独移动应用。"
+fi
+cd "$ROOT" || die "无法进入程序目录：$ROOT"
+
+: > "$LOG" 2>/dev/null || true
+
+# 检测/准备 Python；失败时弹窗显示原因（从 Finder 双击没有终端，不能静默退出）
+source "$ROOT/ensure_python.sh" || die "Python 检测失败，详见 launcher_error.log"
+[ -n "$PY_BOOT" ] || die "未找到 Python 3.11+，且自动下载失败。请检查网络后重试。"
+
 PY="$ROOT/.venv/bin/python"
 if [ ! -x "$PY" ]; then
-    "$PY_BOOT" "$ROOT/bootstrap.py" || exit 1
+    # 首次启动：没有终端窗口，发一条系统通知（不阻塞），再装依赖（写日志）
+    osascript -e 'display notification "首次启动正在安装依赖，可能需要几分钟，请稍候。" with title "Local Harness"' >/dev/null 2>&1 || true
+    "$PY_BOOT" "$ROOT/bootstrap.py" >>"$LOG" 2>&1 || die "依赖安装失败，详见 launcher_error.log（通常是网络问题）。"
 fi
+[ -x "$PY" ] || die "虚拟环境创建失败，详见 launcher_error.log"
+
 if [ ! -f "$ROOT/.venv/.deps_ok" ]; then
     if ! "$PY" -c "import langchain, langchain_core" >/dev/null 2>&1; then
-        "$PY_BOOT" "$ROOT/bootstrap.py" --force || exit 1
+        "$PY_BOOT" "$ROOT/bootstrap.py" --force >>"$LOG" 2>&1 || die "依赖修复失败，详见 launcher_error.log。"
     fi
     touch "$ROOT/.venv/.deps_ok" 2>/dev/null || true
 fi
+
 exec "$PY" splash.py "$@"
 '''
 

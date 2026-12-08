@@ -40,6 +40,7 @@
 - 加 `--install`（双击包装已带）会尝试安装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
 - Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上双击包装脚本**现场生成**（路径需写本机绝对路径）。
 - ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**。整个文件夹移动位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。
+- 首次双击应用若需安装依赖，会发系统通知说明正在安装；安装可能需要几分钟。若启动失败会弹出提示，具体原因写在文件夹里的 `launcher_error.log`（通常是网络问题，联网后重试即可）。
 - GUI 使用 Python 自带的 tkinter：macOS/Windows 一般直接可用；少数 Linux 发行版需先安装系统包 `python3-tk`（系统级包，bootstrap 不会代为安装）。
 
 ## 3. 界面导览
