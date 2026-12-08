@@ -20,6 +20,7 @@
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
 - **首次启动全自动**：自动检测 Python 3.11+，若未安装则通过官方 `uv` 下载独立 Python 3.12（免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 6 个系统 skill。全程仅需联网一次，之后可离线使用。
+- **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时，会顺手生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
 - **启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
 - `bootstrap.py --force` 可强制重建环境。
 - 命令行可选：`.venv/bin/python harness_cli.py`（Windows 用 `.venv\Scripts\python.exe harness_cli.py`），会话命令见 `:help`。
@@ -35,7 +36,7 @@
 | Windows | 双击 `make_app.bat` | `Local Harness.lnk`（可固定到任务栏/开始菜单） | `assets/logo.ico` |
 | Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo.png` |
 
-- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本，无需命令行操作。
+- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本，无需命令行操作。`start.command/.bat/sh` 首次启动时会自动调用它生成外壳（不装到系统目录），所以你双击启动器一次之后，就可以一直双击应用启动了。
 - 加 `--install`（双击包装已带）会尝试安装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
 - Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上双击包装脚本**现场生成**（路径需写本机绝对路径）。
 - ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**。整个文件夹移动位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。
