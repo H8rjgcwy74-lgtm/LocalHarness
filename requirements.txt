@@ -1,0 +1,35 @@
+# Local Harness 依赖（Python 3.11+，建议 3.13）
+# 安装：./bootstrap.sh  或  .venv/bin/pip install -r requirements.txt
+#
+# 核心 agent 栈
+langchain==1.3.2
+langchain-openai==1.2.2
+langchain-core==1.6.5
+openai==2.54.0
+httpx==0.28.1
+pydantic==2.13.5
+python-dotenv==1.0.1
+requests==2.34.2
+
+# 文档读取（markitdown 统一 PDF/Word/PPT/HTML/CSV；magika→onnxruntime 是其硬依赖）
+markitdown==0.1.10
+pdfminer-six==20260107
+pdfplumber==0.11.11
+pypdfium2==5.15.2
+mammoth==1.13.1
+markdownify==1.2.4
+
+# 结构化写入（docx / pptx / xlsx / pdf）
+python-docx==1.2.0
+python-pptx==1.0.2
+openpyxl==3.1.5
+reportlab==5.1.3
+
+# 通用
+lxml==6.2.1
+pillow==13.0.0
+numpy==2.5.5
+
+# 视频抽帧：自带静态 ffmpeg 二进制（Mac/Linux/Windows wheel 均有），
+# 让大视频也能喂给多模态模型；无需系统安装、无需管理员权限
+imageio-ffmpeg==0.8.2

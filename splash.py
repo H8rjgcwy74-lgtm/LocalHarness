@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""
+splash.py — 极轻量启动画面（只依赖 tkinter）
+
+双击应用后先立刻显示 Logo + 名称，再加载 agent 栈，避免"半天没反应"。
+所有重型 import 都在这个窗口画出来之后才发生。
+"""
+from __future__ import annotations
+
+import tkinter as tk
+from pathlib import Path
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+NAVY = "#122A47"
+CYAN = "#48D6C8"
+BG = "#F3F7FB"
+
+
+def main() -> None:
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.configure(bg="white")
+    w, h = 420, 260
+    x = (root.winfo_screenwidth() - w) // 2
+    y = (root.winfo_screenheight() - h) // 3
+    root.geometry(f"{w}x{h}+{x}+{y}")
+
+    logo = tk.PhotoImage(file=str(ASSETS / "logo.png"))
+    frame = tk.Frame(root, bg="white")
+    frame.pack(fill="both", expand=True)
+    tk.Label(frame, image=logo, bg="white").pack(pady=(26, 10))
+    tk.Label(frame, text="Local Harness", bg="white", fg=NAVY,
+             font=("PingFang SC", 20, "bold")).pack()
+    tk.Label(frame, text="正在启动本地工作区…", bg="white", fg="#6B7C8F",
+             font=("PingFang SC", 11)).pack(pady=(6, 0))
+    bar = tk.Frame(frame, bg="#E7EEF6", height=4)
+    bar.pack(fill="x", padx=60, pady=(22, 0))
+    fill = tk.Frame(bar, bg=CYAN, height=4, width=140)
+    fill.pack(side="left")
+    tk.Label(frame, text="本地运行 · 安全日志审计", bg="white", fg="#9FB3C8",
+             font=("PingFang SC", 9)).pack(side="bottom", pady=12)
+
+    # 先画出启动画面，再加载重型依赖
+    root.update()
+    root.update_idletasks()
+
+    import harness_gui
+    harness_gui.main(splash=root)
+
+
+if __name__ == "__main__":
+    main()
