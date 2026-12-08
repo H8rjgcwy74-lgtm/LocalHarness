@@ -174,38 +174,48 @@ def make_mac_app(install: bool = False):
     if sys.platform != "darwin":
         print("  macOS .app 只在 macOS 上生成（本平台跳过）")
         return
-    app = ROOT / f"{APP_NAME}.app"
-    macos = app / "Contents" / "MacOS"
-    resources = app / "Contents" / "Resources"
-    # 就地覆盖，不删旧 app：某些目录（如受 TCC 保护的桌面文件夹）删不掉旧包，
-    # 但直接写文件可以成功。这样重跑本脚本就能更新 launcher，不必先删除。
-    try:
+
+    def build(app):
+        macos = app / "Contents" / "MacOS"
+        resources = app / "Contents" / "Resources"
         macos.mkdir(parents=True, exist_ok=True)
         resources.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        print(f"  ❌ 无法写入 {app}: {e}")
-        return
 
-    (app / "Contents" / "Info.plist").write_text(PLIST, encoding="utf-8")
-    # 存相对路径：整个文件夹搬走后 .app 仍能找到程序；旧版绝对路径也兼容
-    (resources / "root.path").write_text(
-        os.path.relpath(ROOT, start=macos) + "\n", encoding="utf-8")
-    icns = ASSETS / "logo.icns"
-    if icns.exists():
-        shutil.copy2(icns, resources / "logo.icns")
-    launcher = macos / APP_NAME
-    launcher.write_text(MAC_LAUNCHER, encoding="utf-8")
-    launcher.chmod(0o755)
-    print(f"  {app}")
+        (app / "Contents" / "Info.plist").write_text(PLIST, encoding="utf-8")
+        # 存相对路径：整个文件夹搬走后 .app 仍能找到程序；旧版绝对路径也兼容
+        (resources / "root.path").write_text(
+            os.path.relpath(ROOT, start=macos) + "\n", encoding="utf-8")
+        icns = ASSETS / "logo.icns"
+        if icns.exists():
+            shutil.copy2(icns, resources / "logo.icns")
+        launcher = macos / APP_NAME
+        launcher.write_text(MAC_LAUNCHER, encoding="utf-8")
+        launcher.chmod(0o755)
+        print(f"  {app}")
+        return app
+
+    # 主 app：尝试删旧再建（新 bundle / 新 inode，避免 LaunchServices 缓存旧 launcher）。
+    # 删不掉（如受 TCC 保护的目录）才退而就地覆盖写文件。
+    app = ROOT / f"{APP_NAME}.app"
+    try:
+        if app.exists():
+            shutil.rmtree(app)
+        built = build(app)
+    except Exception:
+        built = build(app)  # 就地覆盖（mkdir exist_ok + write 截断）
     if install:
-        dst = Path.home() / "Applications" / app.name
+        dst = Path.home() / "Applications" / built.name
         if dst.parent.exists():
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(app, dst)
-            print(f"  已安装到 {dst}")
+            try:
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(built, dst)
+                print(f"  已安装到 {dst}")
+            except Exception as e:
+                print(f"  ⚠️ 安装到 {dst} 失败: {e}")
         else:
             print("  ⚠️ ~/Applications 不存在，跳过安装")
+    return built
 
 
 DESKTOP = '''[Desktop Entry]
