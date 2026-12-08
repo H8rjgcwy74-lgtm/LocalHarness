@@ -20,6 +20,7 @@ A single-window desktop application named **Local Harness**, using the bundled L
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
 - **Fully automatic first launch**: Python 3.11+ is detected automatically; if missing, a standalone Python 3.12 is downloaded via the official `uv` (no admin rights, no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 6 system skills are installed. Internet access is needed only once; afterwards the app works offline.
+- **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
 - **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
 - `bootstrap.py --force` forces an environment rebuild.
 - CLI is optional: `.venv/bin/python harness_cli.py` (on Windows use `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
@@ -34,7 +35,7 @@ Rather than bundling the entire Python runtime (hundreds of MB, and a separate b
 | Windows | Double-click `make_app.bat` | `Local Harness.lnk` (pin to taskbar/Start) | `assets/logo.ico` |
 | Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo.png` |
 
-- The generator `make_app.py` detects the current OS automatically; `.command/.bat/.sh` are double-click wrappers, no command line needed.
+- The generator `make_app.py` detects the current OS automatically; `.command/.bat/.sh` are double-click wrappers, no command line needed. The `start` scripts call it on first launch to create the shell (without installing to system directories), so after launching once via the starter you can just double-click the app from then on.
 - Adding `--install` (already included in the double-click wrappers) attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
 - The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** by double-clicking the wrapper script (they contain machine-specific absolute paths).
 - The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more to re-point it.

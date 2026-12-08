@@ -20,4 +20,10 @@ if [ ! -f "$ROOT/.venv/.deps_ok" ]; then
     touch "$ROOT/.venv/.deps_ok" 2>/dev/null || true
 fi
 
+# 首次启动顺手生成应用外壳（Local Harness.desktop）
+if [ ! -f "$ROOT/Local Harness.desktop" ] && [ -f "$ROOT/make_app.py" ]; then
+    echo "首次启动：正在生成 Local Harness.desktop ..."
+    "$PY" "$ROOT/make_app.py" >/dev/null 2>&1 || true
+fi
+
 exec "$PY" splash.py "$@"

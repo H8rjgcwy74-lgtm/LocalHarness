@@ -24,6 +24,11 @@ if not exist "%ROOT%\.venv\.deps_ok" (
     echo ok> "%ROOT%\.venv\.deps_ok"
 )
 
+if not exist "%ROOT%\Local Harness.lnk" if exist "%ROOT%\make_app.py" (
+    echo 首次启动：正在生成 Local Harness.lnk ...
+    "%PY%" "%ROOT%\make_app.py" >nul 2>&1
+)
+
 start "" "%PY%" splash.py %*
 exit /b 0
 
