@@ -37,14 +37,45 @@ def _py_version(exe: str) -> tuple[int, int] | None:
         return None
 
 
+# 固定版本：uv 兜底下载时一律装这个版本，避免版本漂移
+PYTHON_VERSION = "3.13.15"
+
+
+def _global_python() -> str | None:
+    """主动扫描常见全局安装路径（Finder 双击时 PATH 只有 /usr/bin 看不到它们）。"""
+    if sys.platform == "win32":
+        cands = [
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python313\python.exe"),
+            r"C:\Python313\python.exe",
+            r"C:\Program Files\Python313\python.exe",
+        ]
+    else:
+        cands = [
+            "/usr/local/bin/python3.13", "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+            os.path.expanduser("~/hb/bin/python3.13"),
+            os.path.expanduser("~/homebrew/bin/python3.13"),
+            os.path.expanduser("~/.pyenv/versions/3.13.15/bin/python3"),
+            os.path.expanduser("~/miniconda3/bin/python3"),
+            os.path.expanduser("~/anaconda3/bin/python3"),
+        ]
+    for exe in cands:
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            v = _py_version(exe)
+            if v and v >= MIN:
+                return exe
+    return None
+
+
 def _uv_python() -> str | None:
-    """本机没有 3.11+ 时，用官方 uv 下载免管理员的独立 Python。"""
+    """本机没有 3.11+ 时，用官方 uv 下载免管理员的独立 Python（固定 3.13.15）。"""
     tools = ROOT / ".tools"
     if not tools.exists():
         tools.mkdir(parents=True)
     uv = tools / ("uv.exe" if sys.platform == "win32" else "uv")
     if not uv.exists():
-        print("未检测到 Python 3.11+，正在下载独立 Python（uv，免管理员）...")
+        print(f"未检测到 Python 3.11+，正在下载独立 Python {PYTHON_VERSION}（uv，免管理员）...")
         try:
             if sys.platform == "win32":
                 env = dict(os.environ, UV_INSTALL_DIR=str(tools))
@@ -64,8 +95,8 @@ def _uv_python() -> str | None:
         print("❌ uv 未下载成功，请手动安装 Python 3.11+。")
         return None
     try:
-        subprocess.check_call([str(uv), "python", "install", "3.12"])
-        out = subprocess.check_output([str(uv), "python", "find", "3.12"],
+        subprocess.check_call([str(uv), "python", "install", PYTHON_VERSION])
+        out = subprocess.check_output([str(uv), "python", "find", PYTHON_VERSION],
                                       stderr=subprocess.DEVNULL)
         return out.decode().strip()
     except Exception as e:
@@ -98,6 +129,10 @@ def find_python() -> str | None:
         v = _py_version(exe)
         if v and v >= MIN:
             return exe
+    # PATH 找不到（如 Finder 双击，PATH 只有 /usr/bin）时，主动扫描全局安装路径
+    found = _global_python()
+    if found:
+        return found
     return _uv_python()
 
 

@@ -1,6 +1,9 @@
 # Windows 的 Python 探测与免管理员安装（由 start.bat / make_app.bat 调用）
 # 用法: $py = & .\ensure_python.ps1 -Root "包目录"
+# uv 兜底一律装固定版本 3.13.15；PATH 找不到时主动扫描全局安装路径。
 param([string]$Root = (Get-Location).Path)
+
+$PY_VERSION = "3.13.15"
 
 function Test-Version([string]$exe, [string[]]$argsPrefix) {
     try {
@@ -30,16 +33,32 @@ foreach ($name in @('python3.13','python3.12','python3.11','python3','python')) 
     }
 }
 if (-not $py -and (Get-Command py -ErrorAction SilentlyContinue)) {
-    foreach ($flag in @('-3.12','-3.11','-3')) {
+    foreach ($flag in @('-3.13','-3.12','-3.11','-3')) {
         $candidate = Test-Version 'py' @($flag)
         if ($candidate) { $py = $candidate; break }
     }
 }
 }
-
-# 没有就下载 uv（官方单文件）+ 独立 Python，不碰系统目录
+# 主动扫描全局安装路径（python.org / CPython 官方安装包默认位置）
 if (-not $py) {
-    Write-Host "未检测到 Python 3.11+，正在自动下载独立 Python（uv，免管理员）..."
+    $globals = @(
+        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
+        "C:\Python313\python.exe",
+        "C:\Program Files\Python313\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe"
+    )
+    foreach ($g in $globals) {
+        if (Test-Path $g) {
+            $candidate = Test-Version $g @()
+            if ($candidate) { $py = $candidate; break }
+        }
+    }
+}
+
+# 没有就下载 uv（官方单文件）+ 固定版本独立 Python，不碰系统目录
+if (-not $py) {
+    Write-Host "未检测到 Python 3.11+，正在自动下载独立 Python $PY_VERSION（uv，免管理员）..."
     $tools = Join-Path $Root '.tools'
     if (-not (Test-Path $tools)) { New-Item -ItemType Directory -Force -Path $tools | Out-Null }
     $env:UV_INSTALL_DIR = $tools
@@ -54,9 +73,9 @@ if (-not $py) {
         Write-Host "❌ uv 未找到，请手动安装 Python 3.11+ 后重试。"
         exit 1
     }
-    & $uv python install 3.12
+    & $uv python install $PY_VERSION
     if ($LASTEXITCODE -ne 0) { exit 1 }
-    $found = & $uv python find 3.12
+    $found = & $uv python find $PY_VERSION
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $found)) {
         Write-Host "❌ 独立 Python 安装失败，请检查网络后重试。"
         exit 1

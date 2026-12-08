@@ -19,7 +19,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
-- **首次启动全自动**：自动检测 Python 3.11+，若未安装则通过官方 `uv` 下载独立 Python 3.12（免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 6 个系统 skill。全程仅需联网一次，之后可离线使用。
+- **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 6 个系统 skill。全程仅需联网一次，之后可离线使用。
 - **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时，会顺手生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
 - **启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
 - `bootstrap.py --force` 可强制重建环境。
