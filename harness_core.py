@@ -38,6 +38,8 @@ from typing import Any, Callable
 log = logging.getLogger("harness")
 
 # 自包含：所有依赖都在本文件夹内（minicpm_compat / skills_catalog 与 core 同目录）
+import app_paths
+
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
@@ -67,7 +69,12 @@ AGENT_HIDDEN = ("audit", "sessions")
 # ============================================================
 
 def default_workspace() -> Path:
-    """默认工作区 = 本脚本所在目录下的 data/，让代码+数据+venv+skill 一起搬走。"""
+    """
+    默认工作区：源码模式放在程序文件夹 data/（便于搬走），
+    打包模式放在用户数据目录（bundle 可能只读/受 TCC 保护，不能写）。
+    """
+    if app_paths.is_frozen():
+        return app_paths.data_dir()
     return (Path(__file__).resolve().parent / "data")
 
 

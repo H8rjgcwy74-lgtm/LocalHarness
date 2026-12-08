@@ -17,8 +17,10 @@ from typing import Any
 
 log = logging.getLogger("harness")
 
-HERE = Path(__file__).resolve().parent
-ENV_PATH = HERE / ".env"
+import app_paths
+
+# 打包后 .env 不能放 bundle（可能只读/每次重置），统一写到用户数据目录
+ENV_PATH = app_paths.env_path()
 
 DEFAULTS = {
     "LOCAL_BASE_URL": "http://127.0.0.1:1235/v1",

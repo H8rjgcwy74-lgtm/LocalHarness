@@ -12,9 +12,10 @@ import tkinter as tk
 from pathlib import Path
 
 import i18n
+import app_paths
 from i18n import t
 
-ASSETS = Path(__file__).resolve().parent / "assets"
+ASSETS = app_paths.resource("assets")
 NAVY = "#122A47"
 CYAN = "#48D6C8"
 BG = "#F3F7FB"
@@ -28,7 +29,7 @@ def main() -> None:
         if i + 1 < len(sys.argv):
             env_path = sys.argv[i + 1]
     if env_path is None:
-        env_path = Path(__file__).resolve().parent / ".env"
+        env_path = app_paths.env_path()
     i18n.load_from_env(env_path)
 
     root = tk.Tk()

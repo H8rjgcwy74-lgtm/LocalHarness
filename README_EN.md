@@ -27,7 +27,37 @@ A single-window desktop application named **Local Harness**, using the bundled L
 
 ## 2. Launch like a native application (Logo + name "Local Harness")
 
-Rather than bundling the entire Python runtime (hundreds of MB, and a separate build per platform), a **native application shell** is generated that points at the `.venv + harness_gui.py` in this folder. Code, data, and skills still travel with the folder.
+Two options — **A (self-contained app)** is recommended:
+
+### A. Self-contained app (recommended, macOS)
+
+The Python interpreter, all dependencies, code, and resources are bundled into a single `.app`. Double-clicking needs zero external pieces — no `.venv`, no system Python, no reading anything from the program folder. The app can therefore live anywhere (including privacy-protected locations such as the Desktop) and be dragged freely.
+
+**Build it yourself** (deps + PyInstaller must be installed first):
+
+```bash
+.venv/bin/pip install pyinstaller
+.venv/bin/python build_app.py
+```
+
+The result is `dist/Local Harness.app` (~250 MB, includes the Python runtime). `build_app.py --install` also copies it to `~/Applications`.
+
+**Where data lives**: independent of the app's location, always in the user data directory (never lost, never scattered):
+
+```
+~/Library/Application Support/Local Harness/
+├── .env                    # API key / model config (0600 permissions)
+└── data/                   # sessions / audit / uploads / skills / caches
+```
+
+The `LOCAL_HARNESS_HOME` environment variable can override this (rarely needed). To migrate machines, copy that directory over — it is the complete user state.
+
+- Build script: `build_app.py` (PyInstaller, with macOS-specific bundle layout handling).
+- ~250 MB is the cost of being self-contained; use the lightweight shell below if size matters.
+
+### B. Lightweight application shell (default, cross-platform)
+
+No Python runtime is bundled (only a few MB); a **native shell** points at `.venv + harness_gui.py` in this folder. Code, data, and skills travel with the folder.
 
 | OS | Generate (double-click preferred) | App entry point | Icon |
 |---|---|---|---|
@@ -35,12 +65,13 @@ Rather than bundling the entire Python runtime (hundreds of MB, and a separate b
 | Windows | Double-click `make_app.bat` | `Local Harness.lnk` (pin to taskbar/Start) | `assets/logo.ico` |
 | Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo.png` |
 
-- The generator `make_app.py` detects the current OS automatically; `.command/.bat/.sh` are double-click wrappers, no command line needed. The `start` scripts call it on first launch to create the shell (without installing to system directories), so after launching once via the starter you can just double-click the app from then on.
-- Adding `--install` (already included in the double-click wrappers) attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
-- The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** by double-clicking the wrapper script (they contain machine-specific absolute paths).
-- The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more to re-point it.
-- On first launch the app sends a system notification while it installs dependencies (this can take a few minutes). If startup fails, a dialog explains it and details are written to `launcher_error.log` in the folder (usually a network issue — retry once online).
-- The GUI uses Python's built-in tkinter: it generally works out of the box on macOS/Windows; a few Linux distributions require the system package `python3-tk` first (a system-level package that bootstrap cannot install for you).
+- The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch, so after launching once via the starter you can just double-click the app.
+- Adding `--install` attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
+- The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** (they contain machine-specific absolute paths).
+- The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more.
+- ⚠️ On macOS, if the folder sits in a privacy-protected location (e.g. the Desktop), a Finder-launched shell can be blocked by TCC from reading `.venv`. In that case use option A's self-contained app, or move the folder to a non-protected location such as your home directory.
+- On first launch the app sends a system notification while installing dependencies (a few minutes). Failures show a dialog and details go to `launcher_error.log` in the folder (usually a network issue — retry once online).
+- The GUI uses Python's built-in tkinter: generally works out of the box on macOS/Windows; a few Linux distributions need the system package `python3-tk` first (which bootstrap cannot install for you).
 
 ## 3. Interface tour
 
@@ -107,6 +138,7 @@ Colored category badges + readable details (e.g. "Tool call · tool=read_file"),
 - **`.venv/` is neither committed nor cross-platform**: it contains machine-compiled binaries and cannot be shared between macOS/Linux/Windows; a new machine rebuilds it automatically from `requirements.txt`.
 - **`.gitignore` excludes**: `.env` (keys), `.venv/`, `.tools/`, `data/workspace/` (uploads and artifacts), `data/skills/` (runtime skill directory, including skills you import), `data/audit/`, `data/sessions/`, `SKILL_AUDIT.md`, caches, `.DS_Store`, and machine-generated `.app/.lnk/.desktop`.
 - To use a different workspace location, pass `--workspace /path/to/other` explicitly (default is `data/` next to the scripts).
+- **The self-contained app (option A) stores data in `~/Library/Application Support/Local Harness/`**, independent of the app's location; to migrate machines just copy that directory — the app itself can be placed or dragged anywhere.
 - The dependency list is a standard **`requirements.txt`**.
 
 ---
