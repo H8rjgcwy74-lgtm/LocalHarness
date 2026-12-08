@@ -175,12 +175,16 @@ def make_mac_app(install: bool = False):
         print("  macOS .app 只在 macOS 上生成（本平台跳过）")
         return
     app = ROOT / f"{APP_NAME}.app"
-    if app.exists():
-        shutil.rmtree(app)
     macos = app / "Contents" / "MacOS"
     resources = app / "Contents" / "Resources"
-    macos.mkdir(parents=True)
-    resources.mkdir(parents=True)
+    # 就地覆盖，不删旧 app：某些目录（如受 TCC 保护的桌面文件夹）删不掉旧包，
+    # 但直接写文件可以成功。这样重跑本脚本就能更新 launcher，不必先删除。
+    try:
+        macos.mkdir(parents=True, exist_ok=True)
+        resources.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        print(f"  ❌ 无法写入 {app}: {e}")
+        return
 
     (app / "Contents" / "Info.plist").write_text(PLIST, encoding="utf-8")
     # 存相对路径：整个文件夹搬走后 .app 仍能找到程序；旧版绝对路径也兼容
