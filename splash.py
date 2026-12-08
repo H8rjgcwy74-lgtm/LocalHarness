@@ -7,8 +7,12 @@ splash.py — 极轻量启动画面（只依赖 tkinter）
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from pathlib import Path
+
+import i18n
+from i18n import t
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 NAVY = "#122A47"
@@ -17,6 +21,16 @@ BG = "#F3F7FB"
 
 
 def main() -> None:
+    # 读语言（复用极轻量 i18n，仅标准库），与 .env 保持一致
+    env_path = None
+    if "--env" in sys.argv:
+        i = sys.argv.index("--env")
+        if i + 1 < len(sys.argv):
+            env_path = sys.argv[i + 1]
+    if env_path is None:
+        env_path = Path(__file__).resolve().parent / ".env"
+    i18n.load_from_env(env_path)
+
     root = tk.Tk()
     root.overrideredirect(True)
     root.configure(bg="white")
@@ -31,13 +45,13 @@ def main() -> None:
     tk.Label(frame, image=logo, bg="white").pack(pady=(26, 10))
     tk.Label(frame, text="Local Harness", bg="white", fg=NAVY,
              font=("PingFang SC", 20, "bold")).pack()
-    tk.Label(frame, text="正在启动本地工作区…", bg="white", fg="#6B7C8F",
+    tk.Label(frame, text=t("splash.starting"), bg="white", fg="#6B7C8F",
              font=("PingFang SC", 11)).pack(pady=(6, 0))
     bar = tk.Frame(frame, bg="#E7EEF6", height=4)
     bar.pack(fill="x", padx=60, pady=(22, 0))
     fill = tk.Frame(bar, bg=CYAN, height=4, width=140)
     fill.pack(side="left")
-    tk.Label(frame, text="本地运行 · 安全日志审计", bg="white", fg="#9FB3C8",
+    tk.Label(frame, text=t("sidebar.footer"), bg="white", fg="#9FB3C8",
              font=("PingFang SC", 9)).pack(side="bottom", pady=12)
 
     # 先画出启动画面，再加载重型依赖
