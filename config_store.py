@@ -32,6 +32,11 @@ DEFAULTS = {
     "DATA_BASE_URL": "",
     "DATA_MODEL": "",
     "DASHSCOPE_API_KEY": "",
+    # 高级权限开关（默认关闭；agent 无法修改本文件，见 harness_core 禁区）
+    "HARNESS_FULL_ACCESS": "0",   # 1 = agent 可读写账户权限范围内的任意文件
+    "HARNESS_ALLOW_EXEC": "0",    # 1 = 注册 run_bash/run_python（每条仍需 GUI 确认）
+    # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
+    "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
 }
 SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY"}
 CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
@@ -39,6 +44,11 @@ CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
 
 def env_path(path: str | None = None) -> Path:
     return Path(path).resolve() if path else ENV_PATH
+
+
+def enabled(values: dict[str, str], key: str) -> bool:
+    """开关配置：1/true/yes/on 视为开启（大小写不敏感）。"""
+    return str(values.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _parse(text: str) -> dict[str, str]:

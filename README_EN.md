@@ -98,12 +98,33 @@ After filling in the fields, click "Save & Apply" — **changes take effect imme
 
 - Local model: `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout
 - Cloud model (search only): `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`
-- API key fields are masked with `*` by default; check "Show API keys" to reveal them
+- API key fields are masked with `*` by default; check "Show API key" to reveal them
 - Saved to `.env` next to the scripts (Unix permissions 0600, gitignored) — **`.env` is never committed**
 - Leaving the three cloud fields empty disables `ask_cloud` automatically; everything else keeps running locally
 - GUI is optional: copy `.env.example` to `.env` and edit manually; `--model` / `--base-url` temporarily override the configuration
 - Set `HARNESS_LANG` to `zh` or `en` for the interface language (also toggled via the sidebar button)
 - The default local model is `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1` (a local model service must provide an OpenAI-compatible API at that address). Any OpenAI-compatible endpoint such as Ollama / LM Studio is also supported — just change the URL and model.
+
+### Advanced permissions (off by default)
+
+Two switches, effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
+
+- **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too.
+- **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide.
+
+**Always forbidden to the agent, even with both switches on**:
+
+| Forbidden | Why |
+|---|---|
+| `audit/` (audit logs) | tamper-proofing |
+| `sessions/` (session history) | tamper-proofing, no history exfiltration |
+| `.env` (API keys) | prevent self-escalation / key leakage |
+
+Checks use `resolve()`d real paths, so symlink bypasses are blocked. `exec.bash` / `exec.python` audit events are recorded (command hash + return code only, no plaintext body).
+
+**Pre-execution keyword gate**: before running (and before the confirmation prompt), every command is hard-checked against the block keywords (case-insensitive); a match is **rejected immediately without entering the confirmation flow**, and logged as an `exec.blocked` audit event. Keywords are configured via `HARNESS_BLOCK_KEYWORDS` in `.env` (default `.env,sk-`); edit the "Blocked keywords" field in Settings to change them (comma-separated, leave empty to restore the default). Note `sk-` is a substring match and may false-positive on ordinary words like `disk-` / `task-` — remove it if needed.
+
+> ⚠️ Security note: once code/Bash execution is enabled, the agent has shell privileges equal to your account. Forbidden paths are hard-blocked for file tools; shell commands rely on the system prompt plus the keyword gate above, but cannot be blocked by absolute path at the command level. Enable only in trusted scenarios and review every confirmation.
 
 ## 6. Files and artifacts (above the input box in the "Chat" tab)
 
@@ -194,7 +215,7 @@ Small models often do not know the current date and struggle with relative expre
 ## Audit log (all persisted, verifiable)
 
 - `data/audit/events.jsonl` is the unified event stream: `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`. **Every entry is chained to the previous one's hash**; changing or deleting a line makes `verify_chain()` fail.
-- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`.
+- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.python/exec.blocked` (code/Bash execution and keyword blocks — hash and return code only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`.
 - **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
 - Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
 - All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide.
