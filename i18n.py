@@ -26,6 +26,7 @@ TEXT: dict[str, dict[str, str]] = {
     "brand.sub": {"zh": "本地运行 · 私密工作区",
                   "en": "Local only · Private workspace"},
     "sessions": {"zh": "会 话", "en": "SESSIONS"},
+    "search.placeholder": {"zh": "搜索会话…", "en": "Search sessions…"},
     "new": {"zh": "新建", "en": "New"},
     "delete": {"zh": "删除", "en": "Delete"},
     "clear": {"zh": "清空", "en": "Clear"},
@@ -54,6 +55,8 @@ TEXT: dict[str, dict[str, str]] = {
     "confirm": {"zh": "确认", "en": "Confirm"},
     "you": {"zh": "你", "en": "You"},
     "agent": {"zh": "agent", "en": "agent"},
+    "theme.dark": {"zh": "深色", "en": "Dark"},
+    "theme.light": {"zh": "浅色", "en": "Light"},
     "busy": {"zh": "agent 正在回复，请等结束后再操作。",
              "en": "The agent is replying; please wait until it finishes."},
 
@@ -80,6 +83,7 @@ TEXT: dict[str, dict[str, str]] = {
     "video.chip": {"zh": "▶ 视频 {name}（点击播放）",
                    "en": "▶ Video {name} (click to play)"},
     "tool.calls": {"zh": "调用工具: {summary}", "en": "Tool calls: {summary}"},
+    "nav.title": {"zh": "历史导航", "en": "History"},
 
     # ---- 技能 tab ----
     "skills.title": {"zh": "技能管理", "en": "Skills"},
@@ -211,7 +215,7 @@ TEXT: dict[str, dict[str, str]] = {
     "toast.config_empty": {"zh": "本地模型的 Base URL 和 Model 不能为空。",
                            "en": "Local model Base URL and Model cannot be empty."},
     "toast.lang": {"zh": "界面语言已切换为 English", "en": "Interface language set to 中文"},
-    "toast.files_insert": {"zh": "请处理这些文件：\n", "en": "Please handle these files:\n"},
+    "toast.files_insert": {"zh": "请处理这些文件：", "en": "Please handle these files:"},
     "toast.uploaded_inline": {"zh": "已上传 {n} 个文件：\n", "en": "Uploaded {n} file(s):\n"},
 
     # ---- 对话框标题 / 确认 ----

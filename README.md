@@ -79,8 +79,11 @@
 
 - **侧栏**：Logo + "Local Harness" 标识；会话列表（点选切换、双击改名）；新建 / 删除 / 清空 / 改名；本地 / 云模型状态卡片；底部「纯本地化运行·安全日志审计」。
 - **顶栏**：当前会话标题 + 右上角「仅本地运行」青色徽标。
-- **界面语言**：侧栏左下角「Language」按钮一键切换**中文 / English**，即时生效、无需重启；选择写入 `.env` 的 `HARNESS_LANG`，下次启动保持。启动画面也跟随该语言。
-- 视觉：白底圆角 Logo；分段圆角 tab（选中白底深蓝字）；对话按角色着色；空会话居中 Logo 欢迎页；日志按类型彩色徽标。
+- **界面语言**：侧栏左下角语言按钮（显示 `EN` / `中文`）一键切换**中文 / English**，即时生效、无需重启；选择写入 `.env` 的 `HARNESS_LANG`，下次启动保持。启动画面也跟随该语言。
+- **深浅色主题**：语言按钮旁边的 `☾ 深色` / `☀ 浅色` 按钮手动切换；**默认自动跟随系统深浅色**（约每 5 秒检测一次），一旦手动点按即固定为该模式、不再跟随。切换即时生效、无需重启。
+- **窗口自适应**：默认窗口大小 1320×820，可随意拖动边角缩放；侧栏宽度与会话列表高度按窗口比例自适应（默认尺寸下观感不变）。
+- **历史导航栏**：把鼠标移到对话区右侧滚动条上，弹出「历史导航」浮层，列出本会话所有用户指令；点某条即可跳到对应位置，浮层右侧进度线标示当前阅读位置。鼠标移开自动收起。
+- **视觉**：白底圆角 Logo；分段圆角 tab（选中白底深蓝字）；对话按角色着色，用户消息靠右、助手靠左；空会话居中 Logo 欢迎页；日志按类型彩色徽标。滚动条为深色圆角胶囊细条，与界面融合。
 
 ## 4. 会话管理
 
@@ -99,13 +102,16 @@
 - 保存到脚本同级的 `.env`（Unix 权限 0600，已 gitignore），**`.env` 绝不入库**
 - 云三项留空 → `ask_cloud` 自动禁用，其余照常本地运行
 - 也可不使用 GUI：复制 `.env.example` 为 `.env` 手动修改；`--model` / `--base-url` 可临时覆盖配置
-- `HARNESS_LANG=zh|en` 设置界面语言（也可在侧栏按钮切换）
+- `HARNESS_LANG` 设为 `zh` 或 `en` 设置界面语言（也可在侧栏按钮切换）
 - 本地模型默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`（需本地模型服务在该地址提供 OpenAI 兼容接口）。也支持 Ollama / LM Studio 等任意 OpenAI 兼容端点，修改 URL + model 即可。
 
 ## 6. 文件与产物（「对话」tab 输入框上方）
 
-- **上传文件**：点「＋ 上传文件」选一个或多个文件，自动复制到 `workspace/uploads/`（agent 自由读写区），路径自动填进输入框方便发送给 agent；图片立即显示缩略图。
+- **上传文件**：点「＋ 上传文件」选一个或多个文件，自动复制到 `workspace/uploads/`（agent 自由读写区），路径自动填进输入框方便发送给 agent。
+- **拖放上传**：直接把本机文件从 Finder / 资源管理器**拖到对话区**，松手即上传——行为与点「＋ 上传文件」一致（含空格的文件名也正确识别）。拖入时对话区描青色边提示可释放。
+- **输入框里的文件胶囊**：上传后文件在输入框中显示为**圆角胶囊标签**（蓝色文档/图片图标 + 文件名），而不是裸露的 markdown 路径；文字与胶囊可自然混排、不换行。胶囊只需**退格 / Delete 一次即可整块删除**（不会残留括号或半个链接）。发送时仍以完整路径传给 agent。
 - **产物另存为**：点「产物另存为」选 `workspace/` 里 agent 生成的产物（docx/pptx/xlsx/pdf/图片等），再选本机目标位置保存出去。
+- **对话里的文件链接**：消息中的本地文件引用渲染成圆角胶囊（图标 + 文件名），点击用系统默认程序打开、右键另存到本机；长网址自动缩短为「域名/文件名」显示，点击仍打开完整链接，避免撑破排版。行内代码里的 URL 按原样显示、不被误转。
 - **聊天图片预览**：消息里出现图片路径（如 `workspace/uploads/x.png`）自动显示缩略图，**点击用系统看图程序打开大图**。
 - **多模态 / 纯文本自适应**：图片和视频都会随消息一起发给模型。原生多模态模型（如 Qwen-VL、GPT-4o 兼容端点）能**直接看图/看视频**；纯文本模型自动降级，把媒体以路径文字附上，不会报错。
   - **大视频自动抽帧**：视频超过 20MB、或模型不支持 `video_url` 时，自动从视频中**均匀抽取最多 8 帧 JPEG**（最长边 768px）发给模型——只要求模型能看图，不受文件大小限制，请求体从几十 MB 降到几十 KB。抽帧由随依赖安装的静态 ffmpeg 完成（`imageio-ffmpeg`，无需系统安装），结果按视频内容缓存到 `data/doc_cache/frames/`，重复发送不再解码；抽帧组件缺失时自动降级为路径文字。
@@ -188,7 +194,7 @@
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
-- 事件类型：`session.create|switch|delete|clear|rename`、`message.user|assistant`、`tool.call|result|error`、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update|cloud_update`、`skill.import|trust|delete|reinstall_seed`、`file.upload|save_as`、`log.export`、`warning`、`chat.error`。
+- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
 - 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。
@@ -212,7 +218,7 @@
 
 - **纯文本**：`write_file` / `append_to_file`（追加）/ `edit_file`（精确替换），限 `workspace/` 内。
 - **结构化文档**：`write_document(path, kind, spec)`，`kind ∈ docx/pptx/xlsx/pdf`，agent 给 JSON spec，代码渲染成**真正的二进制文件**（避免由 agent 拼接二进制）。spec 格式：
-  - `docx`: `{"title": "...", "blocks": [{"type":"paragraph|heading|bullet|number|table", "text":"...", "level":1, "rows":[[...]]}]}`
+  - `docx`: `{"title": "...", "blocks": [{"type":"paragraph/heading/bullet/number/table", "text":"...", "level":1, "rows":[[...]]}]}`
   - `pptx`: `{"slides": [{"title":"...", "bullets":["..."]}]}`
   - `xlsx`: `{"sheets": [{"name":"...", "rows":[["单元格",123], ...]}]}`
   - `pdf`: `{"title":"...", "lines":["行",{"text":"行"}], "font_size":11}`（内置中文字体，支持中文）
