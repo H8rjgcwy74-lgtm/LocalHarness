@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import re
 import json
 import math
 import tempfile
@@ -17,7 +18,7 @@ import threading
 import queue
 import webbrowser
 import tkinter as tk
-from tkinter import ttk, scrolledtext, filedialog, font as tkfont
+from tkinter import ttk, scrolledtext, filedialog, simpledialog, font as tkfont
 from pathlib import Path
 
 from harness_core import (
@@ -26,6 +27,15 @@ from harness_core import (
 import config_store
 import skill_manager
 import file_bridge
+import md_render
+
+# 拖放文件支持（import 时 tkinterdnd2 自动给 BaseWidget 打上所需方法）
+try:
+    import tkinterdnd2
+    _DND_AVAILABLE = True
+except Exception:
+    _DND_AVAILABLE = False
+import theme
 import i18n
 from i18n import t
 
@@ -39,6 +49,8 @@ CARD = "#FFFFFF"
 TEXT = "#1E2D3D"
 MUTED = "#7B8CA0"
 LINE = "#E2EAF3"
+# 由主题系统覆盖上面这些常量 + 注入语义色（SIDE_BG / TAB_BG / CHAT_* 等）
+theme.apply(globals())
 
 import app_paths
 ASSETS = app_paths.resource("assets")
@@ -53,6 +65,50 @@ def _content_text(m) -> str:
     if isinstance(c, list):
         c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
     return str(c)
+
+
+def _tool_summary(text: str, limit: int = 90) -> str:
+    """把工具消息（可能是一大坨 JSON/正文）压成一行人类可读摘要。"""
+    import re as _re
+    s = (text or "").strip()
+    if not s:
+        return "工具调用"
+    # 无信息量的结果：统一成一句，别显示孤零零的 "ok"
+    if s.lower() in ("ok", "success", "done", "true", "完成"):
+        return "✓ 完成"
+    # 优先从 "调用工具: read_file(...)" / "Tool calls: read_file(...)" 里提工具名
+    m = _re.search(r"(?:调用工具|Tool calls?)\s*[:：]\s*([\w.]+)", s)
+    if m:
+        name = m.group(1)
+        # 多个工具名（逗号分隔）也一并保留
+        rest = s[m.end():].strip(" ,，()（）")
+        if rest and _re.match(r"^[\w.,\s]+$", rest):
+            name += ", " + rest.strip()
+        return f"⚙ {name}"
+    # 直接是工具结果的 JSON：取首个 key 或压成短文本
+    if s.startswith("{"):
+        km = _re.match(r'\{\s*"?([\w.]+)"?\s*[:：]', s)
+        if km:
+            key = km.group(1)
+            return f"⚙ {key}" if not s.startswith('{"path"') else f"⚙ read_file · {key}"
+    # 其它：压成单行
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _nav_summary_text(text: str, limit: int = 12) -> str:
+    """历史指令列表的短标题：取首行、去掉路径/代码块尾巴，避免与正文撞脸。"""
+    import re as _re
+    s = (text or "").strip()
+    first = s.splitlines()[0].strip() if s else ""
+    # 去掉 `workspace/...`、纯路径、代码块等尾巴
+    first = _re.sub(r"`[^`]*`", "", first).strip()
+    first = _re.split(r"\s*workspace[/\\]", first)[0].strip()
+    first = _re.sub(r"\s+", " ", first).strip(" ，,。.;；:：")
+    if not first:
+        first = s.splitlines()[0].strip() if s else "…"
+    first = " ".join(first.split())
+    return (first[:limit] + "…") if len(first) > limit else (first or "…")
 
 
 def _open_path(p: Path):
@@ -82,17 +138,106 @@ def _round_points(x1, y1, x2, y2, r):
     return pts
 
 
+class PillScrollbar(tk.Canvas):
+    """自绘圆角胶囊滚动条：macOS 风格细条，支持拖动/点击轨道/滚轮联动。
+
+    通过 set(first, last) 接收 Treeview 的 yscrollcommand 回调，
+    通过 command(fraction) 通知 Treeview 跳转（yview_moveto）。
+    """
+    def __init__(self, master, command=None, *, width=8, bg="#1E1E1E",
+                 thumb="#6B7280", thumb_active="#8A93A0", pad=2):
+        super().__init__(master, width=width, bg=bg, highlightthickness=0, bd=0)
+        self._cmd = command
+        self._bg = bg
+        self._thumb = thumb
+        self._thumb_active = thumb_active
+        self._pad = pad
+        self._first = 0.0
+        self._last = 1.0
+        self._dragging = False
+        self._grab_y = 0
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", lambda e: self._draw(active=True))
+        self.bind("<Leave>", lambda e: self._draw())
+        self.bind("<MouseWheel>", self._on_wheel)
+
+    def _on_wheel(self, event):
+        if self._cmd:
+            frac = self._first + (self._last - self._first) * (-1 if event.delta > 0 else 1) * 0.1
+            frac = max(0.0, min(1.0, frac))
+            self._cmd(frac)
+        return "break"
+
+    def set(self, first, last):
+        """Treeview yscrollcommand 回调：更新滑块位置/大小。"""
+        self._first, self._last = float(first), float(last)
+        self._draw()
+
+    def _bar_geometry(self):
+        h = self.winfo_height()
+        track = max(1, h - 2 * self._pad)
+        span = max(0.08, self._last - self._first)   # 滑块最小高度
+        th = max(22, int(track * span))
+        ty = self._pad + int((track - th) * self._first / max(self._first + (1 - self._last), 1e-6))
+        return track, th, ty
+
+    def _draw(self, active=False):
+        self.delete("all")
+        w = self.winfo_width()
+        if w < 2:
+            return
+        _, th, ty = self._bar_geometry()
+        color = self._thumb_active if active or self._dragging else self._thumb
+        # 圆角胶囊滑块：两端整圆 + 中间矩形连接成连续胶囊
+        # （之前用 arc+宽度0的矩形，中间断开只剩两个弧，显示成两个小圆点）
+        r = w / 2
+        self.create_oval(0, ty, w, ty + w, fill=color, outline="")
+        self.create_oval(0, ty + th - w, w, ty + th, fill=color, outline="")
+        self.create_rectangle(0, ty + r, w, ty + th - r, fill=color, outline="")
+
+    def _on_press(self, event):
+        _, th, ty = self._bar_geometry()
+        if ty <= event.y <= ty + th:
+            self._dragging = True
+            self._grab_y = event.y - ty
+            self._draw(active=True)
+        else:
+            # 点轨道：跳到点击位置
+            track, th, _ = self._bar_geometry()
+            frac = max(0.0, min(1.0, (event.y - self._pad - th/2) /
+                                max(1, track - th)))
+            if self._cmd:
+                self._cmd(frac)
+
+    def _on_drag(self, event):
+        if not self._dragging:
+            return
+        track, th, _ = self._bar_geometry()
+        new_ty = max(self._pad, min(self._pad + track - th, event.y - self._grab_y))
+        frac = (new_ty - self._pad) / max(1, track - th)
+        if self._cmd:
+            self._cmd(frac)
+
+    def _on_release(self, event):
+        self._dragging = False
+        self._draw()
+
+
 class RoundWidget(tk.Canvas):
     """自绘圆角按钮 / 徽标 / 状态卡。"""
 
-    def __init__(self, master, text, *, fill="#EAF0F7", fg=NAVY,
-                 active_fill=None, parent_bg=BG, radius=12, padx=16, pady=7,
-                 font=None, command=None, anchor="center", width=None):
+    def __init__(self, master, text, *, fill=TOGGLE_OFF, fg=HEADING_FG,
+                 active_fill=None, active_fg=None, parent_bg=BG, radius=12,
+                 padx=16, pady=7, font=None, command=None, anchor="center", width=None):
         super().__init__(master, highlightthickness=0, bd=0, bg=parent_bg)
         self._text = text
         self._fill = fill
         self._fg = fg
         self._active_fill = active_fill or fill
+        self._active_fg = active_fg or fg
         self._radius = radius
         self._padx = padx
         self._pady = pady
@@ -127,17 +272,18 @@ class RoundWidget(tk.Canvas):
         if h <= 1:
             h = self.winfo_reqheight()
         fill = self._active_fill if self._hovering else self._fill
+        fg = self._active_fg if self._hovering else self._fg
         self.create_polygon(_round_points(1, 1, w - 1, h - 1, self._radius),
                             smooth=True, fill=fill, outline=fill)
         if self._anchor == "w":
-            self.create_text(self._padx, h / 2, text=self._text, fill=self._fg,
+            self.create_text(self._padx, h / 2, text=self._text, fill=fg,
                              font=self._font, anchor="w")
         else:
-            self.create_text(w / 2, h / 2, text=self._text, fill=self._fg,
+            self.create_text(w / 2, h / 2, text=self._text, fill=fg,
                              font=self._font)
 
     def _hover(self, on):
-        if self._active_fill != self._fill:
+        if self._active_fill != self._fill or self._active_fg != self._fg:
             self._hovering = on
             self.draw()
 
@@ -157,21 +303,26 @@ class RoundWidget(tk.Canvas):
 
     def set_enabled(self, enabled: bool):
         self.configure(cursor="arrow" if not enabled else "hand2")
-        self.set_colors(fill=CYAN if enabled else "#B9DED9",
-                        fg=NAVY_DEEP if enabled else "#F2F6FA")
+        self.set_colors(fill=CYAN if enabled else BTN_DISABLED,
+                        fg=NAVY_DEEP if enabled else BG)
 
 
-# 日志分类：颜色（名称走 i18n，按当前语言动态取）
-LOG_CATEGORY_COLORS = {
-    "session": ("#1B6FA8", "#E7F2FB"),
-    "message": ("#158C83", "#E3F6F3"),
-    "tool":    ("#A86414", "#FDF1E0"),
-    "cloud":   ("#1B6FA8", "#E7F2FB"),
-    "config":  ("#7B4FA8", "#F1E9F8"),
-    "skill":   ("#7B4FA8", "#F1E9F8"),
-    "file":    ("#158C83", "#E3F6F3"),
-    "warn":    ("#C0392B", "#FDECEA"),
-}
+# 日志分类：颜色随主题动态取（theme.apply 注入 BADGE_COLORS）
+def log_category_colors() -> dict:
+    return {
+        "session": (CHIP_FG, CHIP_BG),
+        "message": (CYAN_DARK, OK_BG),
+        "tool":    ("#A86414" if not theme.is_dark() else "#E0A860",
+                    "#FDF1E0" if not theme.is_dark() else "#3D3220"),
+        "cloud":   (CHIP_FG, CHIP_BG),
+        "config":  ("#7B4FA8" if not theme.is_dark() else "#B69BE0",
+                    "#F1E9F8" if not theme.is_dark() else "#332A42"),
+        "skill":   ("#7B4FA8" if not theme.is_dark() else "#B69BE0",
+                    "#F1E9F8" if not theme.is_dark() else "#332A42"),
+        "file":    (CYAN_DARK, OK_BG),
+        "warn":    (WARN_FG, WARN_BG),
+    }
+LOG_CATEGORY_COLORS = log_category_colors()
 
 
 def log_category_name(key: str) -> str:
@@ -264,12 +415,27 @@ class HarnessGUI:
         root.geometry("1320x820")
         root.minsize(1100, 700)
 
+        # 加载 tkdnd 到现有 root（require 专为现有 root 设计，不需换主窗口类）
+        if _DND_AVAILABLE:
+            try:
+                tkinterdnd2.TkinterDnD.require(root)
+            except Exception:
+                pass
         self._setup_style()
         self._build_ui()
+        # 点搜索框外取消其焦点（只注册一次）
+        root.bind_all("<Button-1>", self._on_global_click, add="+")
+        # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
+        root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
 
     def _build_ui(self):
-        """构建整套界面；语言切换时销毁旧控件后调用本方法重建。"""
+        """构建整套界面；语言/主题切换时销毁旧控件后调用本方法重建。"""
+        global LOG_CATEGORY_COLORS
+        LOG_CATEGORY_COLORS = log_category_colors()
+        # 重建 UI 时会话 Label 全被销毁，必须清空签名缓存，
+        # 否则 _refresh_sessions 认为数据没变而跳过重建 → 会话列表空
+        self._session_sig = None
         root = self.root
         # 销毁旧 UI（root 的直接子控件），PhotoImage 引用保留在 self 上
         for w in list(root.winfo_children()):
@@ -279,7 +445,8 @@ class HarnessGUI:
         main = ttk.Frame(root, style="Main.TFrame")
         main.pack(fill="both", expand=True)
 
-        side = tk.Frame(main, bg=NAVY, width=300)
+        side = tk.Frame(main, bg=SIDE_BG,
+                        width=max(240, int(root.winfo_width() * 0.227)))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         area = ttk.Frame(main, style="Main.TFrame")
@@ -307,6 +474,29 @@ class HarnessGUI:
         # 重建后 toast_lbl 是新的，提示切换结果
         self._toast(t("toast.lang"))
 
+    def _switch_theme(self):
+        """切换深色/浅色主题：更新全局配色 + 重建界面。"""
+        if self._busy_guard():
+            return
+        dark = theme.next_theme()
+        self._theme_manual = True  # 手动选过就不再跟随系统
+        theme.apply(globals(), dark)
+        self.root.configure(bg=BG)
+        self._setup_style()
+        self._build_ui()
+        self._toast(t("theme.dark") if dark else t("theme.light"))
+
+    def _check_system_theme(self):
+        """跟随系统深浅色：仅当用户未手动覆盖时自动切换。"""
+        if getattr(self, "_theme_manual", False):
+            return
+        dark = theme.system_is_dark()
+        if dark != theme.is_dark():
+            theme.apply(globals(), dark)
+            self.root.configure(bg=BG)
+            self._setup_style()
+            self._build_ui()
+
     def _setup_style(self):
         s = ttk.Style(self.root)
         s.theme_use("clam")
@@ -318,27 +508,56 @@ class HarnessGUI:
                     font=("PingFang SC", 11, "bold"))
         s.configure("TLabel", background=BG, foreground=TEXT, font=("PingFang SC", 11))
         # 四个主 tab 用回上一版的样式（圆角分段，选中白底深蓝字）
-        s.configure("Tab.TButton", background="#E9EFF6", foreground=MUTED,
+        s.configure("Tab.TButton", background=TAB_BG, foreground=MUTED,
                     relief="rounded", borderwidth=1, padding=(20, 9),
                     font=("PingFang SC", 12))
-        s.map("Tab.TButton", background=[("active", "#DCE7F2")])
-        s.configure("TabActive.TButton", background=CARD, foreground=NAVY,
+        s.map("Tab.TButton", background=[("active", TAB_HOVER)])
+        s.configure("TabActive.TButton", background=CARD, foreground=HEADING_FG,
                     relief="rounded", borderwidth=1, padding=(20, 9),
                     font=("PingFang SC", 12, "bold"))
         s.map("TabActive.TButton", background=[("active", CARD)])
 
         s.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, rowheight=29, borderwidth=0)
-        s.configure("Treeview.Heading", background="#EEF3F8", foreground=NAVY,
+        s.configure("Treeview.Heading", background=HEADING_BG, foreground=HEADING_FG,
                     font=("PingFang SC", 10, "bold"), borderwidth=0)
+        # 侧栏会话列表用的 Treeview：深色底、青色选中、无边框
+        # clam 主题下 lightcolor/darkcolor 会画出亮色边框，设成底色消掉
+        s.configure("Session.Treeview", background=SIDE_LIST_BG,
+                    fieldbackground=SIDE_LIST_BG, foreground=SIDE_TEXT,
+                    rowheight=32, borderwidth=0,
+                    lightcolor=SIDE_LIST_BG, darkcolor=SIDE_LIST_BG)
+        s.map("Session.Treeview", background=[("selected", CYAN)],
+              foreground=[("selected", NAVY_DEEP)])
+        # 侧栏深色滚动条：极细条 + 低调半透明感滑块（macOS 现代风格）
+        s.configure("Side.Vertical.TScrollbar", background="#3D4757",
+                    troughcolor=SIDE_BG, bordercolor=SIDE_BG,
+                    arrowcolor=SIDE_MUTED, darkcolor=SIDE_BG,
+                    lightcolor=SIDE_BG, gripcount=0, width=5)
+        s.map("Side.Vertical.TScrollbar",
+              background=[("active", SIDE_HOVER)],
+              troughcolor=[("active", SIDE_BG)])
+        # clam 滚动条默认带上下箭头（macOS 原生没有），自定义 layout 去掉箭头，
+        # 只留凹槽 + 滑块，做成简洁的细滚动条
+        s.layout("Side.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"children": [
+                ("Vertical.Scrollbar.thumb", {"sticky": "nswe", "expand": 1})
+            ], "sticky": "ns"})
+        ])
+        # clam 的 Treeview layout 带 border 元素会画亮色边框，
+        # 自定义 layout 去掉它，只留 treearea + scrollbar
+        s.layout("Session.Treeview", [
+            ("Treeview.treearea", {"sticky": "nswe"})
+        ])
+        # 改名栏 ✓/× 用原生 ttk.Button（点击可靠），clam 主题下配色可控
 
     def _btn(self, parent, text, cmd, *, kind="default", parent_bg=BG,
              radius=12, padx=16, pady=7, font=None, width=None):
         colors = {
-            "default": ("#EAF0F7", NAVY, "#D8E4F1"),
+            "default": (TOGGLE_OFF, HEADING_FG, SHADOW),
             "accent": (CYAN, NAVY_DEEP, CYAN_DARK),
-            "side": (NAVY_LIGHT, "white", "#245080"),
-            "tab": ("#E9EFF6", MUTED, "#E9EFF6"),
+            "side": (NAVY_LIGHT, "white", SIDE_HOVER),
+            "tab": (TAB_BG, MUTED, TAB_BG),
         }
         fill, fg, active = colors[kind]
         return RoundWidget(parent, text, fill=fill, fg=fg, active_fill=active,
@@ -347,85 +566,118 @@ class HarnessGUI:
 
     # ---------------- 侧栏 ----------------
     def _build_sidebar(self, side: tk.Frame):
-        brand = tk.Frame(side, bg=NAVY)
+        brand = tk.Frame(side, bg=SIDE_BG)
         brand.pack(side="top", fill="x", padx=20, pady=(22, 16))
-        tk.Label(brand, image=self.logo_side, bg=NAVY).pack(side="left")
-        txt = tk.Frame(brand, bg=NAVY)
+        tk.Label(brand, image=self.logo_side, bg=SIDE_BG).pack(side="left")
+        txt = tk.Frame(brand, bg=SIDE_BG)
         txt.pack(side="left", padx=(12, 0))
-        tk.Label(txt, text="Local Harness", bg=NAVY, fg="white",
+        tk.Label(txt, text="Local Harness", bg=SIDE_BG, fg="white",
                  font=("PingFang SC", 16, "bold")).pack(anchor="w")
-        tk.Label(txt, text=t("brand.sub"), bg=NAVY, fg="#9FB3C8",
+        tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 9)).pack(anchor="w", pady=(3, 0))
+        # 版本号（logo 标题下方）
+        tk.Label(txt, text="v1.0.4", bg=SIDE_BG, fg=SIDE_MUTED,
+                 font=("PingFang SC", 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
 
-        head = tk.Frame(side, bg=NAVY)
+        head = tk.Frame(side, bg=SIDE_BG)
         head.pack(side="top", fill="x", padx=20)
-        tk.Label(head, text=t("sessions"), bg=NAVY, fg=CYAN,
+        tk.Label(head, text=t("sessions"), bg=SIDE_BG, fg=CYAN,
                  font=("PingFang SC", 10, "bold")).pack(side="left")
-        self.session_count = tk.Label(head, text="", bg=NAVY, fg="#7E94AC",
+        # 会话搜索框：Canvas 自绘圆角胶囊 + 内嵌 Entry + 右侧放大镜
+        self.SEARCH_HINT = t("search.placeholder") if "search.placeholder" in i18n.TEXT else "搜索会话…"
+        self.search_pill = tk.Canvas(head, height=26, bg=SIDE_BG,
+                                     highlightthickness=0, bd=0)
+        self.search_pill.pack(side="left", fill="x", expand=True, padx=(10, 0))
+        self.search_var = tk.StringVar()
+        self.session_search = tk.Entry(
+            self.search_pill, textvariable=self.search_var,
+            bg=SIDE_LIST_BG, fg=SIDE_MUTED, relief="flat", bd=0,
+            highlightthickness=0, insertbackground=SIDE_MUTED,
+            font=("PingFang SC", 10))
+        self.session_search.bind("<FocusIn>", self._search_focus_in)
+        self.session_search.bind("<FocusOut>", self._search_focus_out)
+        self.search_var.set(self.SEARCH_HINT)
+        self.search_var.trace_add("write", lambda *a: self._on_search_changed())
+        # Canvas 尺寸变化时重画胶囊背景 + 定位 Entry/放大镜
+        self.search_pill.bind(
+            "<Configure>",
+            lambda e: self._draw_search_pill(e.width))
+        self._draw_search_pill(self.search_pill.winfo_width())
+        self.session_count = tk.Label(head, text="", bg=SIDE_BG, fg=SIDE_MUTED,
                                       font=("PingFang SC", 9))
-        self.session_count.pack(side="right")
+        self.session_count.pack(side="right", padx=(8, 0))
 
-        self.session_list = tk.Listbox(
-            side, bg="#173A5E", fg="#E8F1FA", selectbackground=CYAN,
-            selectforeground=NAVY_DEEP, bd=0, highlightthickness=0,
-            font=("PingFang SC", 11), height=8, activestyle="none")
-        self.session_list.pack(side="top", fill="x", padx=14, pady=(10, 8))
-        self.session_list.bind("<<ListboxSelect>>", self._on_session_selected)
-        self.session_list.bind("<Double-Button-1>", lambda e: self._start_rename())
+        # 会话列表用 ttk.Treeview 两列：名称列左对齐、消息数列右对齐(anchor=e)，
+        # 列宽 stretch 自动跟随控件——不用算空格/写死像素，窗口拉动自动适应。
+        # 滚轮由 Treeview 类绑定处理；配原生 tk.Scrollbar 保持深色。
+        # 固定高度 320px：会话多了内部滚动，不挤占下方模型区。
+        list_wrap = tk.Frame(side, bg=SIDE_BG,
+                             height=max(200, int(self.root.winfo_height() * 0.39)))
+        list_wrap.pack(side="top", fill="x", padx=14, pady=(10, 8))
+        list_wrap.pack_propagate(False)
+        self.session_list_wrap = list_wrap
+        self.session_list = ttk.Treeview(
+            list_wrap, columns=("name", "count"), show="",
+            style="Session.Treeview", height=10, selectmode="browse")
+        self.session_list.column("name", width=190, anchor="w", stretch=True)
+        self.session_list.column("count", width=62, anchor="e", stretch=False)
+        # 自绘圆角胶囊滚动条（macOS 风格）
+        list_sb = PillScrollbar(list_wrap, command=self.session_list.yview_moveto,
+                                bg=SIDE_BG, thumb=NAVY_LIGHT,
+                                thumb_active=SIDE_MUTED, width=8)
+        self.session_list.configure(yscrollcommand=list_sb.set)
+        self.session_list.pack(side="left", fill="both", expand=True)
+        list_sb.pack(side="right", fill="y")
+        self.session_list.bind("<Button-1>", self._on_tv_click)
+        self.session_list.bind("<Double-Button-1>", self._on_tv_dblclick)
 
-        sb = tk.Frame(side, bg=NAVY)
+        sb = tk.Frame(side, bg=SIDE_BG)
         sb.pack(side="top", fill="x", padx=14)
         for label, cmd in ((t("new"), self._new_session), (t("delete"), self._delete_session),
                            (t("clear"), self._clear), (t("rename"), self._start_rename)):
-            self._btn(sb, label, cmd, kind="side", parent_bg=NAVY,
+            self._btn(sb, label, cmd, kind="side", parent_bg=SIDE_BG,
                       radius=10, padx=8, pady=6).pack(side="left", padx=3)
 
-        self.rename_bar = tk.Frame(side, bg=NAVY)
-        self.rename_var = tk.StringVar()
-        self.rename_entry = ttk.Entry(self.rename_bar, textvariable=self.rename_var, width=18)
-        self.rename_entry.pack(side="left", fill="x", expand=True, padx=(14, 4), pady=6)
-        self.rename_entry.bind("<Return>", lambda e: self._commit_rename())
-        self._btn(self.rename_bar, "✓", self._commit_rename, kind="side",
-                  parent_bg=NAVY, radius=8, padx=8).pack(side="left", padx=2)
-        self._btn(self.rename_bar, "×", self._cancel_rename, kind="side",
-                  parent_bg=NAVY, radius=8, padx=8).pack(side="left", padx=(2, 14))
-        self.rename_bar.pack_forget()
-
         tk.Frame(side, bg=CYAN, height=1).pack(side="top", fill="x", padx=20, pady=18)
-        tk.Label(side, text=t("models"), bg=NAVY, fg=CYAN,
+        tk.Label(side, text=t("models"), bg=SIDE_BG, fg=CYAN,
                  font=("PingFang SC", 10, "bold")).pack(side="top", anchor="w", padx=20)
         self.local_status = RoundWidget(
-            side, "", fill=NAVY_LIGHT, fg="#DCE9F5", parent_bg=NAVY,
+            side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
             radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
         self.local_status.pack(side="top", fill="x", padx=14, pady=(10, 6))
         self.cloud_status = RoundWidget(
-            side, "", fill=NAVY_LIGHT, fg="#DCE9F5", parent_bg=NAVY,
+            side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
             radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
         self.cloud_status.pack(side="top", fill="x", padx=14, pady=6)
         # 语言切换：中文 / English，即时重建界面（写在 .env 里，重启保持）
-        lang_row = tk.Frame(side, bg=NAVY)
+        lang_row = tk.Frame(side, bg=SIDE_BG)
         lang_row.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
-        tk.Label(lang_row, text=t("language") + ":", bg=NAVY, fg="#7E94AC",
+        tk.Label(lang_row, text=t("language") + ":", bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 9)).pack(side="left", padx=(6, 8))
         lang_text = "EN" if i18n.current() == "zh" else "中文"
         self._btn(lang_row, lang_text, self._switch_language, kind="side",
-                  parent_bg=NAVY, radius=9, padx=10, pady=5,
+                  parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
                   font=("PingFang SC", 9, "bold")).pack(side="left")
+        # 主题切换：深色 / 浅色（默认跟随系统，点按手动覆盖）
+        theme_text = ("☀ " + t("theme.light")) if theme.is_dark() else ("☾ " + t("theme.dark"))
+        self._btn(lang_row, theme_text, self._switch_theme, kind="side",
+                  parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
+                  font=("PingFang SC", 9, "bold")).pack(side="left", padx=(6, 0))
 
         tk.Label(side, text=t("sidebar.footer"),
-                 bg=NAVY, fg="#7E94AC", font=("PingFang SC", 9),
+                 bg=SIDE_BG, fg=SIDE_MUTED, font=("PingFang SC", 9),
                  justify="left").pack(side="bottom", anchor="w", padx=20, pady=(20, 20))
 
     # ---------------- 主区 ----------------
     def _build_area(self, area: ttk.Frame):
         header = tk.Frame(area, bg=CARD)
         header.pack(side="top", fill="x", padx=18, pady=(14, 0))
-        self.header_session = tk.Label(header, text=t("workspace"), bg=CARD, fg=NAVY,
+        self.header_session = tk.Label(header, text=t("workspace"), bg=CARD, fg=HEADING_FG,
                                        font=("PingFang SC", 15, "bold"))
         self.header_session.pack(side="left", padx=18, pady=12)
-        RoundWidget(header, t("local.only"), fill="#E3F6F3", fg=CYAN_DARK,
+        RoundWidget(header, t("local.only"), fill=OK_BG, fg=CYAN_DARK,
                     parent_bg=CARD, radius=12, padx=14, pady=7,
                     font=("PingFang SC", 9, "bold")).pack(side="right", padx=18)
 
@@ -479,25 +731,106 @@ class HarnessGUI:
         self.welcome = tk.Frame(card, bg=CARD)
         self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
         tk.Label(self.welcome, image=self.logo, bg=CARD).pack(pady=(60, 14))
-        tk.Label(self.welcome, text="Local Harness", bg=CARD, fg=NAVY,
+        tk.Label(self.welcome, text="Local Harness", bg=CARD, fg=HEADING_FG,
                  font=("PingFang SC", 22, "bold")).pack()
         tk.Label(self.welcome, text=t("welcome.sub"), bg=CARD, fg=CYAN_DARK,
                  font=("PingFang SC", 12)).pack(pady=(6, 0))
 
         self.chat_wrap = tk.Frame(card, bg=CARD)
         self.chat_wrap.place(relx=0, rely=0, relwidth=1, relheight=1)
+        # 注册对话区为文件拖放目标：拖文件到对话区即可上传
+        if _DND_AVAILABLE:
+            for w in (card, self.chat_wrap, self.welcome):
+                try:
+                    w.drop_target_register("DND_Files")
+                    w.dnd_bind("<<Drop>>", self._on_files_drop)
+                    w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                    w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+                except Exception:
+                    pass
         self.chat = scrolledtext.ScrolledText(
             self.chat_wrap, wrap="word", font=("PingFang SC", 12), bg=CARD, fg=TEXT,
-            insertbackground=NAVY, relief="flat", borderwidth=0, padx=18, pady=14)
+            insertbackground=HEADING_FG, relief="flat", borderwidth=0, padx=18, pady=14,
+            highlightthickness=0)   # 去掉点击后出现的焦点白框
         self.chat.pack(fill="both", expand=True)
+        # 对话区允许选中复制；活动/非活动选区用同一柔和色，避免焦点切换时蓝白闪烁
+        self.chat.configure(selectbackground=SELECT_BG, selectforeground=SELECT_FG,
+                            inactiveselectbackground=SELECT_BG)
+        # 点对话区时若焦点在输入框，自动取消其焦点（局部绑定，不干扰其它按钮）
+        self.chat.bind("<Button-1>", self._on_chat_click, add="+")
+        # 右侧消息导航：滑过原生滚动条弹出历史指令浮层（不额外占位，避免与滑块重合）
+        self._nav_items = []          # [(mark_name, summary_text)]，按发送顺序
+        self._nav_popup = None
+        self._nav_hide_job = None
+        self._nav_offset = 0          # 浮层内滚动偏移
+        try:
+            sb = self.chat.vbar  # ScrolledText 内建滚动条（3.12 起为 vbar）
+            sb.bind("<Enter>", self._nav_show_popup)
+            sb.bind("<Leave>", self._nav_schedule_hide)
+        except Exception:
+            pass
         for tag, color, fnt in (
-            ("you", "#175F92", ("PingFang SC", 12, "bold")),
-            ("agent", NAVY, ("PingFang SC", 12)),
+            ("you", CHAT_YOU, ("PingFang SC", 12, "bold")),
+            ("agent", HEADING_FG, ("PingFang SC", 12)),
             ("system", MUTED, ("PingFang SC", 10)),
-            ("meta_you", CYAN_DARK, ("PingFang SC", 10)),
-            ("meta_agent", "#4A7FA8", ("PingFang SC", 10)),
+            ("meta_you", CYAN_DARK, ("PingFang SC", 10, "bold")),
+            ("meta_agent", CHAT_META_AGENT, ("PingFang SC", 10, "bold")),
         ):
             self.chat.tag_configure(tag, foreground=color, font=fnt)
+        # ---- 消息排版：用户靠右、助手靠左 ----
+        # 关键：bubble tag 的 spacing 必须为 0。这些 tag 加在正文每一行上，
+        # 若设 spacing1/3 会被逐行叠加，撑出巨大的行距。消息间隔由独立的 msg_gap 控制。
+        self.chat.tag_configure(
+            "bubble_you", justify="right", lmargin1=60, lmargin2=60, rmargin=16)
+        self.chat.tag_configure(
+            "bubble_agent", justify="left", lmargin1=16, lmargin2=16, rmargin=48)
+        self.chat.tag_configure(
+            "bubble_sys", justify="left", lmargin1=16, lmargin2=16, rmargin=16)
+        # 消息间隔：用一个普通空行即可，不再用 spacing（spacing 会被逐行叠加，
+        # 挂在角色行上会把角色名和正文之间撑出一大片空白）
+        self.chat.tag_configure("msg_gap", spacing1=0, spacing3=0)
+        # 工具调用：折叠成一行极淡文字，绝不显示原始 JSON
+        self.chat.tag_configure(
+            "bubble_tool", justify="left", lmargin1=16, lmargin2=16, rmargin=120)
+        self.chat.tag_configure(
+            "md_tool", foreground=CHAT_SYS, font=("PingFang SC", 9))
+        # ---- Markdown 内联样式 ----
+        self.chat.tag_configure("md_bold", font=("PingFang SC", 12, "bold"))
+        self.chat.tag_configure("md_italic", font=("PingFang SC", 12, "italic"))
+        try:
+            self.chat.tag_configure("md_bolditalic", font=("PingFang SC", 12, "bold", "italic"))
+        except tk.TclError:
+            self.chat.tag_configure("md_bolditalic", font=("PingFang SC", 12, "bold"))
+        self.chat.tag_configure("md_strike", foreground=CHAT_SYS, overstrike=1)
+        # 行内代码：不加背景（那些粉/紫底正是"诡异背景"的来源），只用醒目但柔和的前景色
+        code_fg = "#6FD8C4" if theme.is_dark() else "#0E8577"
+        self.chat.tag_configure("md_code", font=("Menlo", 11), foreground=code_fg)
+        self.chat.tag_configure(
+            "md_codeblock", font=("Menlo", 11), foreground=CODEBLOCK_FG,
+            background=CODEBLOCK_BG, lmargin1=16, lmargin2=16, spacing1=6, spacing3=6)
+        # 标题间距收敛（原来 8/4 偏大）
+        self.chat.tag_configure("md_h1", font=("PingFang SC", 15, "bold"), foreground=HEADING_FG,
+                                spacing1=8, spacing3=2)
+        self.chat.tag_configure("md_h2", font=("PingFang SC", 13, "bold"), foreground=HEADING_FG,
+                                spacing1=6, spacing3=2)
+        self.chat.tag_configure("md_h3", font=("PingFang SC", 12, "bold"), foreground=HEADING_FG,
+                                spacing1=5, spacing3=1)
+        self.chat.tag_configure("md_bullet", foreground=CYAN_DARK,
+                                font=("PingFang SC", 12, "bold"))
+        self.chat.tag_configure("md_quote", foreground=QUOTE_FG,
+                                font=("PingFang SC", 11, "italic"))
+        self.chat.tag_configure("md_link", foreground=CHAT_LINK,
+                                underline=True, font=("PingFang SC", 12, "underline"))
+        # 本地文件附件胶囊：浅灰底 + 深色字（对齐 WorkBuddy 附件样式）
+        chip_bg = "#E8ECF1" if not theme.is_dark() else "#2A2D31"
+        self.chat.tag_configure("md_file_chip", background=chip_bg,
+                                foreground=NAVY_DEEP if not theme.is_dark() else SIDE_TEXT,
+                                font=("PingFang SC", 11),
+                                relief="flat", spacing1=2, spacing3=2)
+        self._link_tags: dict[str, str] = {}
+        self._chip_img_refs: list = []   # 保活内联胶囊 PhotoImage（防 GC）
+        self._chip_img_cache: dict = {}  # 胶囊 PNG 缓存
+        self._thumb_cache: dict = {}     # 图片缩略图缓存（PhotoImage 防 GC）
         self.chat.configure(state="disabled")
 
         inp = tk.Frame(tab, bg=CARD)
@@ -513,26 +846,97 @@ class HarnessGUI:
         tk.Label(tools, text=t("media.hint"),
                  bg=CARD, fg=MUTED, font=("PingFang SC", 8)).pack(side="left", padx=8)
         self.entry = tk.Text(inp, height=3, wrap="word", font=("PingFang SC", 12),
-                             bg=CARD, fg=TEXT, insertbackground=NAVY,
-                             relief="flat", padx=14, pady=6)
+                             bg=CARD, fg=TEXT, insertbackground=HEADING_FG,
+                             relief="flat", borderwidth=0, highlightthickness=0,
+                             padx=14, pady=6)
         self.entry.pack(side="left", fill="x", expand=True, padx=(8, 6), pady=8)
         self.entry.bind("<Return>", self._on_return)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
+        # 输入/粘贴后实时渲染 markdown 链接（始终渲染，不恢复原文）
+        self.entry.bind("<KeyRelease>", self._entry_live_render)
+        # 链接整块删除：光标在链接块内/紧邻边界时，一次删掉整个 [name](url)
+        self.entry.bind("<BackSpace>", self._entry_link_backspace)
+        self.entry.bind("<Delete>", self._entry_link_delete)
         self.send_btn = self._btn(inp, t("send"), self._send, kind="accent",
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
                                   font=("PingFang SC", 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
         self._entry_focus_out()
 
-        # 图片缩略图缓存（PhotoImage 必须保持引用，否则被 GC 清除）
-        self._thumb_cache: dict[str, tk.PhotoImage] = {}
+    def _entry_live_render(self, event=None):
+        """输入时实时渲染链接（避开正在编辑的括号，稍延迟）。"""
+        if event and event.keysym in ("Left", "Right", "Up", "Down", "Home", "End"):
+            return
+        self.root.after(30, self._entry_render_links)
+
+    def _link_block_at_cursor(self, keysym):
+        """返回光标所在/紧邻的链接块 (start_mark, end_mark)；无则 None。
+        BackSpace 看光标左侧，Delete 看光标右侧。"""
+        try:
+            pos = self.entry.index("insert")
+            pos_n = int(self.entry.index(pos).split(".")[1])
+            names = [m for m in self.entry.mark_names() if m.startswith("link_blk_") and m.endswith("_s")]
+            for s_mark in names:
+                i = s_mark[len("link_blk_"):-2]
+                e_mark = f"link_blk_{i}_e"
+                if s_mark not in self.entry.mark_names() or e_mark not in self.entry.mark_names():
+                    continue
+                s = self.entry.index(s_mark)
+                e = self.entry.index(e_mark)
+                if s.split(".")[0] != pos.split(".")[0]:
+                    continue   # 不同行
+                sn, en = int(s.split(".")[1]), int(e.split(".")[1])
+                if keysym == "BackSpace":
+                    # 光标在块内，或紧跟块尾（退格删整块）
+                    if sn < pos_n <= en:
+                        return (s_mark, e_mark)
+                else:
+                    # 光标在块内，或紧邻块首
+                    if sn <= pos_n < en:
+                        return (s_mark, e_mark)
+        except Exception:
+            pass
+        return None
+
+    def _entry_delete_link_block(self, blk):
+        """整块删除链接：先删该块内的胶囊 image（Text.delete 不移除嵌入图），
+        再用 mark 删文本（mark 不受 image 增删影响，字符 index 会偏移）。"""
+        try:
+            bs, be = self.entry.index(blk[0]), self.entry.index(blk[1])
+            # 反向删除块内的 chipimg 占位（Tk Text 没有 image_delete）
+            ranges = self.entry.tag_ranges("chipimg")
+            to_del = []
+            for i in range(0, len(ranges), 2):
+                p = self.entry.index(ranges[i])
+                if bs <= p < be:
+                    to_del.append((ranges[i], ranges[i+1]))
+            for a, b in reversed(to_del):
+                self.entry.delete(a, b)
+            self.entry.delete(blk[0], blk[1])   # 用 mark 名删整块文本
+            self.root.after_idle(self._entry_render_links)
+        except Exception:
+            pass
+
+    def _entry_link_backspace(self, event=None):
+        blk = self._link_block_at_cursor("BackSpace")
+        if blk:
+            self._entry_delete_link_block(blk)
+            return "break"
+        return None
+
+    def _entry_link_delete(self, event=None):
+        blk = self._link_block_at_cursor("Delete")
+        if blk:
+            self._entry_delete_link_block(blk)
+            return "break"
+        return None
 
     # ---------------- 技能 ----------------
     def _build_skills_tab(self, tab: tk.Frame):
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(bar, text=t("skills.title"), bg=CARD, fg=NAVY,
+        tk.Label(bar, text=t("skills.title"), bg=CARD, fg=HEADING_FG,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
         for label, cmd in ((t("skill.import"), self._skill_import), (t("skill.trust"), self._skill_trust),
                            (t("delete"), self._skill_delete), (t("skill.open_dir"), self._skill_open_dir)):
@@ -553,10 +957,12 @@ class HarnessGUI:
             self.skill_tree.heading(col, text=text)
             self.skill_tree.column(col, width=width, anchor="w")
         self.skill_tree.pack(side="left", fill="both", expand=True, padx=10, pady=10)
-        sb = ttk.Scrollbar(top, orient="vertical", command=self.skill_tree.yview)
-        sb.pack(side="right", fill="y", pady=10)
+        # 用原生 tk.Scrollbar（macOS 上是深色圆角、无箭头），与下方预览滚动条样式一致
+        sb = tk.Scrollbar(top, orient="vertical", command=self.skill_tree.yview,
+                          bg=CARD, troughcolor=CARD, bd=0, highlightthickness=0)
+        sb.pack(side="right", fill="y", pady=10, padx=(0, 2))
         self.skill_tree.configure(yscrollcommand=sb.set)
-        self.skill_tree.tag_configure("odd", background="#F8FBFD")
+        self.skill_tree.tag_configure("odd", background=CARD_ALT)
         self.skill_tree.tag_configure("even", background=CARD)
         self.skill_tree.bind("<<TreeviewSelect>>", self._skill_selected)
         tk.Label(bottom, text=t("skill.preview"), bg=CARD, fg=MUTED,
@@ -571,16 +977,15 @@ class HarnessGUI:
     def _build_settings_tab(self, tab: tk.Frame):
         top = tk.Frame(tab, bg=CARD)
         top.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(top, text=t("settings.title"), bg=CARD, fg=NAVY,
+        tk.Label(top, text=t("settings.title"), bg=CARD, fg=HEADING_FG,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
         canvas = tk.Canvas(tab, bg=BG, highlightthickness=0)
         canvas.pack(side="left", fill="both", expand=True)
-        sb = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
-        sb.pack(side="right", fill="y")
-        canvas.configure(yscrollcommand=sb.set)
+        # 不显示滚动条（那个大滑块没用）；滚轮滚动仍保留在下方 _wheel 绑定
         card = tk.Frame(canvas, bg=CARD)
-        canvas.create_window((0, 0), window=card, anchor="nw")
+        _win = canvas.create_window((0, 0), window=card, anchor="nw")
         card.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(_win, width=e.width))
         def _wheel(e):
             canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
             return "break"
@@ -638,9 +1043,9 @@ class HarnessGUI:
     def _build_audit_tab(self, tab: tk.Frame):
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
-        tk.Label(bar, text=t("logs.title"), bg=CARD, fg=NAVY,
+        tk.Label(bar, text=t("logs.title"), bg=CARD, fg=HEADING_FG,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
-        self.chain_lbl = RoundWidget(bar, "", fill="#E3F6F3", fg=CYAN_DARK,
+        self.chain_lbl = RoundWidget(bar, "", fill=OK_BG, fg=CYAN_DARK,
                                      parent_bg=CARD, radius=12, padx=12, pady=7,
                                      font=("PingFang SC", 9, "bold"))
         self.chain_lbl.pack(side="left", padx=10)
@@ -681,7 +1086,7 @@ class HarnessGUI:
                                       font=("Menlo", 9))
         self.audit_view.tag_configure("log_detail", foreground=TEXT,
                                       lmargin1=42, lmargin2=42, rmargin=14)
-        self.audit_view.tag_configure("log_odd", background="#F8FBFD")
+        self.audit_view.tag_configure("log_odd", background=CARD_ALT)
         self.audit_view.tag_configure("log_even", background=CARD)
         self.audit_view.configure(state="disabled")
 
@@ -689,7 +1094,7 @@ class HarnessGUI:
     def _toast(self, text, error=False):
         self._toast_seq += 1
         seq = self._toast_seq
-        self.toast_lbl.configure(text=text, fg="#C0392B" if error else MUTED)
+        self.toast_lbl.configure(text=text, fg=WARN_FG if error else MUTED)
         self.root.after(5000, lambda: self._clear_toast(seq))
 
     def _clear_toast(self, seq):
@@ -723,24 +1128,160 @@ class HarnessGUI:
         self.local_status.set_text(f"●  {t('local')}  {cfg.model}")
         ok = self.agent.bridge.llm is not None
         self.cloud_status.set_text(f"●  {t('cloud')}  {t('configured') if ok else t('not_configured')}")
-        self.cloud_status.set_colors(fg=CYAN if ok else "#7E94AC")
+        self.cloud_status.set_colors(fg=CYAN if ok else SIDE_MUTED)
+
+    def _on_chat_click(self, event=None):
+        """点对话区：若焦点在主输入框，自动取消其焦点。"""
+        try:
+            entry = getattr(self, "entry", None)
+            if entry is not None and entry.winfo_exists() and \
+                    self.root.focus_get() == entry:
+                self.root.focus_set()
+        except Exception:
+            pass
+
+    def _draw_search_pill(self, width: int):
+        """Canvas 画圆角胶囊搜索框：柔和底 + 内嵌 Entry + 右侧放大镜。"""
+        c = self.search_pill
+        if width < 40:
+            return
+        h, r = 26, 9   # 高、圆角半径
+        c.delete("all")
+        # 圆角胶囊（两个半圆弧 + 两个矩形，避免多边形锯齿）
+        fill = SIDE_LIST_BG
+        c.create_arc(0, 0, 2*r, h, start=90, extent=180, fill=fill, outline="")
+        c.create_arc(width-2*r, 0, width, h, start=270, extent=180, fill=fill, outline="")
+        c.create_rectangle(r, 0, width-r, h, fill=fill, outline="")
+        # 聚焦时底色略微提亮（不画描边，保持参考图那种无边框的柔和感）
+        try:
+            focused = self.root.focus_get() == self.session_search
+        except Exception:
+            focused = False
+        if focused:
+            bright = NAVY_LIGHT
+            c.create_arc(0, 0, 2*r, h, start=90, extent=180, fill=bright, outline="")
+            c.create_arc(width-2*r, 0, width, h, start=270, extent=180,
+                         fill=bright, outline="")
+            c.create_rectangle(r, 0, width-r, h, fill=bright, outline="")
+            self.session_search.configure(bg=bright)
+        else:
+            self.session_search.configure(bg=SIDE_LIST_BG)
+        # Entry 放在胶囊左侧，留出右侧放大镜空间
+        self.session_search.place(x=11, y=3, width=max(40, width-42), height=20)
+        # 右侧放大镜（圆 + 柄）
+        cx = width - 18
+        c.create_oval(cx-4, h//2-5, cx+4, h//2+3, outline=SIDE_MUTED, width=1.5)
+        c.create_line(cx+2, h//2+1, cx+7, h//2+6, fill=SIDE_MUTED, width=1.8)
+
+    def _on_global_click(self, event=None):
+        """全局点击：焦点在搜索框、但点的是别处 → 让搜索框失焦。"""
+        try:
+            w = getattr(self, "session_search", None)
+            if w is None or not w.winfo_exists():
+                return
+            if self.root.focus_get() != w:
+                return
+            # 判断点击目标是否在搜索框内部（Entry 本身、或承载它的 Canvas/放大镜）
+            target = event.widget if event else None
+            target = str(target)
+            inside = (target == str(w))
+            parent = str(w.winfo_parent())   # 承载 Entry 的 Canvas
+            if target == parent:
+                inside = True   # 点到 Canvas（放大镜区域）也算内部
+            if not inside:
+                self.root.focus_set()   # 触发搜索框 FocusOut → 恢复 placeholder
+        except Exception:
+            pass
+
+    def _on_window_resize(self, event=None):
+        """窗口尺寸变化时，侧栏宽/会话列表高按比例自适应。
+        只响应 root 自身 Configure（排除子控件），且用 after_idle 避免
+        在 Configure 回调里改布局引发递归。"""
+        if event is not None and event.widget != self.root:
+            return
+        self.root.after_idle(self._apply_responsive_sizes)
+
+    def _apply_responsive_sizes(self):
+        try:
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if w < 100 or h < 100:
+                return
+            side = getattr(self, "sidebar", None)
+            if side is not None and side.winfo_exists():
+                new_w = max(240, int(w * 0.227))
+                if abs(side.winfo_width() - new_w) > 2:
+                    side.configure(width=new_w)
+            wrap = getattr(self, "session_list_wrap", None)
+            if wrap is not None and wrap.winfo_exists():
+                new_h = max(200, int(h * 0.39))
+                if abs(wrap.winfo_height() - new_h) > 2:
+                    wrap.configure(height=new_h)
+        except Exception:
+            pass
+
+    def _search_focus_in(self, event=None):
+        """聚焦搜索框：清掉 placeholder，切成正常文字色，画青色描边。"""
+        if self.search_var.get() == self.SEARCH_HINT:
+            self.search_var.set("")
+        self.session_search.configure(fg=SIDE_TEXT, insertbackground=CYAN)
+        self._draw_search_pill(self.search_pill.winfo_width())
+
+    def _search_focus_out(self, event=None):
+        """失焦搜索框：空则恢复 placeholder（灰色提示字），去掉描边。"""
+        if not self.search_var.get().strip():
+            self.session_search.configure(fg=SIDE_MUTED, insertbackground=SIDE_MUTED)
+            # 直接设变量，避免 trace 里再触发一次刷新
+            self.search_var.set(self.SEARCH_HINT)
+        self._draw_search_pill(self.search_pill.winfo_width())
+
+    def _on_search_changed(self):
+        """搜索框输入变化：实时重新渲染会话列表（placeholder 视为空）。"""
+        try:
+            q = self.search_var.get()
+            if q == self.SEARCH_HINT:
+                return   # placeholder 不当作搜索词
+            self._refresh_sessions()
+        except Exception:
+            pass
 
     def _refresh_sessions(self):
         self._setting_sessions = True
         try:
             metas = sorted(self.agent.list_sessions(),
                            key=lambda s: s.get("created_at", ""))
-            self.session_sids = [m["id"] for m in metas]
-            self.session_list.delete(0, "end")
-            for m in metas:
-                self.session_list.insert(
-                    "end", f"  {m.get('title', t('session.default'))}  {t('session.msg_count', n=m.get('message_count', 0))}")
             active = self.agent.active_session_id()
-            if active in self.session_sids:
-                idx = self.session_sids.index(active)
-                self.session_list.selection_clear(0, "end")
-                self.session_list.selection_set(idx)
-                self.session_list.see(idx)
+            # 按会话名过滤（大小写不敏感）
+            query = (self.search_var.get().strip().lower()
+                     if hasattr(self, "search_var") else "")
+            if query == getattr(self, "SEARCH_HINT", "").lower():
+                query = ""   # placeholder 不当作搜索词
+            if query:
+                metas = [m for m in metas
+                         if query in m.get("title", "").lower()]
+            # 数据/搜索词没变就别重建 Listbox：delete+insert+selection_set 会让
+            # 选中项短暂消失又重现，看起来像会话蓝底在闪
+            sig = tuple((m.get("id"), m.get("title"), m.get("message_count"))
+                        for m in metas) + (active, query)
+            if getattr(self, "_session_sig", None) == sig:
+                return
+            self._session_sig = sig
+            self.session_sids = [m["id"] for m in metas]
+            # Treeview 两列：名称/消息数，消息数列由 anchor=e 自动右对齐
+            tv = self.session_list
+            for iid in tv.get_children():
+                tv.delete(iid)
+            active_iid = None
+            for m in metas:
+                title = m.get('title', t('session.default'))
+                count = t('session.msg_count', n=m.get('message_count', 0))
+                tv.insert("", "end", iid=m["id"], values=(title, count))
+                if m["id"] == active:
+                    active_iid = m["id"]
+            # 无条件先清空旧选中：搜索后若当前激活会话不在结果里，旧高亮会残留。
+            tv.selection_remove(tv.get_children())
+            if active_iid is not None:
+                tv.selection_set(active_iid)
+                tv.see(active_iid)   # 当前会话滚动到可见
             title = next((m.get("title", t("session.default")) for m in metas
                           if m["id"] == active), t("session.default"))
             self.session_count.configure(text=t("session.count", n=len(metas)))
@@ -752,26 +1293,47 @@ class HarnessGUI:
         self.welcome.place_forget()
         self.chat_wrap.place(relx=0, rely=0, relwidth=1, relheight=1)
 
+    def _clear_chat_chips(self):
+        """清空对话区内联胶囊图片引用（重建消息前调用；缓存保留复用）。"""
+        self._chip_img_refs = []
+
     def _reload_chat(self):
         msgs = list(getattr(self.agent, "history", []))
+        self._clear_chat_chips()
         if not msgs:
+            self._ensure_chat_visible()
+            self.chat.configure(state="normal")
+            self.chat.delete("1.0", "end")
+            self.chat.configure(state="disabled")
+            self._nav_reset()
             self.chat_wrap.place_forget()
             self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
             return
         self._ensure_chat_visible()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
+        self._nav_reset()
         for m in msgs:
             ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
             role = {"human": t("you"), "ai": t("agent"), "tool": "tool",
                     "system": "system"}.get(getattr(m, "type", ""), getattr(m, "type", "?"))
+            raw_type = getattr(m, "type", "")
             text = _content_text(m)[:4000]
             calls = getattr(m, "tool_calls", None) or []
             if calls:
-                summary = "; ".join(
-                    f"{c.get('name', '?')}({json.dumps(c.get('args', {}), ensure_ascii=False)[:120]})"
-                    for c in calls if isinstance(c, dict))
-                text = (t("tool.calls", summary=summary) + "\n" + text if text else t("tool.calls", summary=summary))
+                # 只显示工具名，不带参数 JSON（那会铺成一大坨转义文本）
+                names = ", ".join(str(c.get("name", "?")) for c in calls
+                                  if isinstance(c, dict))
+                brief = t("tool.calls", summary=names)
+                if text.strip():
+                    # 有正文：保留正文，工具调用折叠成胶囊前缀
+                    text = brief + "\n" + text
+                else:
+                    # 纯工具调用（无正文）：整条折叠成工具胶囊
+                    role, text = "tool", brief
+            # ToolMessage：内容压成一行摘要，避免原始工具结果铺满屏幕
+            if raw_type == "tool":
+                role, text = "tool", _tool_summary(text)
             self._append_chat_msg(role, text, ts)
         self.chat.see("end")
         self.chat.configure(state="disabled")
@@ -781,6 +1343,221 @@ class HarnessGUI:
         widget.insert("end", text)
         widget.see("end")
         widget.configure(state="disabled")
+
+    def _link_click(self, event, url: str, tag: str):
+        """只在点击真正落在链接文字像素上时才打开。
+        Tk 会把右对齐行左侧空白的点击也算到行尾 tag 上，必须用像素坐标复核，
+        否则点用户消息左边的空白会误打开链接文件。"""
+        try:
+            ranges = self.chat.tag_ranges(tag)
+            for i in range(0, len(ranges), 2):
+                start, end = ranges[i], ranges[i + 1]
+                # 逐字符取 bbox 求并集（Tk 的 bbox 只接受单个 index）
+                n = int(self.chat.count(start, end, "chars")[0])
+                xs, ys, xe, ye = None, None, None, None
+                for k in range(n):
+                    bb = self.chat.bbox(f"{start} +{k}c")
+                    if not bb:
+                        continue
+                    bx, by, bw, bh = bb
+                    xs = bx if xs is None else min(xs, bx)
+                    ys = by if ys is None else min(ys, by)
+                    xe = bx + bw if xe is None else max(xe, bx + bw)
+                    ye = by + bh if ye is None else max(ye, by + bh)
+                if xs is None:
+                    continue
+                # event.x/y 相对 Text widget；留 2px 容差
+                if xs - 2 <= event.x <= xe + 2 and ys - 2 <= event.y <= ye + 2:
+                    self._open_link(url)
+                    return
+        except Exception:
+            pass
+
+    def _open_link(self, url: str):
+        """Markdown 链接点击：网址用浏览器，本地路径用系统默认程序打开。"""
+        url = (url or "").strip()
+        if not url:
+            return
+        if re.match(r"^(https?|file|mailto):", url, re.I):
+            webbrowser.open(url)
+            return
+        # workspace/... 等相对路径：拼到工作区；绝对路径直接用
+        p = Path(url)
+        if not p.is_absolute():
+            p = self.ws / p
+        if p.exists():
+            _open_path(p)
+        else:
+            self._toast(f"文件不存在：{url}", error=True)
+
+    def _insert_md(self, text: str, bubble_tag: str, base_font_tag: str, bg_tag: str = ""):
+        """把 markdown 片段渲染进 chat，应用文字级底色与内联样式。"""
+        # 兼容历史消息：把 `workspace/xxx` 行内代码转成可点击文件名链接
+        text = re.sub(
+            r"`((?:workspace/|[./])[^`\n]+)`",
+            lambda m: f"[{Path(m.group(1)).name}]({m.group(1)})",
+            text)
+        # 裸 URL（如 http://127.0.0.1:8000/xxx.html）缩短成 [域名/文件名](url)，
+        # 避免长 URL 在对话区按字符折行显示成一坨
+        def _shorten_bare_url(m):
+            url = m.group(0)
+            try:
+                from urllib.parse import urlparse
+                p = urlparse(url)
+                host = p.netloc
+                tail = Path(p.path).name or p.path.rstrip("/")
+                label = f"{host}/{tail}" if tail else host
+                if len(label) > 40:
+                    label = label[:37] + "…"
+            except Exception:
+                label = url[:40] + "…" if len(url) > 40 else url
+            return f"[{label}]({url})"
+        # 保护行内代码 `...`：里面的 URL（如 `curl http://...`）不该被转成
+        # markdown 链接，否则反引号内的 [label](url) 不被解析→裸语法显示+换行
+        code_snips = []
+        def _stash_code(m):
+            code_snips.append(m.group(0))
+            return f"\x00CODE{len(code_snips)-1}\x00"
+        text = re.sub(r"`[^`\n]+`", _stash_code, text)
+        # (?<!\() 排除 markdown 链接 [name](URL) 里的 URL
+        text = re.sub(r"(?<!\()https?://[^\s<>\)\]】]+", _shorten_bare_url, text)
+        # 还原行内代码
+        for i, snip in enumerate(code_snips):
+            text = text.replace(f"\x00CODE{i}\x00", snip)
+        for seg, style in md_render.parse(text):
+            if not seg:
+                continue
+            tags = [bubble_tag, base_font_tag]
+            if bg_tag:
+                tags.append(bg_tag)
+            url = None
+            if isinstance(style, tuple) and style[0] == "link":
+                url = style[1]
+                # 本地文件/图片链接：自绘圆角胶囊 PNG，用 image_create 内联进文字流
+                # （像字符一样占位、不换行、前后文字紧贴，且右对齐消息不错位）
+                is_file = not re.match(r"^(https?|file|mailto):", url.strip(), re.I)
+                if is_file:
+                    suffix = Path(url).suffix.lower()
+                    kind = "image" if suffix in {".png", ".jpg", ".jpeg", ".gif",
+                                                  ".webp", ".bmp"} else "file"
+                    chip_img = self._file_chip_image(seg, kind)
+                    if chip_img:
+                        itag = "chipimg_" + str(abs(hash(url)))
+                        # image_create 不支持 tags 参数：先插入，再把当前段 tags
+                        # （含 bubble_you 的 justify=right）打到图片位置，否则掉到左边
+                        self.chat.image_create("end", image=chip_img, padx=0, pady=0)
+                        for t in tags:
+                            self.chat.tag_add(t, "end-2c", "end-1c")
+                        self.chat.tag_add(itag, "end-2c", "end-1c")
+                        self.chat.tag_bind(itag, "<Button-1>",
+                                           lambda e, u=url: self._open_link(u))
+                        self.chat.tag_bind(itag, "<Button-3>",
+                                           lambda e, u=url: self._save_media(
+                                               self.ws / u if not Path(u).is_absolute() else Path(u)))
+                        self._chip_img_refs.append(chip_img)   # 保活
+                    else:
+                        self.chat.insert("end", seg, tuple(tags + ["md_link"]))
+                    continue   # 胶囊已插入，不走下面的文字插入
+                else:
+                    tags.append("md_link")
+                # 动态 tag：同一 URL 复用，便于绑定点击
+                ltag = "link_" + str(abs(hash(url)))
+                if ltag not in self._link_tags:
+                    self._link_tags[ltag] = url
+                    if is_file:
+                        # 文件胶囊（用户消息文字版）：深色字无下划线，保持胶囊观感
+                        self.chat.tag_configure(ltag, foreground=NAVY_DEEP,
+                                                underline=False)
+                    else:
+                        self.chat.tag_configure(ltag, foreground=CHAT_LINK,
+                                                underline=True)
+                    self.chat.tag_bind(ltag, "<Button-1>",
+                                       lambda e, u=url, g=ltag: self._link_click(e, u, g))
+                tags.append(ltag)
+            elif isinstance(style, str):
+                mapping = {
+                    "bold": "md_bold", "italic": "md_italic",
+                    "bolditalic": "md_bolditalic", "strike": "md_strike",
+                    "code": "md_code", "codeblock": "md_codeblock",
+                    "h1": "md_h1", "h2": "md_h2", "h3": "md_h3",
+                    "bullet_mark": "md_bullet", "quote": "md_quote",
+                }
+                if style in mapping:
+                    tags.append(mapping[style])
+            self.chat.insert("end", seg, tuple(tags))
+
+    def _file_chip_image(self, name: str, kind: str = "file"):
+        """自绘整张附件胶囊 PNG：圆角浅灰底 + 蓝色方形图标 + 文件名。
+        返回 PhotoImage（缓存）。用 image_create 内联进 Text，像字符一样
+        占位、不换行、前后文字紧贴（用户要的 '文字URL文字' 效果）。"""
+        key = f"chip_{kind}_{name}"
+        cache = getattr(self, "_chip_img_cache", None)
+        if cache is None:
+            cache = self._chip_img_cache = {}
+        if key in cache:
+            return cache[key]
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            import io
+            SCALE = 3   # 3x 超采样后 LANCZOS 缩小，Retina 下文字/边缘更锐利
+            fs = 12
+            font_big = None
+            font_path = None
+            for fp in ("/System/Library/Fonts/PingFang.ttc",
+                       "/System/Library/Fonts/STHeiti Medium.ttc",
+                       "/System/Library/Fonts/Hiragino Sans GB.ttc"):
+                try:
+                    ImageFont.truetype(fp, fs)   # 探测可用性
+                    font_path = fp
+                    break
+                except Exception:
+                    continue
+            if font_path:
+                font_big = ImageFont.truetype(font_path, fs * SCALE)
+            else:
+                font_big = ImageFont.load_default()
+            text = str(name)
+            tb = font_big.getbbox(text)
+            tw = (tb[2] - tb[0]) / SCALE
+            pad_x, icon_box, gap = 9, 16, 5
+            W = pad_x + icon_box + gap + tw + pad_x
+            H = 24
+            bg = (232, 236, 241, 255) if not theme.is_dark() else (42, 45, 49, 255)
+            fg = (16, 30, 54, 255) if not theme.is_dark() else (220, 233, 245, 255)
+            blue = (59, 130, 246, 255)
+            white = (255, 255, 255, 255)
+            # 在 SCALE 倍画布上画
+            img = Image.new("RGBA", (int(W*SCALE), int(H*SCALE)), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle((0, 0, int(W*SCALE)-1, int(H*SCALE)-1),
+                                radius=11*SCALE, fill=bg)
+            ix, iy = pad_x*SCALE, ((H - icon_box)//2)*SCALE
+            ib = icon_box*SCALE
+            d.rounded_rectangle((ix, iy, ix+ib-1, iy+ib-1),
+                                radius=4*SCALE, fill=blue)
+            if kind == "image":
+                d.ellipse((ix+4*SCALE, iy+3*SCALE, ix+8*SCALE, iy+7*SCALE), fill=white)
+                d.polygon([(ix+2*SCALE, iy+13*SCALE), (ix+7*SCALE, iy+8*SCALE),
+                           (ix+10*SCALE, iy+11*SCALE), (ix+13*SCALE, iy+6*SCALE),
+                           (ix+14*SCALE, iy+13*SCALE)], fill=white)
+            else:
+                d.polygon([(ix+4*SCALE, iy+3*SCALE), (ix+11*SCALE, iy+3*SCALE),
+                           (ix+13*SCALE, iy+6*SCALE), (ix+13*SCALE, iy+13*SCALE),
+                           (ix+4*SCALE, iy+13*SCALE)],
+                          outline=white, width=1*SCALE)
+                d.line((ix+11*SCALE, iy+3*SCALE, ix+11*SCALE, iy+6*SCALE,
+                        ix+13*SCALE, iy+6*SCALE), fill=white, width=1*SCALE)
+            d.text(((pad_x+icon_box+gap)*SCALE, ((H-fs)//2-2)*SCALE), text,
+                   font=font_big, fill=fg)
+            # LANCZOS 缩回目标尺寸，边缘抗锯齿、文字锐利
+            img = img.resize((int(W), int(H)), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            photo = tk.PhotoImage(data=buf.getvalue())
+            cache[key] = photo
+            return photo
+        except Exception:
+            return None
 
     def _thumb(self, path: Path):
         """生成图片缩略图 PhotoImage（缓存，保持引用）。"""
@@ -801,6 +1578,200 @@ class HarnessGUI:
         except Exception:
             return None
 
+    # ---------------- 右侧消息导航 ----------------
+    def _nav_register(self, text: str):
+        """登记一条用户指令的位置（Tk mark 会随文本增删自动跟随）。"""
+        if not hasattr(self, "_nav_items"):
+            return
+        mark = f"usermsg_{len(self._nav_items)}"
+        try:
+            self.chat.mark_set(mark, "end-1c")
+            self.chat.mark_gravity(mark, "left")
+        except tk.TclError:
+            return
+        summary = _nav_summary_text(str(text))
+        self._nav_items.append((mark, summary))
+
+    def _nav_reset(self):
+        """切换/清空会话时重置导航。"""
+        if not hasattr(self, "_nav_items"):
+            return
+        for mark, _ in self._nav_items:
+            try:
+                self.chat.mark_unset(mark)
+            except tk.TclError:
+                pass
+        self._nav_items = []
+        self._nav_close_popup()
+
+    def _nav_close_popup(self):
+        if self._nav_popup is not None:
+            try:
+                self._nav_popup.destroy()
+            except tk.TclError:
+                pass
+            self._nav_popup = None
+        if self._nav_hide_job:
+            try:
+                self.root.after_cancel(self._nav_hide_job)
+            except Exception:
+                pass
+            self._nav_hide_job = None
+
+    def _nav_cancel_hide(self, event=None):
+        if self._nav_hide_job:
+            try:
+                self.root.after_cancel(self._nav_hide_job)
+            except Exception:
+                pass
+            self._nav_hide_job = None
+
+    def _nav_schedule_hide(self, event=None):
+        self._nav_cancel_hide()
+        # 短延迟：够鼠标从滚动条移进浮层（Enter 取消关闭），
+        # 又不会让浮层在鼠标移到对话区后长时间残留导致误触
+        self._nav_hide_job = self.root.after(120, self._nav_close_popup)
+
+    def _nav_show_popup(self, event=None):
+        """滑过滚动条：在右侧弹出圆角浮层，列出历史指令。"""
+        if getattr(self, "_nav_popup", None) is not None:
+            self._nav_cancel_hide()
+            return
+        items = getattr(self, "_nav_items", [])
+        if not items:
+            return
+        self._nav_offset = 0
+        row_h, foot = 26, 34
+        visible = min(len(items), 12)
+        # 卡片宽度按最长指令自适应，文字左对齐 → 消除右对齐造成的大片空白
+        fnt = tkfont.Font(family="PingFang SC", size=11)
+        max_w = max((fnt.measure(s) for _, s in items[:visible]), default=80)
+        bw = min(max(max_w + 40, 120), 260)
+        bh = foot + visible * row_h + 10
+        self._nav_bw, self._nav_bh = bw, bh
+        popup = tk.Toplevel(self.root)
+        popup.overrideredirect(True)
+        popup.configure(bg=NAVY_DEEP)
+        # 先定尺寸再放内容，避免 Canvas 拿到 1x1 导致条目不绘制
+        popup.geometry(f"{bw}x{bh}")
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        try:
+            sx = self.chat.vbar.winfo_rootx()
+        except Exception:
+            sx = rx + self.root.winfo_width() - 20
+        x = sx - bw + 6
+        y_root = getattr(event, "y_root", ry + self.root.winfo_height() / 2) if event else \
+                 ry + self.root.winfo_height() / 2
+        y = y_root - bh / 2
+        x = max(rx + 4, min(x, rx + self.root.winfo_width() - bw - 4))
+        y = max(ry + 4, min(y, ry + self.root.winfo_height() - bh - 4))
+        popup.geometry(f"{bw}x{bh}+{int(x)}+{int(y)}")
+        self._nav_popup = popup
+        card = tk.Canvas(popup, bg=NAVY_DEEP, highlightthickness=0, bd=0)
+        card.place(x=0, y=0, width=bw, height=bh)
+        self._nav_card = card
+        self._nav_draw_card(card, items)
+        card.bind("<Button-1>", self._nav_pick)
+        card.bind("<Motion>", self._nav_motion)
+        card.bind("<MouseWheel>", self._nav_wheel)
+        for w in (popup, card):
+            w.bind("<Enter>", self._nav_cancel_hide)
+            w.bind("<Leave>", self._nav_schedule_hide)
+        popup.lift()
+        # 不用 grab_set：它会残留导致整个界面点不动。
+        # 点击穿透已由链接的像素级 bbox 判断(_link_click)解决。
+
+    def _nav_draw_card(self, card: tk.Canvas, items: list):
+        """自绘圆角卡片：指令左对齐、整行命中、分隔线贯通，底部标题栏。"""
+        w = getattr(self, "_nav_bw", 200)
+        h = getattr(self, "_nav_bh", 100)
+        card.delete("all")
+        card.create_polygon(_round_points(2, 2, w - 2, h - 2, 12), smooth=True,
+                            fill=NAVY_LIGHT, outline=NAVY_LIGHT)
+        row_h, foot = 26, 34
+        visible = max(1, (h - foot - 10) // row_h)
+        off = getattr(self, "_nav_offset", 0)
+        off = min(max(off, 0), max(0, len(items) - visible))
+        self._nav_offset = off
+        self._nav_visible = visible
+        # 指令左对齐，整行打 tag 命中（左对齐后整行视觉上就是一条指令，无空白区）
+        for row in range(visible):
+            idx = off + row
+            if idx >= len(items):
+                break
+            y = 4 + row * row_h
+            card.create_text(14, y + row_h / 2, text=items[idx][1],
+                             fill=SIDE_TEXT if 'SIDE_TEXT' in globals() else TEXT,
+                             font=("PingFang SC", 11), anchor="w",
+                             tags=(f"navrow_{row}",))
+            if row < visible - 1 and idx + 1 < len(items):
+                card.create_line(12, y + row_h - 1, w - 12, y + row_h - 1, fill=MUTED)
+        # 底部标题栏
+        card.create_line(12, h - foot, w - 12, h - foot, fill=MUTED)
+        card.create_text(w - 12, h - foot / 2, text=t("nav.title"),
+                         fill=MUTED, font=("PingFang SC", 9), anchor="e")
+        try:
+            top, bottom = self.chat.yview()
+            frac = (top + bottom) / 2
+        except Exception:
+            frac = 1.0
+        card.create_line(12, h - foot / 2, 12 + max(12, int(frac * (w - 80))),
+                         h - foot / 2, fill=CYAN, width=2)
+
+    def _nav_wheel(self, event):
+        items = getattr(self, "_nav_items", [])
+        visible = getattr(self, "_nav_visible", 1)
+        step = -1 if event.delta > 0 else 1
+        self._nav_offset = min(max(self._nav_offset + step, 0),
+                               max(0, len(items) - visible))
+        if self._nav_popup is not None:
+            self._nav_draw_card(self._nav_card, items)
+        return "break"
+
+    def _nav_hit_test(self, x, y, card=None) -> int:
+        """返回光标下文字条目的行号（相对可见页），未命中返回 -1。
+        用 Canvas.find_overlapping 检测真实文字 item，不再靠坐标硬算。"""
+        card = card or getattr(self, "_nav_card", None)
+        if card is None:
+            return -1
+        hits = card.find_overlapping(x - 1, y - 1, x + 1, y + 1)
+        for item in reversed(hits):          # 后画的（文字）优先
+            for tag in card.gettags(item):
+                if tag.startswith("navrow_"):
+                    try:
+                        return int(tag.split("_", 1)[1])
+                    except ValueError:
+                        pass
+        return -1
+
+    def _nav_motion(self, event):
+        """鼠标在条目上显示手型，空白处保持箭头。"""
+        card = event.widget
+        card.configure(cursor="hand2" if self._nav_hit_test(event.x, event.y, card) >= 0
+                       else "arrow")
+
+    def _nav_pick(self, event):
+        row = self._nav_hit_test(event.x, event.y, event.widget)
+        if row < 0:
+            # 点在标题栏/空白：不跳转，但关闭浮层（grab 状态需释放）
+            self._nav_close_popup()
+            return
+        items = getattr(self, "_nav_items", [])
+        idx = self._nav_offset + row
+        if 0 <= idx < len(items):
+            self._nav_goto(items[idx][0])
+        self._nav_close_popup()
+
+    def _nav_goto(self, mark: str):
+        """滚动到该指令：先定位到略靠上，再确保可见。"""
+        try:
+            pos = float(self.chat.index(mark))
+            total = max(float(self.chat.index("end-1c")), 1)
+            self.chat.yview_moveto(max(0.0, pos / total - 0.08))
+            self.chat.see(mark)
+        except (tk.TclError, ValueError):
+            pass
+
     def _render_image_previews(self, text: str):
         """在对话里内联显示媒体：图片缩略图 / 视频标签，点击打开。"""
         for p in file_bridge.find_media_paths(self.ws, text):
@@ -809,8 +1780,8 @@ class HarnessGUI:
             if p.suffix.lower() in file_bridge.VIDEO_EXT:
                 # 视频无法用 PIL 抽帧，显示可点击的文件标签
                 self.chat.insert("end", "  " + t("video.chip", name=p.name) + "  ", tag)
-                self.chat.tag_configure(tag, foreground="#1B6FA8",
-                                        background="#E7F2FB",
+                self.chat.tag_configure(tag, foreground=CHIP_FG,
+                                        background=CHIP_BG,
                                         font=("PingFang SC", 10, "bold"))
             else:
                 photo = self._thumb(p)
@@ -826,12 +1797,48 @@ class HarnessGUI:
 
     def _append_chat_msg(self, role, text, ts=""):
         self._ensure_chat_visible()
-        meta = {t("you"): "meta_you", t("agent"): "meta_agent"}.get(role, "system")
-        body = {t("you"): "you", t("agent"): "agent"}.get(role, "system")
+        # LLM 常在正文首尾带 \n\n；这些空行会被当成独立空段落渲染，
+        # 在角色行与正文之间撑出一大片空白。渲染前统一剥掉首尾空白。
+        text = str(text).strip() if text is not None else ""
+        # 空正文（例如工具调用前的 AI 中间消息）不渲染角色行，
+        # 否则会留下一行"● agent 时间"配一大片空白。
+        if not text:
+            return
+        is_you = role == t("you")
+        is_agent = role == t("agent")
+        role_key = getattr(self, "_last_role_key", "ai")
+        # 判断真实角色：tool 角色的消息折叠显示
+        raw_role = {"你": "human", "You": "human", "agent": "ai",
+                    "tool": "tool", "system": "system"}.get(role, role)
+        is_tool = raw_role == "tool" or role == "tool" or "tool" in str(role).lower()
+        meta = "meta_you" if is_you else ("meta_agent" if is_agent else "system")
         self.chat.configure(state="normal")
-        self.chat.insert("end", f"\n[{ts}] " if ts else "\n", "system")
-        self.chat.insert("end", f"【{role}】 ", meta)
-        self.chat.insert("end", str(text), body)
+
+        if is_tool:
+            # 工具调用：一行极淡摘要，绝不铺开原始 JSON，也不额外加空行
+            summary = _tool_summary(str(text))
+            self.chat.insert("end", "  " + summary + "\n", ("bubble_tool", "md_tool", "msg_gap"))
+            self.chat.see("end")
+            self.chat.configure(state="disabled")
+            return
+
+        # 角色行：小圆点 + 角色名 + 时间；用户靠右、助手靠左。
+        # msg_gap 只挂在角色行上提供消息间隔，正文行不受影响（避免逐行撑开）。
+        dot = "● "
+        label = f"{dot}{role}"
+        if ts:
+            label += f"  {ts}"
+        label_tag = "meta_you" if is_you else "meta_agent"
+        bubble = "bubble_you" if is_you else ("bubble_agent" if is_agent else "bubble_sys")
+        if is_you:
+            # 在插入前登记位置：mark 会随后续文本自动跟随
+            self._nav_register(text)
+        self.chat.insert("end", label + "\n", (label_tag, bubble, "msg_gap"))
+        # 正文：markdown 渲染（纯文本，无背景色块）
+        base_font = "you" if is_you else ("agent" if is_agent else "system")
+        self._insert_md(str(text), bubble, base_font)
+        self.chat.insert("end", "\n", ())
+        # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
         self._render_image_previews(str(text))
         self.chat.see("end")
         self.chat.configure(state="disabled")
@@ -842,6 +1849,49 @@ class HarnessGUI:
                                             parent=self.root)
         if not paths:
             return
+        self._upload_paths(list(paths))
+
+    def _on_drop_enter(self, event):
+        """拖文件进入对话区：整个对话卡片描青边，提示可释放。"""
+        try:
+            self._drop_card = event.widget
+            event.widget.configure(highlightbackground=CYAN,
+                                   highlightcolor=CYAN, highlightthickness=2)
+        except Exception:
+            pass
+
+    def _on_drop_leave(self, event):
+        """拖文件离开对话区：恢复边框。"""
+        try:
+            event.widget.configure(highlightthickness=0)
+        except Exception:
+            pass
+
+    def _on_files_drop(self, event):
+        """拖文件到对话区：解析拖放事件里的文件路径并上传。"""
+        try:
+            event.widget.configure(highlightthickness=0)   # 恢复边框
+        except Exception:
+            pass
+        try:
+            # tkdnd 的 data 用空格分隔、带花括号包裹含空格的路径
+            import re
+            raw = event.data if hasattr(event, "data") else str(event)
+            # tkdnd 用 {path with spaces} 包裹含空格路径，
+            # 先提取 {..} 内的路径，再提取剩余的裸路径
+            tokens = re.findall(r'\{([^}]*)\}|(\S+)', raw)
+            candidates = [a or b for a, b in tokens]
+            paths = [p for p in candidates if Path(p).is_file()]
+        except Exception:
+            paths = []
+        if not paths:
+            self._toast(t("toast.no_files"), error=True)
+            return "break"
+        self._upload_paths(paths)
+        return "break"
+
+    def _upload_paths(self, paths):
+        """把给定本地文件路径上传并插入输入框引用（按钮/拖放共用）。"""
         try:
             items = file_bridge.upload_files(self.ws, list(paths),
                                              audit=self.agent.audit)
@@ -851,16 +1901,20 @@ class HarnessGUI:
         if not items:
             self._toast(t("toast.no_files"), error=True)
             return
-        refs = "\n".join(f"`{i['path']}`" for i in items)
+        # Markdown 链接格式：显示文件名，点击打开本地文件（渲染见 _insert_md）
+        refs = " ".join(
+            f"[{Path(i['path']).name}]({i['path']})" for i in items)
         cur = self.entry.get("1.0", "end").strip()
         if cur and cur != t("entry.placeholder"):
             self.entry.delete("1.0", "end")
-            self.entry.insert("1.0", cur + "\n" + refs)
+            self.entry.insert("1.0", cur + " " + refs)   # 同一行，不强制换行
         else:
             self.entry.delete("1.0", "end")
-            self.entry.insert("1.0", t("toast.files_insert") + refs)
+            self.entry.insert("1.0", t("toast.files_insert") + " " + refs)
         self.entry.configure(fg=TEXT)
-        self._append_chat_msg(t("you"), t("toast.uploaded_inline", n=len(items)) + refs)
+        self._entry_render_links()   # 立即渲染链接，输入框里不裸露 markdown
+        # 文件引用已插入输入框，发送时作为用户消息显示一次即可；
+        # 若在这里再插入一条，路径会在对话里出现两次。
         self._render_audit()
         self._toast(t("toast.uploaded", n=len(items)))
 
@@ -914,8 +1968,9 @@ class HarnessGUI:
         self.log_filter = key
         for k, btn in getattr(self, "log_filter_btns", {}).items():
             on = (k == key)
-            btn.set_colors(fill=CYAN if on else "#EAF0F7",
-                           fg=NAVY_DEEP if on else NAVY)
+            # 未选中字色用 TEXT：深色主题下 NAVY 近黑配深灰底看不清
+            btn.set_colors(fill=CYAN if on else TOGGLE_OFF,
+                           fg=NAVY_DEEP if on else TEXT)
         if render:
             self._render_audit()
 
@@ -924,8 +1979,8 @@ class HarnessGUI:
         v = self.agent.verify_audit()
         ok = v.get("ok")
         self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)) if ok else t("chain.fail"))
-        self.chain_lbl.set_colors(fill="#E3F6F3" if ok else "#FDECEA",
-                                  fg=CYAN_DARK if ok else "#C0392B")
+        self.chain_lbl.set_colors(fill=OK_BG if ok else WARN_BG,
+                                  fg=CYAN_DARK if ok else WARN_FG)
         shown = [e for e in events
                  if self.log_filter == "all" or _log_category(e) == self.log_filter]
         self.audit_view.configure(state="normal")
@@ -967,16 +2022,46 @@ class HarnessGUI:
             self._toast(t("toast.export_fail", e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
 
     # ---------------- 会话 ----------------
-    def _on_session_selected(self, event=None):
+    def _tv_iid_at(self, y) -> str:
+        """返回 y 坐标落在的 Treeview 行 iid；点空白返回空串。"""
+        return self.session_list.identify_row(y) or ""
+
+    def _on_tv_click(self, event):
+        """单击 Treeview 会话：只在真正点到行时切换。
+        之后校正选中态：Treeview 原生点击会选中被点行，但会话可能因
+        busy/同一会话等原因没切换，选中态必须跟真实激活会话一致。"""
+        iid = self._tv_iid_at(event.y)
+        sids = getattr(self, "session_sids", [])
+        if iid and iid in sids:
+            self._on_session_click(sids.index(iid))
+        self.root.after_idle(self._sync_session_selection)
+
+    def _sync_session_selection(self):
+        """让 Treeview 选中态与实际激活会话一致（搜索过滤后可能无匹配）。"""
+        try:
+            tv = self.session_list
+            active = self.agent.active_session_id()
+            tv.selection_remove(tv.get_children())
+            if active in tv.get_children():
+                tv.selection_set(active)
+                tv.see(active)
+        except Exception:
+            pass
+
+    def _on_tv_dblclick(self, event):
+        """双击 Treeview 会话：改名。"""
+        iid = self._tv_iid_at(event.y)
+        sids = getattr(self, "session_sids", [])
+        if iid and iid in sids:
+            self._session_rename(sids.index(iid))
+
+    def _on_session_click(self, idx: int):
         if self._setting_sessions:
             return
         if self._busy_guard():
             self._refresh_sessions()
             return
-        sel = self.session_list.curselection()
-        if not sel:
-            return
-        sid = self.session_sids[sel[0]] if sel[0] < len(self.session_sids) else None
+        sid = self.session_sids[idx] if idx < len(self.session_sids) else None
         if not sid or sid == self.agent.active_session_id():
             return
         self.agent.switch_session(sid)
@@ -985,25 +2070,47 @@ class HarnessGUI:
         self._render_audit()
         self._toast(t("toast.switched"))
 
+    def _session_rename(self, idx: int):
+        """双击某会话改名：先切到它，再进入改名输入框。"""
+        self._on_session_click(idx)
+        self._start_rename()
+
+    def _save_chat_selection(self):
+        """记住对话区当前选中范围，供改名等操作结束后恢复。"""
+        try:
+            first = self.chat.index("sel.first")
+            last = self.chat.index("sel.last")
+            self._saved_sel = (first, last)
+        except Exception:
+            self._saved_sel = None
+
+    def _restore_chat_selection(self):
+        """恢复对话区选中（前提是 widget 未被重建）。"""
+        sel = getattr(self, "_saved_sel", None)
+        if not sel:
+            return
+        try:
+            self.chat.focus_set()
+            self.chat.tag_add("sel", sel[0], sel[1])
+        except Exception:
+            pass
+
     def _start_rename(self):
+        """用 Tk 原生模态对话框改名：确定/取消/关闭按钮都是系统级处理，可靠。"""
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
         if not sid:
             return
         meta = next((m for m in self.agent.list_sessions() if m["id"] == sid), None)
-        self.rename_var.set(meta.get("title", t("session.default")) if meta else t("session.default"))
-        self.rename_bar.pack(side="top", fill="x")
-        self.rename_entry.focus_set()
-        self.rename_entry.select_range(0, "end")
-
-    def _cancel_rename(self):
-        self.rename_bar.pack_forget()
-
-    def _commit_rename(self):
-        title = self.rename_var.get().strip()
-        self.rename_bar.pack_forget()
-        if not title:
+        old = meta.get("title", t("session.default")) if meta else t("session.default")
+        title = simpledialog.askstring(
+            t("rename"), f"{t('rename')}：", initialvalue=old, parent=self.root)
+        # 返回 None = 用户取消/关闭对话框
+        if title is None:
+            return
+        title = title.strip()
+        if not title or title == old:
             return
         if self.agent.rename_session(title):
             self._refresh_sessions()
@@ -1153,7 +2260,69 @@ class HarnessGUI:
         self._toast(t("toast.config_ok", p=path))
 
     # ---------------- 输入 / 聊天 ----------------
+    def _clear_entry_chip_images(self):
+        """删除输入框里所有内联胶囊图。Tkinter Text 没有 image_delete，
+        image 占一个字符位，用 chipimg tag 定位后反向 delete。"""
+        try:
+            ranges = self.entry.tag_ranges("chipimg")
+            for i in range(len(ranges) - 2, -1, -2):
+                self.entry.delete(ranges[i], ranges[i + 1])
+        except Exception:
+            pass
+
+    def _entry_clear_link_render(self):
+        """清除输入框链接渲染 tag / 边界 mark / 嵌入胶囊图（重新渲染前调用）。"""
+        try:
+            self._clear_entry_chip_images()
+            for tag in ("link_hide", "link_name"):
+                self.entry.tag_remove(tag, "1.0", "end")
+            for m in list(self.entry.mark_names()):
+                if m.startswith("link_blk_"):
+                    self.entry.mark_unset(m)
+        except Exception:
+            pass
+
+    def _entry_render_links(self):
+        """输入框：把 [name](url) 渲染成内联圆角胶囊（原文 elide 隐藏，
+        get() 仍返回完整 markdown 供发送）。图片占 1 字符位、不换行。"""
+        try:
+            self._entry_clear_link_render()
+            self.entry.tag_configure("link_hide", elide=True)
+            txt = self.entry.get("1.0", "end")
+            # URL 支持含一层括号（如 报告 (1).pdf），否则截断后剩余部分裸露换行
+            link_pat = r"\[([^\]\n]+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)"
+            matches = list(re.finditer(link_pat, txt))
+            # 先设 mark（基于原始字符位置），再从后往前插图片，避免 index 漂移
+            for i, m in enumerate(matches):
+                start = f"1.0+{m.start()}c"
+                end = f"1.0+{m.end()}c"
+                self.entry.mark_set(f"link_blk_{i}_s", start)
+                self.entry.mark_set(f"link_blk_{i}_e", end)
+                self.entry.mark_gravity(f"link_blk_{i}_s", "left")
+                self.entry.mark_gravity(f"link_blk_{i}_e", "right")
+            # 隐藏整段 markdown 原文（图片会显示在块起点）
+            for i, m in enumerate(matches):
+                self.entry.tag_add("link_hide", f"link_blk_{i}_s", f"link_blk_{i}_e")
+            # 从后往前在每块起点插圆角胶囊图
+            for i in range(len(matches) - 1, -1, -1):
+                name = matches[i].group(1)
+                url = matches[i].group(2)
+                suffix = Path(url).suffix.lower()
+                kind = "image" if suffix in {".png", ".jpg", ".jpeg", ".gif",
+                                              ".webp", ".bmp"} else "file"
+                chip = self._file_chip_image(name, kind)
+                if chip:
+                    self.entry.image_create(f"link_blk_{i}_s", image=chip, padx=0, pady=0)
+                    # 给 image 占位字符打 tag，供后续删除（Text 无 image_delete）
+                    s_idx = self.entry.index(f"link_blk_{i}_s")
+                    self.entry.tag_add("chipimg", s_idx, f"{s_idx}+1c")
+                    self._chip_img_refs.append(chip)
+        except Exception:
+            pass
+
     def _entry_focus_in(self, event=None):
+        # 链接渲染始终保留（用户无需编辑原始 markdown）
+        self._entry_render_links()   # 聚焦时也确保渲染（如刚输入完链接）
         if self.entry.get("1.0", "end").strip() == t("entry.placeholder"):
             self.entry.delete("1.0", "end")
             self.entry.configure(fg=TEXT)
@@ -1162,6 +2331,8 @@ class HarnessGUI:
         if not self.entry.get("1.0", "end").strip():
             self.entry.insert("1.0", t("entry.placeholder"))
             self.entry.configure(fg=MUTED)
+        else:
+            self._entry_render_links()   # 失焦：渲染链接
 
     def _on_return(self, event):
         if event.state & 0x1:
@@ -1196,6 +2367,9 @@ class HarnessGUI:
 
     def _poll(self):
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
+        # 每 5 秒检查系统深浅色（约 50 次 × 100ms），未手动覆盖时自动跟随
+        if not self.busy and self._poll_tick % 50 == 0:
+            self._check_system_theme()
         if not self.busy and self._poll_tick % 20 == 0:
             self._refresh_sessions()
         try:

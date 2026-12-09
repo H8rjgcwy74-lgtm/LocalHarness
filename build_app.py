@@ -58,6 +58,7 @@ HIDDEN_IMPORTS = [
     "minicpm_compat", "skills_catalog", "audit_log", "session_store",
     "config_store", "file_bridge", "vision_bridge", "frame_sampler",
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
+    "md_render", "theme", "tkinterdnd2",
 ]
 
 
@@ -96,6 +97,8 @@ datas = [
 datas += collect_data_files('markitdown')
 datas += collect_data_files('magika')
 datas += collect_data_files('imageio_ffmpeg')
+# tkdnd 原生库（拖放文件支持）：PyInstaller hook 不总生效，显式打包
+datas += collect_data_files('tkinterdnd2')
 
 hiddenimports = [
         {hidden},
@@ -201,6 +204,14 @@ def assemble_app(onedir: Path, app: Path):
     icns = ASSETS / "logo.icns"
     if icns.exists():
         shutil.copy2(icns, resources / "logo.icns")
+        # copy2 保留源文件的旧时间戳，Finder 会据此认为图标没变而继续用
+        # 缓存的空白图标。touch 成当前时间，确保 Finder 重新读取图标。
+        import os as _os
+        import time as _time
+        _now = _time.time()
+        _os.utime(resources / "logo.icns", (_now, _now))
+        _os.utime(app / "Contents" / "Info.plist", (_now, _now))
+        _os.utime(app, (_now, _now))
 
 
 def main():
