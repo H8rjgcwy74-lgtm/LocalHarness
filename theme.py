@@ -54,6 +54,8 @@ LIGHT = {
     "HEADING_FG": "#122A47",   # 标题/按钮前景（浅色主题）
     "SELECT_BG": "#B8E1DC",    # 对话区选中底色（柔和青，活动/非活动一致，避免闪烁）
     "SELECT_FG": "#122A47",    # 对话区选中文字色
+    "ENTRY_BG": "#FFFFFF",     # 输入框底色
+    "ENTRY_BORDER": "#E2EAF3", # 输入框边框
 }
 
 # 深色：参照 WorkBuddy 的近黑 + 中性灰阶，青色作为唯一强调
@@ -92,6 +94,8 @@ DARK = {
     "HEADING_FG": "#E8E8E8",   # 标题/按钮前景（深色主题需浅色）
     "SELECT_BG": "#2F5D57",    # 对话区选中底色（柔和青，活动/非活动一致）
     "SELECT_FG": "#EAF6F3",    # 对话区选中文字色
+    "ENTRY_BG": "#1E1E1E",     # 输入框底色（深色主题不再刺眼白底）
+    "ENTRY_BORDER": "#3A3D42", # 输入框边框
 }
 
 # 徽标（log badge）的深浅配色：前景 + 背景

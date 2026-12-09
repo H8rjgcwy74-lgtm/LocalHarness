@@ -98,12 +98,33 @@
 
 - 本地模型：`LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout
 - 云模型（仅用于搜索功能）：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`
-- API key 输入框默认 `*` 遮蔽，可勾选「显示 API key」
+- API key 输入框默认 `*` 遮蔽，可勾选「显示 API key」显示明文
 - 保存到脚本同级的 `.env`（Unix 权限 0600，已 gitignore），**`.env` 绝不入库**
 - 云三项留空 → `ask_cloud` 自动禁用，其余照常本地运行
 - 也可不使用 GUI：复制 `.env.example` 为 `.env` 手动修改；`--model` / `--base-url` 可临时覆盖配置
 - `HARNESS_LANG` 设为 `zh` 或 `en` 设置界面语言（也可在侧栏按钮切换）
 - 本地模型默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`（需本地模型服务在该地址提供 OpenAI 兼容接口）。也支持 Ollama / LM Studio 等任意 OpenAI 兼容端点，修改 URL + model 即可。
+
+### 高级权限（默认关闭）
+
+两个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
+
+- **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。
+- **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。
+
+**始终禁止 agent 访问（即使开关全开）**：
+
+| 禁区 | 原因 |
+|---|---|
+| `audit/`（审计日志） | 防篡改 |
+| `sessions/`（会话历史） | 防篡改、防历史外带 |
+| `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
+
+路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。审计记录 `exec.bash` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
+
+**执行前的关键词闸门**：每条命令在执行前（弹确认之前）会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；该拦截记为 `exec.blocked` 审计事件。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
+
+> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词闸门约束，但无法做到命令级绝对路径拦截。只在你信任的场景开启，并逐条审阅确认。
 
 ## 6. 文件与产物（「对话」tab 输入框上方）
 
@@ -194,7 +215,7 @@
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
-- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
+- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.python/exec.blocked`（代码/Bash 执行与关键词拦截，只记哈希与返回码）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
 - 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。

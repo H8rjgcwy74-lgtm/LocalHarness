@@ -507,6 +507,14 @@ class HarnessGUI:
         s.configure("Section.TLabel", background=CARD, foreground=CYAN_DARK,
                     font=("PingFang SC", 11, "bold"))
         s.configure("TLabel", background=BG, foreground=TEXT, font=("PingFang SC", 11))
+        # 输入框（设置页等 ttk.Entry）：跟随主题，深色主题不再刺眼白底。
+        # clam 的 TEntry 用 fieldbackground 画输入区；边框相关色统一成 ENTRY_BORDER。
+        s.configure("TEntry", fieldbackground=ENTRY_BG, foreground=TEXT,
+                    background=ENTRY_BG, bordercolor=ENTRY_BORDER,
+                    lightcolor=ENTRY_BORDER, darkcolor=ENTRY_BORDER,
+                    insertcolor=TEXT, padding=6)
+        s.map("TEntry", fieldbackground=[("focus", ENTRY_BG)],
+              foreground=[("focus", TEXT)])
         # 四个主 tab 用回上一版的样式（圆角分段，选中白底深蓝字）
         s.configure("Tab.TButton", background=TAB_BG, foreground=MUTED,
                     relief="rounded", borderwidth=1, padding=(20, 9),
@@ -544,10 +552,41 @@ class HarnessGUI:
                 ("Vertical.Scrollbar.thumb", {"sticky": "nswe", "expand": 1})
             ], "sticky": "ns"})
         ])
+        # 设置页滚动条复用会话栏同款（Side.Vertical.TScrollbar：细条、无箭头）
+        # 用户要求与会话栏一致，不再单独配 Settings 样式
         # clam 的 Treeview layout 带 border 元素会画亮色边框，
         # 自定义 layout 去掉它，只留 treearea + scrollbar
         s.layout("Session.Treeview", [
             ("Treeview.treearea", {"sticky": "nswe"})
+        ])
+        # 技能列表：浅色卡片底、青色选中（与会话列表同款），去掉 clam 白边。
+        # 选中态用 map 固定，失焦后也保持同一颜色，不再褪成灰。
+        s.configure("Skill.Treeview", background=CARD, fieldbackground=CARD,
+                    foreground=TEXT, rowheight=29, borderwidth=0,
+                    lightcolor=CARD, darkcolor=CARD)
+        s.map("Skill.Treeview", background=[("selected", CYAN),
+                                            ("!disabled", CARD)],
+              foreground=[("selected", NAVY_DEEP)])
+        s.layout("Skill.Treeview", [
+            ("Treeview.treearea", {"sticky": "nswe"})
+        ])
+        # 表头：去掉 clam 的 Treeheading.border（点过表头会留白色焦点框），
+        # 只留底色 cell + 文字；颜色与全局 Treeview.Heading 一致
+        s.configure("Skill.Treeview.Heading", background=HEADING_BG,
+                    foreground=HEADING_FG, font=("PingFang SC", 10, "bold"),
+                    borderwidth=0, lightcolor=HEADING_BG, darkcolor=HEADING_BG)
+        # 关键：clam 对 heading background 有 active→白 的 map，点过的列会留白框；
+        # 把所有状态的背景都钉成 HEADING_BG，无论 active/focus 都不变白
+        s.map("Skill.Treeview.Heading",
+              background=[("active", HEADING_BG), ("focus", HEADING_BG),
+                          ("!disabled", HEADING_BG)],
+              foreground=[("active", HEADING_FG), ("focus", HEADING_FG)])
+        s.layout("Skill.Treeview.Heading", [
+            ("Treeheading.cell", {"sticky": "nswe", "children": [
+                ("Treeheading.padding", {"sticky": "nswe", "children": [
+                    ("Treeheading.text", {"sticky": "we"})
+                ]})
+            ]})
         ])
         # 改名栏 ✓/× 用原生 ttk.Button（点击可靠），clam 主题下配色可控
 
@@ -687,7 +726,7 @@ class HarnessGUI:
         for key, label in (("chat", t("tab.chat")), ("skills", t("tab.skills")),
                            ("settings", t("tab.settings")), ("audit", t("tab.logs"))):
             btn = ttk.Button(tabbar, text=label, style="Tab.TButton",
-                             command=lambda k=key: self._show_tab(k))
+                             command=lambda k=key: self._show_tab(k), takefocus=0)
             btn.pack(side="left", padx=(0, 4))
             self.tab_buttons[key] = btn
 
@@ -702,7 +741,11 @@ class HarnessGUI:
         self._build_skills_tab(self.frames["skills"])
         self._build_settings_tab(self.frames["settings"])
         self._build_audit_tab(self.frames["audit"])
-        self._show_tab("chat")
+        # 重建 UI（主题/语言切换）后恢复之前的 tab，不跳回对话
+        restore = getattr(self, "_current_tab_key", "chat")
+        if restore not in self.frames:
+            restore = "chat"
+        self._show_tab(restore)
 
         self.confirm_bar = tk.Frame(area, bg=CARD)
         self.confirm_lbl = ttk.Label(self.confirm_bar, text="", style="Field.TLabel")
@@ -720,9 +763,16 @@ class HarnessGUI:
 
     def _show_tab(self, key: str):
         self.current_tab = key
+        self._current_tab_key = key   # 重建 UI 后用于恢复
         for k, btn in self.tab_buttons.items():
             btn.configure(style="TabActive.TButton" if k == key else "Tab.TButton")
         self.frames[key].tkraise()
+        # 点 tab 按钮后 clam 会在按钮上留虚线焦点框；把焦点交还窗口消掉
+        self.root.focus_set()
+        self.root.after_idle(self.root.focus_set)   # 兜底：覆盖 Button 的默认焦点处理
+        # 切到技能 tab 时刷新列表：外部（GUI 之外）增删 skill 无需重启即可看到
+        if key == "skills" and hasattr(self, "skill_tree"):
+            self._refresh_skills()
 
     # ---------------- 对话 ----------------
     def _build_chat_tab(self, tab: tk.Frame):
@@ -950,7 +1000,8 @@ class HarnessGUI:
         pane.add(top)
         pane.add(bottom)
         self.skill_tree = ttk.Treeview(
-            top, columns=("name", "author", "desc", "trust", "dir"), show="headings", height=10)
+            top, columns=("name", "author", "desc", "trust", "dir"), show="headings",
+            height=10, takefocus=0, style="Skill.Treeview")
         for col, text, width in (("name", t("col.name"), 150), ("author", t("col.author"), 130),
                                  ("desc", t("col.desc"), 330), ("trust", t("col.trust"), 80),
                                  ("dir", t("col.dir"), 130)):
@@ -964,14 +1015,17 @@ class HarnessGUI:
         self.skill_tree.configure(yscrollcommand=sb.set)
         self.skill_tree.tag_configure("odd", background=CARD_ALT)
         self.skill_tree.tag_configure("even", background=CARD)
+        self.skill_tree.tag_configure("active", background=CYAN, foreground=NAVY_DEEP)
         self.skill_tree.bind("<<TreeviewSelect>>", self._skill_selected)
+        self.skill_tree.bind("<Button-1>", self._no_focus, add="+")
         tk.Label(bottom, text=t("skill.preview"), bg=CARD, fg=MUTED,
                  font=("PingFang SC", 10)).pack(side="top", anchor="w", padx=14, pady=(8, 2))
         self.skill_view = scrolledtext.ScrolledText(
             bottom, wrap="word", font=("Menlo", 10), bg=CARD, fg=TEXT,
-            relief="flat", borderwidth=0, padx=14, pady=6)
+            relief="flat", borderwidth=0, padx=14, pady=6, takefocus=0)
         self.skill_view.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.skill_view.configure(state="disabled")
+        self.skill_view.bind("<Button-1>", self._no_focus, add="+")
 
     # ---------------- 设置 ----------------
     def _build_settings_tab(self, tab: tk.Frame):
@@ -979,65 +1033,109 @@ class HarnessGUI:
         top.pack(side="top", fill="x", pady=(12, 8))
         tk.Label(top, text=t("settings.title"), bg=CARD, fg=HEADING_FG,
                  font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
-        canvas = tk.Canvas(tab, bg=BG, highlightthickness=0)
-        canvas.pack(side="left", fill="both", expand=True)
-        # 不显示滚动条（那个大滑块没用）；滚轮滚动仍保留在下方 _wheel 绑定
-        card = tk.Frame(canvas, bg=CARD)
-        _win = canvas.create_window((0, 0), window=card, anchor="nw")
-        card.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfig(_win, width=e.width))
-        def _wheel(e):
-            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
-            return "break"
-        canvas.bind("<MouseWheel>", _wheel)
-        card.bind("<MouseWheel>", _wheel)
-
-        self.setting_vars: dict[str, tk.StringVar] = {}
-        self.setting_entries: dict[str, ttk.Entry] = {}
-        r = 0
-
-        def section(title):
-            nonlocal r
-            ttk.Label(card, text=title, style="Section.TLabel").grid(
-                row=r, column=0, columnspan=2, sticky="w", padx=20, pady=(18, 4))
-            tk.Frame(card, bg=LINE, height=1).grid(
-                row=r + 1, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 8))
-            r += 2
-
-        def field(label, key, secret=False):
-            nonlocal r
-            ttk.Label(card, text=label, style="Field.TLabel").grid(
-                row=r, column=0, sticky="w", padx=20, pady=5)
-            var = tk.StringVar()
-            ent = ttk.Entry(card, textvariable=var, width=56, show="*" if secret else "")
-            ent.grid(row=r, column=1, sticky="ew", padx=(10, 20), pady=5)
-            self.setting_vars[key] = var
-            self.setting_entries[key] = ent
-            r += 1
-
-        section(t("section.local"))
-        field(t("field.base_url"), "LOCAL_BASE_URL")
-        field(t("field.model"), "LOCAL_MODEL")
-        field(t("field.api_key"), "LOCAL_API_KEY", secret=True)
-        field(t("field.temperature"), "LOCAL_TEMPERATURE")
-        field(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
-        field(t("field.timeout"), "LOCAL_TIMEOUT")
-        section(t("section.cloud"))
-        field(t("field.base_url"), "DATA_BASE_URL")
-        field(t("field.model"), "DATA_MODEL")
-        field(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
+        # 显示 API key：作为整个模型区的全局开关，放在标题栏右侧
         show = tk.BooleanVar(value=False)
         def toggle():
             for k in ("LOCAL_API_KEY", "DASHSCOPE_API_KEY"):
                 self.setting_entries[k].configure(show="" if show.get() else "*")
-        ttk.Checkbutton(card, text=t("show.key"), variable=show,
-                        command=toggle).grid(row=r, column=0, sticky="w", padx=20, pady=8)
-        r += 1
-        self._btn(card, t("save.apply"), self._save_settings, kind="accent",
+        ttk.Checkbutton(top, text=t("show.key"), variable=show,
+                        command=toggle).pack(side="right", padx=14, pady=10)
+        # 分层布局：上层「本地模型 | 云模型」两卡片并排，下层「高级权限」横贯卡片。
+        # 所有设置项一屏显示，不依赖 Canvas 滚动。
+        card = tk.Frame(tab, bg=BG)
+        card.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        upper = tk.Frame(card, bg=BG)
+        upper.pack(side="top", fill="x", pady=(0, 8))
+        left = tk.Frame(upper, bg=CARD)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        right = tk.Frame(upper, bg=CARD)
+        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
+        lower = tk.Frame(card, bg=CARD)
+        lower.pack(side="top", fill="x")
+
+        self.setting_vars: dict[str, tk.StringVar] = {}
+        self.setting_entries: dict[str, ttk.Entry] = {}
+
+        def make_builder(parent):
+            r = [0]
+            def section(title):
+                ttk.Label(parent, text=title, style="Section.TLabel").grid(
+                    row=r[0], column=0, columnspan=2, sticky="w", padx=18, pady=(14, 3))
+                tk.Frame(parent, bg=LINE, height=1).grid(
+                    row=r[0] + 1, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 6))
+                r[0] += 2
+            def field(label, key, secret=False):
+                ttk.Label(parent, text=label, style="Field.TLabel").grid(
+                    row=r[0], column=0, sticky="w", padx=18, pady=3)
+                var = tk.StringVar()
+                ent = ttk.Entry(parent, textvariable=var, width=40,
+                                show="*" if secret else "")
+                ent.grid(row=r[0], column=1, sticky="ew", padx=(8, 18), pady=3)
+                ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+                self.setting_vars[key] = var
+                self.setting_entries[key] = ent
+                r[0] += 1
+            def full(widget, **kw):
+                widget.grid(row=r[0], column=0, columnspan=2, sticky="w", padx=18, **kw)
+                r[0] += 1
+            parent.columnconfigure(1, weight=1)
+            return section, field, full, r
+
+        secL, fldL, fullL, rL = make_builder(left)
+        secR, fldR, fullR, rR = make_builder(right)
+        secB, fldB, fullB, rB = make_builder(lower)
+
+        # ---- 左列：本地模型 ----
+        secL(t("section.local"))
+        fldL(t("field.base_url"), "LOCAL_BASE_URL")
+        fldL(t("field.model"), "LOCAL_MODEL")
+        fldL(t("field.api_key"), "LOCAL_API_KEY", secret=True)
+        fldL(t("field.temperature"), "LOCAL_TEMPERATURE")
+        fldL(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
+        fldL(t("field.timeout"), "LOCAL_TIMEOUT")
+
+        # ---- 右上：云模型 ----
+        secR(t("section.cloud"))
+        fldR(t("field.base_url"), "DATA_BASE_URL")
+        fldR(t("field.model"), "DATA_MODEL")
+        fldR(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
+
+        # ---- 下层：高级权限（横贯全宽）----
+        secB(t("section.advanced"))
+        # 两个权限开关 + 关键词输入框，放在同一行（充分利用横向宽度）
+        perm_row = tk.Frame(lower, bg=CARD)
+        perm_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        for key, label in (("HARNESS_FULL_ACCESS", t("perm.full_access")),
+                           ("HARNESS_ALLOW_EXEC", t("perm.allow_exec"))):
+            var = tk.StringVar(value=self.setting_vars.get(key, config_store.DEFAULTS[key]))
+            self.setting_vars[key] = var
+            ttk.Checkbutton(perm_row, text=label, variable=var,
+                            onvalue="1", offvalue="0").pack(side="left", padx=(0, 18))
+        # 拦截关键词单独一行
+        kw_row = tk.Frame(lower, bg=CARD)
+        kw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        ttk.Label(kw_row, text=t("perm.keywords"), style="Field.TLabel").pack(side="left")
+        kw_var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_BLOCK_KEYWORDS", config_store.DEFAULTS["HARNESS_BLOCK_KEYWORDS"]))
+        self.setting_vars["HARNESS_BLOCK_KEYWORDS"] = kw_var
+        kw_ent = ttk.Entry(kw_row, textvariable=kw_var, width=40)
+        kw_ent.pack(side="left", padx=(8, 0))
+        kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+        self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
+        fullB(tk.Label(lower, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
+                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+              pady=(2, 1))
+        fullB(tk.Label(lower, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
+                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+              pady=(1, 4))
+
+        # 保存按钮：下层右下角
+        self._btn(lower, t("save.apply"), self._save_settings, kind="accent",
                   parent_bg=CARD, radius=11, padx=20, pady=9,
                   font=("PingFang SC", 11, "bold")).grid(
-            row=r, column=0, columnspan=2, sticky="e", padx=20, pady=(4, 18))
-        card.columnconfigure(1, weight=1)
+            row=rB[0], column=0, columnspan=2, sticky="e", padx=18, pady=(2, 10))
 
     # ---------------- 日志 ----------------
     def _build_audit_tab(self, tab: tk.Frame):
@@ -1074,8 +1172,10 @@ class HarnessGUI:
         card.pack(fill="both", expand=True, padx=14, pady=(2, 6))
         self.audit_view = scrolledtext.ScrolledText(
             card, wrap="word", font=("PingFang SC", 11), bg=CARD, fg=TEXT,
-            relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3)
+            relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3,
+            takefocus=0)
         self.audit_view.pack(fill="both", expand=True)
+        self.audit_view.bind("<Button-1>", self._no_focus, add="+")
         # 事件徽标（彩色小标签）+ 正文 + 时间 + 交替行底色
         for key, (fg, bg) in LOG_CATEGORY_COLORS.items():
             self.audit_view.tag_configure(
@@ -1107,14 +1207,46 @@ class HarnessGUI:
         self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
     def _hide_confirm(self):
+        # 执行确认：取消 = 拒绝，唤醒等待的后台线程
+        ev = getattr(self, "_exec_confirm_event", None)
+        if ev is not None:
+            self._exec_confirm_event = None
+            self._exec_confirm_result = False
+            ev.set()
+            return
         self._pending_action = None
         self.confirm_bar.pack_forget()
 
     def _confirm_yes(self):
+        # 执行确认：同意 = 允许执行，唤醒后台线程
+        ev = getattr(self, "_exec_confirm_event", None)
+        if ev is not None:
+            self._exec_confirm_event = None
+            self._exec_confirm_result = True
+            ev.set()
+            return
         action = self._pending_action
         self._hide_confirm()
         if action:
             action()
+
+    def _show_exec_confirm(self, kind: str, detail: str, event):
+        """GUI 线程：显示"允许执行？"确认条，event 由后台线程等待。"""
+        self._exec_confirm_event = event
+        self._exec_confirm_result = False
+        label = "Bash" if kind == "bash" else "Python"
+        preview = str(detail).replace("\n", " ")[:180]
+        self.confirm_lbl.configure(text=f"⚠ 允许 agent 执行 {label}？  {preview}")
+        self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
+
+    def _request_exec_confirm(self, kind: str, detail: str) -> bool:
+        """后台线程调用：把确认请求交给 GUI 主线程，阻塞等待用户决定。
+        无超时——用户不点就一直等（按用户要求）。"""
+        import threading
+        ev = threading.Event()
+        self.q.put(("confirm_exec", (kind, detail, ev)))
+        ev.wait()
+        return bool(getattr(self, "_exec_confirm_result", False))
 
     def _busy_guard(self):
         if self.busy:
@@ -1174,22 +1306,39 @@ class HarnessGUI:
         c.create_line(cx+2, h//2+1, cx+7, h//2+6, fill=SIDE_MUTED, width=1.8)
 
     def _on_global_click(self, event=None):
-        """全局点击：焦点在搜索框、但点的是别处 → 让搜索框失焦。"""
+        """全局点击：焦点在某个输入 widget（侧栏搜索框 / 设置输入框），
+        但点的是它外面 → 让它失焦。"""
         try:
+            focused = self.root.focus_get()
+            if focused is None:
+                return
+            focused_s = str(focused)
+            target = str(event.widget) if event else ""
+
+            # 侧栏搜索框：点到 Entry 本身或承载它的 Canvas（放大镜区）都算内部
             w = getattr(self, "session_search", None)
-            if w is None or not w.winfo_exists():
+            if w is not None and w.winfo_exists() and focused_s == str(w):
+                inside = target == str(w) or target == str(w.winfo_parent())
+                if not inside:
+                    self.root.focus_set()   # 触发 FocusOut → 恢复 placeholder
                 return
-            if self.root.focus_get() != w:
+
+            # 设置 tab 的各输入框：点到别的输入框/自身算内部，其它地方一律失焦
+            entries = [e for e in getattr(self, "setting_entries", {}).values()
+                       if e.winfo_exists()]
+            if focused_s in [str(e) for e in entries]:
+                if target != focused_s:
+                    self.root.focus_set()
                 return
-            # 判断点击目标是否在搜索框内部（Entry 本身、或承载它的 Canvas/放大镜）
-            target = event.widget if event else None
-            target = str(target)
-            inside = (target == str(w))
-            parent = str(w.winfo_parent())   # 承载 Entry 的 Canvas
-            if target == parent:
-                inside = True   # 点到 Canvas（放大镜区域）也算内部
-            if not inside:
-                self.root.focus_set()   # 触发搜索框 FocusOut → 恢复 placeholder
+        except Exception:
+            pass
+
+    def _no_focus(self, event=None):
+        """只读展示区（技能列表 / 预览 / 日志）被点击时，把键盘焦点交还窗口，
+        避免这些区域抢焦点或留下焦点框。用 add='+' 绑定，不影响组件自身选中/滚动。
+        延迟到 idle 执行，确保 Tk 的默认焦点处理完成后再覆盖。"""
+        try:
+            self.root.after_idle(self.root.focus_set)
         except Exception:
             pass
 
@@ -2168,6 +2317,12 @@ class HarnessGUI:
         sel = self.skill_tree.selection()
         if not sel:
             return
+        # 隔行 tag(odd/even) 会盖掉 selected 的青色；给选中行换用专用 tag，
+        # 其余行恢复隔行底色，保证选中态始终是青色、失焦也不褪
+        for iid in self.skill_tree.get_children():
+            row = self.skill_tree.index(iid)
+            self.skill_tree.item(iid, tags=("active" if iid == sel[0]
+                                            else ("odd" if row % 2 else "even"),))
         text = skill_manager.read_skill(self.ws, sel[0]) or t("skill.read_fail")
         self.skill_view.configure(state="normal")
         self.skill_view.delete("1.0", "end")
@@ -2252,6 +2407,11 @@ class HarnessGUI:
             path = config_store.save_values(new, self.env_path)
             self.agent.apply_local_config(config_store.local_config(new))
             self.agent.apply_cloud_config(config_store.build_cloud(new))
+            # 权限开关热更新（全访问切模块开关；执行开关会重建 tool 列表和 graph）
+            self.agent.set_permissions(
+                config_store.enabled(new, "HARNESS_FULL_ACCESS"),
+                config_store.enabled(new, "HARNESS_ALLOW_EXEC"),
+                block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
         except Exception as e:
             self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
             return
@@ -2320,6 +2480,15 @@ class HarnessGUI:
         except Exception:
             pass
 
+    def _setting_entry_focus_out(self, event=None):
+        """设置 tab 的 ttk.Entry 失焦时取消文字选中，避免留下高亮块。
+        ttk.Entry 没有 tk.Entry 的 selection_clear 包装，用底层 tk call。"""
+        try:
+            w = event.widget
+            w.tk.call(w._w, "selection", "clear")
+        except Exception:
+            pass
+
     def _entry_focus_in(self, event=None):
         # 链接渲染始终保留（用户无需编辑原始 markdown）
         self._entry_render_links()   # 聚焦时也确保渲染（如刚输入完链接）
@@ -2328,6 +2497,8 @@ class HarnessGUI:
             self.entry.configure(fg=TEXT)
 
     def _entry_focus_out(self, event=None):
+        # 失焦时取消文字选中，避免回到输入框还残留一块高亮
+        self.entry.tag_remove("sel", "1.0", "end")
         if not self.entry.get("1.0", "end").strip():
             self.entry.insert("1.0", t("entry.placeholder"))
             self.entry.configure(fg=MUTED)
@@ -2379,6 +2550,9 @@ class HarnessGUI:
                     pass
                 elif kind == "answer":
                     self._append_chat_msg("agent", payload)
+                elif kind == "confirm_exec":
+                    ck, cdetail, cev = payload
+                    self._show_exec_confirm(ck, cdetail, cev)
                 elif kind == "done":
                     self.busy = False
                     self.send_btn.set_enabled(True)
@@ -2421,7 +2595,18 @@ def main(splash=None):
     cloud = build_cloud_llm(args.env)
 
     q: queue.Queue = queue.Queue()
-    agent = Agent(ws, cfg, cloud_llm=cloud, on_log=lambda s: q.put(("log", s)))
+    # 权限开关：从 .env 读（agent 无法写 .env，见 harness_core 禁区）
+    vals = config_store.read_values(args.env)
+    full_access = config_store.enabled(vals, "HARNESS_FULL_ACCESS")
+    allow_exec = config_store.enabled(vals, "HARNESS_ALLOW_EXEC")
+    app_holder: dict = {}
+    def _confirm_from_agent(kind, detail):
+        app = app_holder.get("app")
+        return app._request_exec_confirm(kind, detail) if app else False
+    agent = Agent(ws, cfg, cloud_llm=cloud, on_log=lambda s: q.put(("log", s)),
+                  full_access=full_access, allow_exec=allow_exec,
+                  confirm_fn=_confirm_from_agent,
+                  block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
     if splash is not None:
         root = splash
         for w in list(root.winfo_children()):
@@ -2432,6 +2617,7 @@ def main(splash=None):
         root = tk.Tk()
     app = HarnessGUI(root, agent, ws, env_path=args.env)
     app.q = q
+    app_holder["app"] = app
     root.lift()
     root.attributes("-topmost", True)
     root.after(300, lambda: root.attributes("-topmost", False))
