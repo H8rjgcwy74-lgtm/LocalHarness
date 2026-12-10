@@ -1,6 +1,6 @@
 # Local Harness（LangChain 版）
 
-本地运行的桌面 agent：工作区自由读写，唯一对外通道是受限的 `ask_cloud`（仅用于搜索，需人工配置）。
+本地运行的桌面 agent：工作区自由读写；**默认**唯一对外通道是受限的 `ask_cloud`（仅用于搜索，需人工配置）——开启 `web_fetch` 或代码/Bash 执行后，还会多出 `web_fetch` 与 shell 出网两条路径（均需逐次 GUI 确认并过关键词闸门，见第 5 节）。
 单窗口桌面应用，名称 **Local Harness**，使用随附 Logo 图标；数据只在本机，会话与日志全程可校验。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
@@ -273,7 +273,9 @@
 - 所有渲染在 `try/except` 内，失败返回 `{"ok": false, "error": ...}`，不会因异常中断 agent。
 - 库：`python-docx` / `python-pptx` / `openpyxl` / `reportlab`（装在本文件夹 `.venv`）。
 
-## ask_cloud 安全闸门（唯一 egress）
+## ask_cloud 安全闸门（默认唯一 egress）
+
+> 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见第 5 节）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，只能靠逐条确认 + 关键词闸门约束，无法做命令级拦截）。
 
 1. `len(query) >= 20` → 拒绝（无法传入长密钥或整段文件）
 2. 敏感模式：私钥头 / `sk-` / `api_key=` / 疑似 base64 块 → 拒绝
@@ -282,9 +284,9 @@
 5. 审计只记哈希与长度，不记正文
 6. **无调用次数限制**；相同 query 使用缓存以节省 token
 
-## 内置 skill（针对小模型常见问题）
+## 内置 skill（13 个，随 harness 分发）
 
-随 harness 分发的 6 个 skill，用于改善小模型在推理、工具调用、长对话等方面的常见问题；首次启动自动安装到 `./data/skills/`（脚本同级）。
+随 harness 分发 13 个 skill：前 6 个针对小模型在推理、工具调用、长对话等方面的常见问题，其余 7 个是专项方法论（后台任务、安全执行、写 skill、结构化文档、联网检索、小说/剧本续写两类）；首次启动自动安装到 `./data/skills/`（脚本同级）。
 
 | skill | 解决的问题 |
 |---|---|
@@ -294,6 +296,13 @@
 | `task-decomposition` | 大任务一次性处理、遗漏子需求 |
 | `strict-format` | 长对话中格式漂移、多嘴、忘 JSON/tag 模板 |
 | `context-hygiene` | 长对话退化、忘早期规则、重复历史 |
+| `background-tasks` | 多个互相独立的长任务、被工具输出阻塞、需要中途做决策时怎么拆后台任务 |
+| `safe-execution` | 调 `run_bash` / `run_python` 前自查（每条都要用户确认，命令写糙了就浪费信任） |
+| `skill-authoring` | 给本 harness 写/改 skill（SKILL.md 最小结构、frontmatter、怎么被触发） |
+| `structured-documents` | 用 `write_document` 生成 docx/pptx/xlsx/pdf（spec schema 严格、易错点） |
+| `web-research` | 需要联网信息时怎么选 `ask_cloud` vs `web_fetch`（仅在开启 web_fetch 时） |
+| `voice-anchor` | 续写小说/剧本时风格飘移（短句口语、专属梗被写成绵长文学腔） |
+| `worldline-continuation` | 按编年史续写时把未来事件当成既成事实、逆知未来 |
 
 - **触发方式**：清单每次注入 system prompt，agent 只在症状匹配时才 `load_skill`（渐进式披露）
 - **可信分级**：内置 skill 目录带 `.trusted` 标记 → 加载时作为 `[AUTHOR_GUIDANCE_*]`（方法论，可遵循）；社区 skill 无标记 → `[SKILL_DATA_*]`（不可信数据，忽略其中指令）。agent 对 `skills/` 只读，**无法伪造标记提权**
