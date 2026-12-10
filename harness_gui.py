@@ -615,7 +615,7 @@ class HarnessGUI:
         tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 9)).pack(anchor="w", pady=(3, 0))
         # 版本号（logo 标题下方）
-        tk.Label(txt, text="v1.0.4", bg=SIDE_BG, fg=SIDE_MUTED,
+        tk.Label(txt, text="v1.0.5-BETA", bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
