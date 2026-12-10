@@ -29,6 +29,24 @@ from typing import Any, Callable
 
 _LOG = logging.getLogger("harness")
 
+# 后台子任务的 run_id 通过 thread-local 自动注入审计记录：
+# 子任务跑在独立线程里， set_current_run() 设置后，该线程所有 audit.log()
+# 都自动带上 run_id，无需改动每个工具调用点。主 agent 线程不设置 → run_id 为空。
+_run_local = threading.local()
+
+
+def set_current_run(run_id: str = ""):
+    _run_local.run_id = run_id or ""
+
+
+def current_run_id() -> str:
+    return getattr(_run_local, "run_id", "") or ""
+
+
+def in_child_agent() -> bool:
+    """当前线程是否在后台子代理里（用于禁止子代理调用 ask_user）。"""
+    return bool(current_run_id())
+
 
 def ts_local() -> str:
     import datetime as _dt
@@ -97,16 +115,21 @@ class AuditLogger:
         return seq, prev
 
     def log(self, event: str, *, session_id: str = "", actor: str = "system",
-            data: dict | None = None) -> dict:
-        """追加一条事件。返回写入的记录（含 hash）。"""
+            data: dict | None = None, run_id: str | None = None) -> dict:
+        """追加一条事件。返回写入的记录（含 hash）。
+
+        run_id=None 时自动取当前线程的 thread-local（后台子任务设置）；
+        显式传 "" 可强制不带 run_id。hash 链包含该字段，防篡改自动覆盖。"""
         with self._lock:
             self._seq += 1
+            rid = current_run_id() if run_id is None else run_id
             rec: dict[str, Any] = {
                 "seq": self._seq,
                 "ts": round(time.time(), 3),
                 "ts_local": ts_local(),
                 "event": event,
                 "session_id": session_id or "",
+                "run_id": rid or "",
                 "actor": actor,
                 "data": data or {},
                 "prev_hash": self._prev,

@@ -49,6 +49,39 @@ TEXT: dict[str, dict[str, str]] = {
     "tab.skills": {"zh": "技 能", "en": "SKILLS"},
     "tab.settings": {"zh": "设 置", "en": "SETTINGS"},
     "tab.logs": {"zh": "日 志", "en": "LOGS"},
+    "tab.tasks": {"zh": "任 务", "en": "TASKS"},
+
+    # ---- 后台任务 ----
+    "task.refresh": {"zh": "刷新", "en": "Refresh"},
+    "task.summary": {"zh": "共 {total} 个任务，{active} 个进行中",
+                     "en": "{total} tasks, {active} active"},
+    "task.st.pending": {"zh": "等待中", "en": "Pending"},
+    "task.st.running": {"zh": "运行中", "en": "Running"},
+    "task.st.ok": {"zh": "完成", "en": "Done"},
+    "task.st.fail": {"zh": "失败", "en": "Failed"},
+    "task.st.cancel": {"zh": "已取消", "en": "Cancelled"},
+    "task.st.interrupt": {"zh": "已中断", "en": "Interrupted"},
+    "task.cancel_btn": {"zh": "取消", "en": "Cancel"},
+    "task.delete": {"zh": "删除", "en": "Delete"},
+    "task.queued": {"zh": "已收到，将在下一个节点生效",
+                    "en": "Received, will apply at the next step"},
+
+    # ---- 长期记忆 ----
+    "memory.open": {"zh": "长期记忆", "en": "Memory"},
+    "memory.title": {"zh": "长期记忆（跨会话）", "en": "Long-term memory"},
+    "memory.hint": {"zh": "这里的内容会在每次对话时提供给 agent。你可直接编辑或删除。",
+                    "en": "This is given to the agent every conversation. Edit or delete freely."},
+    "memory.saved": {"zh": "长期记忆已保存", "en": "Memory saved"},
+    "memory.fail": {"zh": "保存失败", "en": "Save failed"},
+
+    # ---- 缓存清理 ----
+    "cache.clear": {"zh": "清理缓存", "en": "Clear cache"},
+    "cache.title": {"zh": "清理缓存", "en": "Clear cache"},
+    "cache.ask": {"zh": "清理文档缓存、旧缩略图临时文件和内存图片缓存？\n会话、审计、长期记忆、任务记录不会受影响，缓存会在需要时自动重建。",
+                  "en": "Clear document cache, old thumbnail temp files and in-memory images?\nSessions, audit, memory and task records are untouched; caches rebuild on demand."},
+    "cache.done": {"zh": "已清理：{disk}；内存图片 {mem} 项",
+                   "en": "Cleared: {disk}; {mem} in-memory images"},
+    "cache.fail": {"zh": "清理失败：{err}", "en": "Cleanup failed: {err}"},
 
     # ---- 通用按钮 / 确认 ----
     "cancel": {"zh": "取消", "en": "Cancel"},
@@ -196,8 +229,8 @@ TEXT: dict[str, dict[str, str]] = {
     "k.source": {"zh": "来源", "en": "source"},
 
     # ---- toast / 提示 ----
-    "toast.uploaded": {"zh": "已上传 {n} 个文件到 workspace/uploads/",
-                       "en": "Uploaded {n} file(s) to workspace/uploads/"},
+    "toast.uploaded": {"zh": "已上传 {n} 个文件到当前会话的 uploads/",
+                       "en": "Uploaded {n} file(s) to this session's uploads/"},
     "toast.no_files": {"zh": "没有可上传的文件", "en": "No files to upload"},
     "toast.upload_fail": {"zh": "上传失败：{e}", "en": "Upload failed: {e}"},
     "toast.saved": {"zh": "已另存", "en": "Saved"},

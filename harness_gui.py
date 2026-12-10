@@ -18,7 +18,7 @@ import threading
 import queue
 import webbrowser
 import tkinter as tk
-from tkinter import ttk, scrolledtext, filedialog, simpledialog, font as tkfont
+from tkinter import ttk, scrolledtext, filedialog, simpledialog, messagebox, font as tkfont
 from pathlib import Path
 
 from harness_core import (
@@ -723,7 +723,8 @@ class HarnessGUI:
         tabbar = tk.Frame(area, bg=BG)
         tabbar.pack(side="top", fill="x", padx=18, pady=(12, 0))
         self.tab_buttons: dict[str, ttk.Button] = {}
-        for key, label in (("chat", t("tab.chat")), ("skills", t("tab.skills")),
+        for key, label in (("chat", t("tab.chat")), ("tasks", t("tab.tasks")),
+                           ("skills", t("tab.skills")),
                            ("settings", t("tab.settings")), ("audit", t("tab.logs"))):
             btn = ttk.Button(tabbar, text=label, style="Tab.TButton",
                              command=lambda k=key: self._show_tab(k), takefocus=0)
@@ -733,11 +734,12 @@ class HarnessGUI:
         self.body = tk.Frame(area, bg=BG)
         self.body.pack(side="top", fill="both", expand=True, padx=18, pady=(0, 0))
         self.frames: dict[str, tk.Frame] = {}
-        for key in ("chat", "skills", "settings", "audit"):
+        for key in ("chat", "tasks", "skills", "settings", "audit"):
             f = tk.Frame(self.body, bg=CARD if key == "chat" else BG)
             f.place(in_=self.body, x=0, y=0, relwidth=1, relheight=1)
             self.frames[key] = f
         self._build_chat_tab(self.frames["chat"])
+        self._build_tasks_tab(self.frames["tasks"])
         self._build_skills_tab(self.frames["skills"])
         self._build_settings_tab(self.frames["settings"])
         self._build_audit_tab(self.frames["audit"])
@@ -756,6 +758,14 @@ class HarnessGUI:
                   parent_bg=CARD, radius=10).pack(side="right", padx=4, pady=6)
         self.confirm_bar.pack_forget()
 
+        # 决策卡（ask_user 多选一）：独立 bar，选项按钮动态生成
+        self.choice_bar = tk.Frame(area, bg=CARD)
+        self.choice_lbl = ttk.Label(self.choice_bar, text="", style="Field.TLabel",
+                                    wraplength=900, justify="left")
+        self.choice_lbl.pack(side="left", padx=14, pady=8)
+        self._choice_btns: list = []
+        self.choice_bar.pack_forget()
+
         # toast 背景与窗口一致，底部不再出现白边
         self.toast_lbl = tk.Label(area, text="", anchor="w", bg=BG, fg=MUTED,
                                   font=("PingFang SC", 10))
@@ -773,8 +783,130 @@ class HarnessGUI:
         # 切到技能 tab 时刷新列表：外部（GUI 之外）增删 skill 无需重启即可看到
         if key == "skills" and hasattr(self, "skill_tree"):
             self._refresh_skills()
+        if key == "tasks" and hasattr(self, "_refresh_tasks"):
+            self._refresh_tasks()
 
     # ---------------- 对话 ----------------
+    # ---------------- 任务 tab（后台子任务） ----------------
+    def _build_tasks_tab(self, tab: tk.Frame):
+        top = tk.Frame(tab, bg=BG)
+        top.pack(side="top", fill="x", pady=(10, 4))
+        self.task_count_lbl = ttk.Label(top, text="", style="Field.TLabel")
+        self.task_count_lbl.pack(side="left")
+        self._btn(top, t("task.refresh"), self._refresh_tasks,
+                  parent_bg=BG, radius=8).pack(side="right", padx=(4, 0))
+        self._btn(top, t("memory.open"), self._open_memory,
+                  parent_bg=BG, radius=8).pack(side="right")
+        self._btn(top, t("cache.clear"), self._clean_caches,
+                  parent_bg=BG, radius=8).pack(side="right", padx=(4, 0))
+
+        wrap = tk.Frame(tab, bg=BG)
+        wrap.pack(side="top", fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        self.task_list = tk.Frame(canvas, bg=BG)
+        self.task_list.bind("<Configure>",
+                            lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self.task_list, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    def _clean_caches(self):
+        """清理可重建缓存：磁盘 doc_cache + 旧缩略图临时目录 + 内存 PhotoImage 缓存。
+        不碰会话/审计/记忆/任务数据。清完刷新对话让图片缓存重建。"""
+        if not messagebox.askyesno(t("cache.title"), t("cache.ask"), parent=self.root):
+            return
+        try:
+            from cache_cleanup import clean as clean_caches
+            res = clean_caches(self.ws)
+        except Exception as e:
+            self._toast(t("cache.fail").format(err=str(e)[:80]), error=True)
+            return
+        # 清空 GUI 内存图片缓存（下一次渲染会按需重建）
+        n_mem = (len(getattr(self, "_thumb_cache", {})) +
+                 len(getattr(self, "_chip_img_cache", {})))
+        self._thumb_cache.clear()
+        self._chip_img_cache.clear()
+        self._chip_img_refs = []
+        # 重建当前对话（缩略图/胶囊图会重新生成），并刷新任务列表
+        try:
+            self._reload_chat()
+        except Exception:
+            pass
+        try:
+            self._refresh_tasks()
+        except Exception:
+            pass
+        self._toast(t("cache.done").format(
+            disk=res.summary(), mem=n_mem))
+
+    def _open_memory(self):
+        """弹窗查看/编辑跨会话长期记忆（data/memory/MEMORY.md）。"""
+        from memory_store import MemoryStore
+        store = MemoryStore(self.ws)
+        win = tk.Toplevel(self.root)
+        win.title(t("memory.title"))
+        win.geometry("760x560")
+        win.transient(self.root)
+        tk.Label(win, text=t("memory.hint"), anchor="w",
+                 font=("PingFang SC", 10), fg=MUTED).pack(fill="x", padx=16, pady=(14, 6))
+        txt = scrolledtext.ScrolledText(win, wrap="word", font=("PingFang SC", 11))
+        txt.pack(fill="both", expand=True, padx=16, pady=4)
+        txt.insert("1.0", store.read())
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def save():
+            if store.write(txt.get("1.0", "end")):
+                self._toast(t("memory.saved"))
+                win.destroy()
+            else:
+                self._toast(t("memory.fail"), error=True)
+
+        self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")
+        self._btn(bar, t("confirm"), save, kind="accent", parent_bg=BG).pack(
+            side="right", padx=(0, 8))
+
+    def _refresh_tasks(self):
+        """从 TaskRunner 读任务列表，渲染卡片（仅任务 tab 可见时调用）。"""
+        runner = getattr(self.agent, "runner", None)
+        if runner is None:
+            return
+        for w in list(self.task_list.winfo_children()):
+            w.destroy()
+        runs = runner.list_runs(limit=50)
+        status_i18n = {"pending": "task.st.pending", "running": "task.st.running",
+                       "succeeded": "task.st.ok", "failed": "task.st.fail",
+                       "cancelled": "task.st.cancel", "interrupted": "task.st.interrupt"}
+        for r in runs:
+            card = tk.Frame(self.task_list, bg=CARD, padx=12, pady=8)
+            card.pack(fill="x", pady=(0, 8), padx=2)
+            st = r.get("status", "")
+            st_txt = t(status_i18n.get(st, st))
+            kind = "JOB" if r.get("kind") == "exec" else "AGENT"
+            head = (f"{r.get('created_at','')}  [{kind}]  [{st_txt}]  "
+                    f"{r.get('prompt','')[:60]}")
+            ttk.Label(card, text=head, style="Field.TLabel",
+                      wraplength=760, justify="left").pack(anchor="w")
+            if r.get("result_preview"):
+                ttk.Label(card, text=r["result_preview"][:200], style="Field.TLabel",
+                          wraplength=760, justify="left").pack(anchor="w", pady=(4, 0))
+            btns = tk.Frame(card, bg=CARD)
+            btns.pack(anchor="w", pady=(6, 0))
+            if st in ("pending", "running"):
+                self._btn(btns, t("task.cancel_btn"),
+                          lambda rid=r.get("id"): (self.agent.runner.cancel(rid),
+                                                   self._refresh_tasks()),
+                          parent_bg=CARD, radius=8, padx=8).pack(side="left", padx=(0, 6))
+            self._btn(btns, t("task.delete"),
+                      lambda rid=r.get("id"): (self.agent.runner.delete(rid),
+                                               self._refresh_tasks()),
+                      parent_bg=CARD, radius=8, padx=8).pack(side="left")
+        active = sum(1 for r in runs if r.get("status") in ("pending", "running"))
+        self.task_count_lbl.configure(text=t("task.summary").format(
+            total=len(runs), active=active))
+
     def _build_chat_tab(self, tab: tk.Frame):
         card = tk.Frame(tab, bg=CARD)
         card.pack(fill="both", expand=True, pady=(10, 0))
@@ -1272,6 +1404,50 @@ class HarnessGUI:
         ev.wait()
         return bool(getattr(self, "_exec_confirm_result", False))
 
+    # ---------- 决策卡（ask_user，多选一） ----------
+    def _show_choice(self, question: str, options: list[str], event):
+        """GUI 线程：显示多选一卡片（复用底部 bar 区域，独立组件）。"""
+        self._choice_event = event
+        self._choice_answer = ""
+        # 销毁旧按钮
+        for w in getattr(self, "_choice_btns", []):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._choice_btns = []
+        self.choice_lbl.configure(text=f"? {question[:160]}")
+        for opt in options:
+            b = self._btn(self.choice_bar, opt[:40],
+                          lambda o=opt: self._pick_choice(o),
+                          parent_bg=CARD, radius=8, padx=10, pady=4)
+            b.pack(side="left", padx=(4, 0), pady=6)
+            self._choice_btns.append(b)
+        self.choice_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
+
+    def _pick_choice(self, value: str):
+        ev = getattr(self, "_choice_event", None)
+        if ev is None:
+            return
+        self._choice_answer = value
+        self._choice_event = None
+        for w in getattr(self, "_choice_btns", []):
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._choice_btns = []
+        self.choice_bar.pack_forget()
+        ev.set()
+
+    def _request_choice(self, question: str, options: list[str]) -> str:
+        """后台线程调用：弹决策卡，阻塞等用户选（无超时）。"""
+        import threading
+        ev = threading.Event()
+        self.q.put(("choice", (question, options, ev)))
+        ev.wait()
+        return str(getattr(self, "_choice_answer", ""))
+
     def _busy_guard(self):
         if self.busy:
             self._toast(t("busy"), error=True)
@@ -1738,26 +1914,41 @@ class HarnessGUI:
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             photo = tk.PhotoImage(data=buf.getvalue())
-            cache[key] = photo
+            self._cache_put(cache, key, photo)
             return photo
         except Exception:
             return None
 
+    # 内存缓存上限（PhotoImage 占内存，只增不淘汰会缓慢膨胀）
+    _CACHE_CAP = 100
+
+    @staticmethod
+    def _cache_put(cache: dict, key: str, value):
+        """带上限的 LRU-ish 缓存写入：满了先丢最早插入的项（dict 保序）。"""
+        if key in cache:
+            del cache[key]
+        cache[key] = value
+        if len(cache) > HarnessGUI._CACHE_CAP:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+
     def _thumb(self, path: Path):
-        """生成图片缩略图 PhotoImage（缓存，保持引用）。"""
+        """生成图片缩略图 PhotoImage（缓存，保持引用）。
+        用内存 BytesIO 生成，不再写 lh_thumb_* 临时目录（旧版残留由清理功能收拾）。"""
         try:
             key = f"{path}|{path.stat().st_mtime_ns}"
             if key in self._thumb_cache:
                 return self._thumb_cache[key]
             from PIL import Image
-            im = Image.open(path)
-            im.thumbnail((360, 240), Image.LANCZOS)
-            if im.mode not in ("RGB", "RGBA"):
-                im = im.convert("RGB")
-            out = Path(tempfile.mkdtemp(prefix="lh_thumb_")) / "thumb.png"
-            im.save(out, "PNG")
-            photo = tk.PhotoImage(file=str(out))
-            self._thumb_cache[key] = photo
+            import io
+            with Image.open(path) as im:
+                im.thumbnail((360, 240), Image.LANCZOS)
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+            photo = tk.PhotoImage(data=buf.getvalue())
+            self._cache_put(self._thumb_cache, key, photo)
             return photo
         except Exception:
             return None
@@ -2075,10 +2266,13 @@ class HarnessGUI:
         return "break"
 
     def _upload_paths(self, paths):
-        """把给定本地文件路径上传并插入输入框引用（按钮/拖放共用）。"""
+        """把给定本地文件路径上传并插入输入框引用（按钮/拖放共用）。
+        默认落到当前会话的专属 uploads 目录（约定式，不隔离）。"""
         try:
+            import session_files
+            subdir = session_files.uploads_rel(self.agent.active_session_id())
             items = file_bridge.upload_files(self.ws, list(paths),
-                                             audit=self.agent.audit)
+                                             audit=self.agent.audit, subdir=subdir)
         except Exception as e:
             self._toast(t("toast.upload_fail", e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
             return
@@ -2546,10 +2740,19 @@ class HarnessGUI:
         return "break"
 
     def _send(self):
-        if self.busy:
-            return
         text = self.entry.get("1.0", "end").strip()
         if not text or text == t("entry.placeholder"):
+            return
+        if self.busy:
+            # 编排进行中：用户指示不打断，排队注入 inbox，下一轮生效
+            runner = getattr(self.agent, "runner", None)
+            if runner is not None:
+                runner.inject_user(text)
+                self._append_chat_msg(t("you"), text)
+                self._toast(t("task.queued"))
+            else:
+                self._toast(t("busy"), error=True)
+            self.entry.delete("1.0", "end")
             return
         self.entry.delete("1.0", "end")
         self._append_chat_msg(t("you"), text)
@@ -2587,11 +2790,16 @@ class HarnessGUI:
                 elif kind == "confirm_exec":
                     ck, cdetail, cev = payload
                     self._show_exec_confirm(ck, cdetail, cev)
+                elif kind == "choice":
+                    cq, copts, cev = payload
+                    self._show_choice(cq, copts, cev)
                 elif kind == "done":
                     self.busy = False
                     self.send_btn.set_enabled(True)
                     self._refresh_sessions()
                     self._render_audit()
+                    if getattr(self, "_current_tab_key", "") == "tasks":
+                        self._refresh_tasks()
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
@@ -2639,11 +2847,20 @@ def main(splash=None):
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
         return app._request_exec_confirm(kind, detail) if app else False
+    def _ask_from_agent(question, options):
+        app = app_holder.get("app")
+        answer = app._request_choice(question, options) if app else ""
+        if app is not None:
+            app.audit.log("task.decision", session_id=app.agent.sessions.active_id() or "",
+                          actor="user", data={"question": question[:200], "options": options,
+                                              "chosen": answer[:100]})
+        return answer
     agent = Agent(ws, cfg, cloud_llm=cloud, on_log=lambda s: q.put(("log", s)),
                   full_access=full_access, allow_exec=allow_exec,
                   allow_skill_write=allow_skill_write,
                   allow_web_fetch=allow_web_fetch,
                   confirm_fn=_confirm_from_agent,
+                  ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
     if splash is not None:
         root = splash

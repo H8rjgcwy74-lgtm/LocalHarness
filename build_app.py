@@ -58,7 +58,8 @@ HIDDEN_IMPORTS = [
     "minicpm_compat", "skills_catalog", "audit_log", "session_store",
     "config_store", "file_bridge", "vision_bridge", "frame_sampler",
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
-    "md_render", "theme", "tkinterdnd2",
+    "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
+    "cache_cleanup", "session_files",
 ]
 
 
