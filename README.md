@@ -178,7 +178,15 @@
 
 基于 LangChain 组件构建：
 
-- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。
+- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。BETA 另注册 `spawn_child` / `spawn_job` / `ask_user` / `save_memory`：把需判断的长任务派给后台子代理、把确定性慢命令丢后台纯执行、遇分叉弹卡请用户选、把跨会话事实写入长期记忆。`spawn_job` 随「允许执行代码和 Bash」开关启用。
+
+**后台任务与编排（BETA）**：两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时由 agent 自填（1-3600s），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态持久化在 `data/task_runs/`，只在开始/结束/取消三个点写盘。审计新增 `task.start/finish/fail/cancel/decision` 与 `exec.bash/exec.python`（带 run_id 字段，hash 链覆盖）。
+
+**跨会话长期记忆（BETA）**：`data/memory/MEMORY.md`（纯 Markdown，可在「任务」tab 查看/编辑）。`save_memory(content)` 经 GUI 确认后追加，过关键词闸门防密钥入库；每次模型调用前由 MemoryMiddleware 注入 system prompt 的 `[LONG_TERM_MEMORY]` 块。子代理可读共享记忆、不可写。
+
+**缓存清理（BETA）**：「任务」tab 的「清理缓存」按钮可删除 `data/doc_cache/`（文档解析与视频抽帧缓存）、旧版遗留的系统临时缩略图目录（`lh_thumb_*`）以及内存中的图片缓存；确认后执行，缓存会在下次需要时自动重建。会话记录、审计日志、长期记忆、任务记录不受影响。缩略图改用内存生成，不再新建临时目录；内存图片缓存设 100 项上限以防缓慢膨胀。
+
+**会话专属文件夹（BETA）**：每个会话自动获得 `workspace/sessions/<sid>/`（内含 `workspace/` 自由读写区与 `uploads/` 上传落点），新建与切换会话时自动创建，老会话首次切到时补建。上传的文件默认进入当前会话的 uploads。这是**组织约定，不是权限隔离**：agent 每轮被提示默认使用本会话目录，但仍可自由读写其它会话的文件夹（路径仍在 workspace 内，权限层不做限制）。已有旧文件不迁移，留在原处。
 - **`SkillsMiddleware`**：每次模型调用前自动扫描 `skills/`，把 skill 清单（name + description）注入 system prompt。agent 原生知道有哪些 skill，**只在任务确实匹配时才 `load_skill`**；新增 skill 只需放入 `skills/<name>/SKILL.md`，即可自动生效（运行中新增也能识别）
 - `create_agent` 驱动 agent loop
 - 本地模型使用 `minicpm_compat.ChatOpenAI`（继承 ChatOpenAI，兼容 MiniCPM 系列的 XML 工具调用格式）

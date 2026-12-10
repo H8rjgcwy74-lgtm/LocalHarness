@@ -14,6 +14,9 @@ data/.seed_skills_installed
 
 # 运行时 skill 目录：首次启动从 seed_skills/ 自动复制生成（含本机导入的社区 skill），不入库
 data/skills/
+# 后台任务状态 + 跨会话长期记忆（运行时用户数据，绝不入库）
+data/task_runs/
+data/memory/
 # 社区 skill 审查记录：仅本机保留，不随 git 分发
 SKILL_AUDIT.md
 
