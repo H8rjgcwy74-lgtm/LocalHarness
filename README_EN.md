@@ -1,6 +1,6 @@
 # Local Harness (LangChain Edition)
 
-A locally running desktop agent: the agent has free read/write access inside its workspace, and its only outbound channel is a restricted `ask_cloud` tool (search only, requires manual configuration).
+A locally running desktop agent: the agent has free read/write access inside its workspace, and its **default** outbound channel is a restricted `ask_cloud` tool (search only, requires manual configuration) — enabling `web_fetch` or code/Bash execution adds two more egress paths, `web_fetch` and shell networking (both need per-call GUI confirmation and pass the keyword gate, see section 5).
 A single-window desktop application named **Local Harness**, using the bundled Logo icon. All data stays on your machine, and conversations and logs are fully verifiable.
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
@@ -273,7 +273,9 @@ Small models often do not know the current date and struggle with relative expre
 - All rendering is wrapped in `try/except`, returning `{"ok": false, "error": ...}` on failure so an exception never interrupts the agent.
 - Libraries: `python-docx` / `python-pptx` / `openpyxl` / `reportlab` (installed in this folder's `.venv`).
 
-## ask_cloud safety gates (the only egress)
+## ask_cloud safety gates (the default egress)
+
+> Two more egress paths exist but are off by default and must be enabled by hand: `web_fetch` (`HARNESS_ALLOW_WEB_FETCH=1`, restrictions in section 5) and code/Bash execution (`HARNESS_ALLOW_EXEC=1`; a shell can reach the network on its own, so it is constrained only by per-call confirmation plus the keyword gate — there is no command-level interception).
 
 1. `len(query) >= 20` → rejected (no long keys or whole files can be smuggled out)
 2. Sensitive patterns: private key headers / `sk-` / `api_key=` / suspected base64 blocks → rejected
@@ -282,9 +284,9 @@ Small models often do not know the current date and struggle with relative expre
 5. The audit log records only hashes and lengths, never content
 6. **No call-count limit**; identical queries use the cache to save tokens
 
-## Bundled skills (for common small-model problems)
+## Bundled skills (13, shipped with the harness)
 
-6 skills ship with the harness to improve small-model reasoning, tool calling, long conversations, etc. They are installed automatically into `./data/skills/` on first launch (next to the scripts).
+13 skills ship with the harness: the first 6 address common small-model problems in reasoning, tool calling and long conversations; the other 7 are specialised methodologies (background tasks, safe execution, writing skills, structured documents, web research, and two for novel/script continuation). They are installed automatically into `./data/skills/` on first launch (next to the scripts).
 
 | Skill | Problem it addresses |
 |---|---|
@@ -294,6 +296,13 @@ Small models often do not know the current date and struggle with relative expre
 | `task-decomposition` | Handling large tasks in one shot, missing sub-requirements |
 | `strict-format` | Format drift in long conversations, verbosity, forgetting JSON/tag templates |
 | `context-hygiene` | Degradation in long conversations, forgetting early rules, repeated history |
+| `background-tasks` | Several independent long-running subtasks, being blocked on tool output, or needing a decision mid-task |
+| `safe-execution` | Self-check before calling `run_bash` / `run_python` (every call needs the user's confirmation, so a sloppy command wastes their trust) |
+| `skill-authoring` | Writing or improving a skill for this harness (minimal SKILL.md structure, frontmatter, how it gets triggered) |
+| `structured-documents` | Creating docx/pptx/xlsx/pdf with `write_document` (the JSON spec schema is exact and easy to get wrong) |
+| `web-research` | Choosing between `ask_cloud` and `web_fetch` when live web information is needed (only when web fetch is enabled) |
+| `voice-anchor` | Style drift when continuing a novel/script with a distinctive voice (short colloquial lines and signature memes turned into long literary prose) |
+| `worldline-continuation` | Treating later events as already happened, or hindsight-style foreshadowing, when continuing from a chronicle with a fixed story date |
 
 - **Activation**: the list is injected into the system prompt every time; the agent calls `load_skill` only when symptoms match (progressive disclosure)
 - **Trust tiers**: bundled skill directories carry a `.trusted` marker → loaded as `[AUTHOR_GUIDANCE_*]` (methodology, may be followed); community skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions within). The agent has read-only access to `skills/` and **cannot forge a marker to elevate itself**
