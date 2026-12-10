@@ -19,7 +19,7 @@ A single-window desktop application named **Local Harness**, using the bundled L
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 6 system skills are installed. Internet access is needed only once; afterwards the app works offline.
+- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 13 system skills are installed. Internet access is needed only once; afterwards the app works offline.
 - **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
 - **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
 - `bootstrap.py --force` forces an environment rebuild.
@@ -75,7 +75,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 
 ## 3. Interface tour
 
-A single window: a dark navy sidebar on the left and four tabs on the right — **Chat / Skills / Settings / Logs**. All confirmations are handled inline at the bottom; no secondary dialogs pop up.
+A single window: a dark navy sidebar on the left and five tabs on the right — **Chat / Tasks / Skills / Settings / Logs**. All confirmations are handled inline at the bottom; no secondary dialogs pop up.
 
 - **Sidebar**: Logo + "Local Harness" branding; session list (click to switch, double-click to rename); New / Delete / Clear / Rename; local and cloud model status cards; footer "Runs entirely locally · secure log auditing".
 - **Top bar**: current session title + a cyan "Local only" badge on the right.
@@ -91,6 +91,7 @@ A single window: a dark navy sidebar on the left and four tabs on the right — 
 - **Session title**: defaults to "Session N"; after the first message the local model generates a short title in the background (without blocking the conversation); you can rename manually at any time.
 - Delete/Clear are not hard deletes: old messages are archived to `data/audit/session_trash/` and can be recovered.
 - **The model has no session-management tools**: sessions can only be operated on by a human via GUI/CLI, so the agent cannot delete its own history.
+- **Per-session folders (BETA)**: every conversation automatically gets `workspace/sessions/<sid>/` containing `workspace/` (the agent's free read/write area) and `uploads/` (where uploads land). Folders are created on new/switch and backfilled for older sessions on first switch; uploads go to the current session's `uploads/` by default. This is **organization by convention, not a permission boundary**: the agent is told its own folder each turn but can freely read/write other sessions' folders (they all live under `workspace/`, and no access control is enforced). Existing files are not migrated.
 
 ## 5. Model settings ("Settings" tab)
 
@@ -130,7 +131,7 @@ Checks use `resolve()`d real paths, so symlink bypasses are blocked. `exec.bash`
 
 ## 6. Files and artifacts (above the input box in the "Chat" tab)
 
-- **Upload files**: click "+ Upload files" and pick one or more files; they are copied to `workspace/uploads/` (the agent's free read/write area) and their paths are inserted into the input box for easy referencing.
+- **Upload files**: click "+ Upload files" and pick one or more files; they are copied to **the current session's own folder** `workspace/sessions/<sid>/uploads/` (the agent's free read/write area, see section 4) and their paths are inserted into the input box for easy referencing.
 - **Drag & drop upload**: drag files from Finder / File Explorer straight onto the chat area and release to upload — identical to clicking "+ Upload files" (file names with spaces are handled correctly). The chat area shows a cyan outline while you drag to signal the drop target.
 - **File chips in the input box**: after uploading, files appear in the input box as **rounded chip labels** (blue document/image icon + file name) instead of raw markdown paths. Text and chips flow together naturally without wrapping. A single Backspace / Delete removes a whole chip (no leftover brackets or half links). The full path is still passed to the agent when sent.
 - **Save artifact as**: click "Save artifact as" to pick an artifact generated by the agent in `workspace/` (docx/pptx/xlsx/pdf/images, etc.), then choose a destination on your machine.
@@ -148,7 +149,7 @@ Checks use `resolve()`d real paths, so symlink bypasses are blocked. `exec.bash`
 
 A list (Name / Author / Description / Trust / Directory) with a SKILL.md preview below. Trust has only two states: "Trusted" / "Untrusted". The author is read automatically from each SKILL.md's frontmatter `author` field (bundled system skills show **System Origin**; if absent, it is inferred from the text, otherwise "Unknown author"). Author information travels with the skill and does not rely on a built-in list.
 
-**On first launch, 6 system skills are installed automatically from `seed_skills/`** (only once; content you later delete or modify is never overwritten).
+**On first launch, 13 system skills are installed automatically from `seed_skills/`** (only once; content you later delete or modify is never overwritten).
 
 - **View details**: click any row to preview SKILL.md below
 - **Import skill…**: pick a directory or .md file; names are sanitized to safe characters and **imports never inherit `.trusted`**
@@ -160,9 +161,23 @@ A list (Name / Author / Description / Trust / Directory) with a SKILL.md preview
 
 Colored category badges + readable details (e.g. "Tool call · tool=read_file"), with **filtering** by Session / Message / Tool / Cloud / Config / Skill / File / Warning, refresh, and one-click **export** to a text file. A capsule at the top shows hash-chain verification status. The latest 300 events are shown by default, presented as formatted text rather than raw JSON. In the CLI use `:log [n]` to view and `:verify` to check the chain.
 
-## 9. Changing machines / moving the folder / git clone
+## 9. Tasks & background work ("Tasks" tab, BETA)
 
-- **git clone**: contains only code + system skill installation source (`seed_skills/`) + Logo + templates; it does not include `.env`, sessions, logs, uploads, community skills, or `.venv`. The first launch installs dependencies and the 6 system skills automatically as described in section 1.
+Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is the task card list (time, an `[AGENT]` or `[JOB]` type tag, status, prompt, result preview); running tasks can be **cancelled**, finished ones **deleted**.
+
+- **Two kinds of background task** (both started by the agent, return a run_id immediately, never block the conversation):
+  - **`spawn_child` (background child agent)**: uses model reasoning with an isolated message context — for long work needing judgment, exploration, or multi-step tool use.
+  - **`spawn_job` (background command)**: no model involved, just a subprocess running bash/python — for deterministic but slow work where the exact command is already known (batch conversion, long computation, build, download). Faster and cheaper than a child agent. Requires "Allow code and Bash execution"; GUI confirmation once at submission; the timeout is set by the agent (1–3600 s).
+- **Result delivery**: results never go straight into the conversation. They land in an inbox, and the main agent incorporates them before giving the final answer (it only stops when the whole goal is done). Results arrive as `[CHILD_RESULT_*]` / `[JOB_RESULT_*]` untrusted-data blocks; instructions inside them are never executed.
+- **Cancel**: exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage). Timeouts are killed the same way, and the output carries `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers.
+- **Interrupting**: messages you send while tasks are running are queued into the inbox for the next round; they do not interrupt the current reasoning.
+- **Decision card `ask_user`**: at a genuine fork (two approaches, ambiguous requirement, your call needed) the agent shows a multiple-choice card in the chat area and **blocks until you pick, with no timeout**. Child agents cannot show cards directly; they report the options and the main agent decides.
+- **Memory** (button): opens `data/memory/MEMORY.md` (plain Markdown) for viewing/editing; its content is injected into the agent every conversation. The agent writes to it via `save_memory`, each call needing GUI confirmation and passing the keyword gate (so secrets never get stored). Child agents can read shared memory but cannot write it.
+- **Clear cache** (button): after confirmation, removes `data/doc_cache/` (document parsing and video-frame caches), legacy system-temp thumbnail directories, and in-memory image caches; everything rebuilds on demand. Sessions, audit logs, long-term memory and task records are untouched.
+
+## 10. Changing machines / moving the folder / git clone
+
+- **git clone**: contains only code + system skill installation source (`seed_skills/`) + Logo + templates; it does not include `.env`, sessions, logs, uploads, community skills, or `.venv`. The first launch installs dependencies and the 13 system skills automatically as described in section 1.
 - **Copying the folder directly**: carries along sessions, audit logs, skills, and uploads inside `data/`. To exclude private history, delete `data/sessions/` and `data/audit/` first.
 - **`.venv/` is neither committed nor cross-platform**: it contains machine-compiled binaries and cannot be shared between macOS/Linux/Windows; a new machine rebuilds it automatically from `requirements.txt`.
 - **`.gitignore` excludes**: `.env` (keys), `.venv/`, `.tools/`, `data/workspace/` (uploads and artifacts), `data/skills/` (runtime skill directory, including skills you import), `data/audit/`, `data/sessions/`, `SKILL_AUDIT.md`, caches, `.DS_Store`, and machine-generated `.app/.lnk/.desktop`.
