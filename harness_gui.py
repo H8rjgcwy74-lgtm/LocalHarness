@@ -1024,7 +1024,11 @@ class HarnessGUI:
             bottom, wrap="word", font=("Menlo", 10), bg=CARD, fg=TEXT,
             relief="flat", borderwidth=0, padx=14, pady=6, takefocus=0)
         self.skill_view.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        self.skill_view.configure(state="disabled")
+        # 可选中复制但不承接焦点：state 必须 normal（disabled 的 Text 鼠标拖选无效），
+        # 用 _readonly_key 拦截键盘编辑；失焦选区靠 inactiveselectbackground 保持可见。
+        self.skill_view.configure(selectbackground=SELECT_BG, selectforeground=SELECT_FG,
+                                  inactiveselectbackground=SELECT_BG)
+        self.skill_view.bind("<KeyPress>", self._readonly_key, add="+")
         self.skill_view.bind("<Button-1>", self._no_focus, add="+")
 
     # ---------------- 设置 ----------------
@@ -1102,7 +1106,7 @@ class HarnessGUI:
 
         # ---- 下层：高级权限（横贯全宽）----
         secB(t("section.advanced"))
-        # 两个权限开关 + 关键词输入框，放在同一行（充分利用横向宽度）
+        # 权限开关：前两个一行，新建技能单独一行（文案较长）
         perm_row = tk.Frame(lower, bg=CARD)
         perm_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
         rB[0] += 1
@@ -1112,6 +1116,22 @@ class HarnessGUI:
             self.setting_vars[key] = var
             ttk.Checkbutton(perm_row, text=label, variable=var,
                             onvalue="1", offvalue="0").pack(side="left", padx=(0, 18))
+        skillw_row = tk.Frame(lower, bg=CARD)
+        skillw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_ALLOW_SKILL_WRITE", config_store.DEFAULTS["HARNESS_ALLOW_SKILL_WRITE"]))
+        self.setting_vars["HARNESS_ALLOW_SKILL_WRITE"] = var
+        ttk.Checkbutton(skillw_row, text=t("perm.allow_skill_write"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
+        web_row = tk.Frame(lower, bg=CARD)
+        web_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_ALLOW_WEB_FETCH", config_store.DEFAULTS["HARNESS_ALLOW_WEB_FETCH"]))
+        self.setting_vars["HARNESS_ALLOW_WEB_FETCH"] = var
+        ttk.Checkbutton(web_row, text=t("perm.allow_web_fetch"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
         # 拦截关键词单独一行
         kw_row = tk.Frame(lower, bg=CARD)
         kw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
@@ -1175,6 +1195,10 @@ class HarnessGUI:
             relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3,
             takefocus=0)
         self.audit_view.pack(fill="both", expand=True)
+        # 可选中复制但不承接焦点（同 skill_view）
+        self.audit_view.configure(selectbackground=SELECT_BG, selectforeground=SELECT_FG,
+                                  inactiveselectbackground=SELECT_BG)
+        self.audit_view.bind("<KeyPress>", self._readonly_key, add="+")
         self.audit_view.bind("<Button-1>", self._no_focus, add="+")
         # 事件徽标（彩色小标签）+ 正文 + 时间 + 交替行底色
         for key, (fg, bg) in LOG_CATEGORY_COLORS.items():
@@ -1332,6 +1356,17 @@ class HarnessGUI:
                 return
         except Exception:
             pass
+
+    def _readonly_key(self, event):
+        """只读展示区：拦截一切键盘编辑，仅放行复制/全选与浏览键。
+        state 保持 normal（disabled 的 Text 鼠标拖选无效），靠本方法防编辑。"""
+        if event.keysym in ("c", "a") and (event.state & 0x4):   # Cmd/Ctrl+C / A
+            return
+        if event.keysym in ("Left", "Right", "Up", "Down", "Home", "End",
+                            "Prior", "Next", "Shift_L", "Shift_R", "Control_L",
+                            "Control_R", "Command_L", "Command_R"):
+            return
+        return "break"
 
     def _no_focus(self, event=None):
         """只读展示区（技能列表 / 预览 / 日志）被点击时，把键盘焦点交还窗口，
@@ -2150,7 +2185,6 @@ class HarnessGUI:
             self.audit_view.insert(
                 "end", t("no.events") + "\n", "log_time")
         self.audit_view.see("end")
-        self.audit_view.configure(state="disabled")
 
     def _export_log(self):
         path = filedialog.asksaveasfilename(
@@ -2324,10 +2358,8 @@ class HarnessGUI:
             self.skill_tree.item(iid, tags=("active" if iid == sel[0]
                                             else ("odd" if row % 2 else "even"),))
         text = skill_manager.read_skill(self.ws, sel[0]) or t("skill.read_fail")
-        self.skill_view.configure(state="normal")
         self.skill_view.delete("1.0", "end")
         self.skill_view.insert("end", text[:40000])
-        self.skill_view.configure(state="disabled")
 
     def _skill_row(self):
         sel = self.skill_tree.selection()
@@ -2411,6 +2443,8 @@ class HarnessGUI:
             self.agent.set_permissions(
                 config_store.enabled(new, "HARNESS_FULL_ACCESS"),
                 config_store.enabled(new, "HARNESS_ALLOW_EXEC"),
+                allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
+                allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
         except Exception as e:
             self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
@@ -2599,12 +2633,16 @@ def main(splash=None):
     vals = config_store.read_values(args.env)
     full_access = config_store.enabled(vals, "HARNESS_FULL_ACCESS")
     allow_exec = config_store.enabled(vals, "HARNESS_ALLOW_EXEC")
+    allow_skill_write = config_store.enabled(vals, "HARNESS_ALLOW_SKILL_WRITE")
+    allow_web_fetch = config_store.enabled(vals, "HARNESS_ALLOW_WEB_FETCH")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
         return app._request_exec_confirm(kind, detail) if app else False
     agent = Agent(ws, cfg, cloud_llm=cloud, on_log=lambda s: q.put(("log", s)),
                   full_access=full_access, allow_exec=allow_exec,
+                  allow_skill_write=allow_skill_write,
+                  allow_web_fetch=allow_web_fetch,
                   confirm_fn=_confirm_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
     if splash is not None:

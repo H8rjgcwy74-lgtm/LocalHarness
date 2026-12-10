@@ -111,6 +111,8 @@
 
 - **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。
+- **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是 community（不可信）身份，需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
+- **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
 
 **始终禁止 agent 访问（即使开关全开）**：
 
@@ -122,7 +124,7 @@
 
 路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。审计记录 `exec.bash` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
 
-**执行前的关键词闸门**：每条命令在执行前（弹确认之前）会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；该拦截记为 `exec.blocked` 审计事件。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
+**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content——以后新增工具也必须接同一闸门。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
 > ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词闸门约束，但无法做到命令级绝对路径拦截。只在你信任的场景开启，并逐条审阅确认。
 
@@ -176,7 +178,7 @@
 
 基于 LangChain 组件构建：
 
-- `@tool` 定义 13 个工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud`
+- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。
 - **`SkillsMiddleware`**：每次模型调用前自动扫描 `skills/`，把 skill 清单（name + description）注入 system prompt。agent 原生知道有哪些 skill，**只在任务确实匹配时才 `load_skill`**；新增 skill 只需放入 `skills/<name>/SKILL.md`，即可自动生效（运行中新增也能识别）
 - `create_agent` 驱动 agent loop
 - 本地模型使用 `minicpm_compat.ChatOpenAI`（继承 ChatOpenAI，兼容 MiniCPM 系列的 XML 工具调用格式）
@@ -215,7 +217,7 @@
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
-- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.python/exec.blocked`（代码/Bash 执行与关键词拦截，只记哈希与返回码）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
+- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.python`（代码/Bash 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
 - 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。

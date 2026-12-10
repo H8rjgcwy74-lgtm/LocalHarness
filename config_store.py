@@ -35,6 +35,8 @@ DEFAULTS = {
     # 高级权限开关（默认关闭；agent 无法修改本文件，见 harness_core 禁区）
     "HARNESS_FULL_ACCESS": "0",   # 1 = agent 可读写账户权限范围内的任意文件
     "HARNESS_ALLOW_EXEC": "0",    # 1 = 注册 run_bash/run_python（每条仍需 GUI 确认）
+    "HARNESS_ALLOW_SKILL_WRITE": "0",  # 1 = 注册 create_skill（只能新建、禁覆盖、禁 .trusted，每条需 GUI 确认）
+    "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
 }
