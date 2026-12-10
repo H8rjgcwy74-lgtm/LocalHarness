@@ -30,6 +30,12 @@ lxml==6.2.1
 pillow==13.0.0
 numpy==2.5.5
 
+# 拖拽上传（harness_gui.py import tkinterdnd2，新机器 bootstrap 必须装）
+tkinterdnd2==0.7.0
+# 打包独立 app（build_app.py 用；源码运行不需要，但 build_app.py 需要）
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+
 # 视频抽帧：自带静态 ffmpeg 二进制（Mac/Linux/Windows wheel 均有），
 # 让大视频也能喂给多模态模型；无需系统安装、无需管理员权限
 imageio-ffmpeg==0.8.2
