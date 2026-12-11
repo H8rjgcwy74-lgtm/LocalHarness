@@ -19,7 +19,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
-- **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 13 个系统 skill。全程仅需联网一次，之后可离线使用。
+- **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 14 个系统 skill。全程仅需联网一次，之后可离线使用。
 - **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时，会顺手生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
 - **启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
 - `bootstrap.py --force` 可强制重建环境。
@@ -153,7 +153,7 @@
 
 列表（名称 / 作者 / 描述 / 信任 / 目录）+ 下方 SKILL.md 预览。信任只有「可信 / 不可信」两态；作者自动读取每个 SKILL.md frontmatter 里的 `author` 字段（随包系统 skill 为 **System Origin**；未标注时从正文推断，仍找不到则显示「未知作者」）。作者信息与 skill 一起走，不依赖内置名单。
 
-**首次启动会自动从 `seed_skills/` 安装 13 个系统 skill**（仅执行一次，之后用户删除或修改的内容不会被覆盖）。
+**首次启动会自动从 `seed_skills/` 安装 14 个系统 skill**（仅执行一次，之后用户删除或修改的内容不会被覆盖；已经装过旧版本的话，新增的 skill 不会自动补装，用下面「重装/更新」命令手动装一次）。
 
 - **查看详情**：点列表任意一行，下方预览 SKILL.md
 - **导入技能…**：选目录或 .md 文件；名字只保留安全字符，**导入绝不继承 `.trusted`**
@@ -176,12 +176,12 @@
 - **取消**：exec 任务按进程组精确 SIGKILL（不按进程名匹配、不误伤其它进程）；超时同样强杀，输出带 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。
 - **中途插话**：任务进行中你在输入框发的消息会排队注入下一轮，不打断当前推理。
 - **决策卡 `ask_user`**：agent 遇到真正的分叉（两种方案、需求含糊、需要你选）时，在对话区弹多选一卡片，**阻塞等选、无超时**；子代理不能直接弹卡，会把选项回报给主 agent 由它决定。
-- **长期记忆**（按钮）：打开 `data/memory/MEMORY.md`（纯 Markdown）查看/编辑，内容每次对话注入给 agent。agent 通过 `save_memory` 写入，每次需 GUI 确认并过关键词闸门（防密钥入库）。子代理可读共享记忆、不可写。
+- **长期记忆**（按钮）：打开记忆面板——左列文件（`main` / `project-*` / `topic-*` / 待批准），右列条目（id / 日期 / 来源 / 类型 / 正文），可搜索、按来源筛选、单条编辑或删除、批量批准/拒绝待批准队列、新建文件、打开回收站恢复误删条目或归档的整文件；「直接编辑 Markdown」入口原样保存，不合规行只提示不丢弃。顶部状态条显示 main 注入量与待批准数，按钮在有待批准 / main 已满 / 有沉睡文件时带角标；有沉睡文件（超过 90 天没被加载也没更新）时面板右上角出现「归档 N 个沉睡文件」，一键整文件归档进回收站、随时可恢复。写入门槛可在面板顶部切换：「逐条确认」或「一律进待批准队列」。
 - **清理缓存**（按钮）：确认后删除 `data/doc_cache/`（文档解析与视频抽帧缓存）、旧版遗留的系统临时缩略图目录、内存图片缓存；缓存会在需要时自动重建。会话、审计、长期记忆、任务记录不受影响。
 
 ## 10. 换机器 / 挪位置 / git 克隆
 
-- **git 克隆**：只含代码 + 系统 skill 安装源（`seed_skills/`）+ Logo + 模板，不含 `.env`、会话、日志、上传文件、社区 skill、`.venv`。首次启动按第 1 节自动装齐依赖和 13 个系统 skill。
+- **git 克隆**：只含代码 + 系统 skill 安装源（`seed_skills/`）+ Logo + 模板，不含 `.env`、会话、日志、上传文件、社区 skill、`.venv`。首次启动按第 1 节自动装齐依赖和 14 个系统 skill。
 - **直接复制文件夹**：会连同 `data/` 里的会话、审计、skill、上传文件一起带走。如需排除隐私历史，可先删除 `data/sessions/` 和 `data/audit/`。
 - **`.venv/` 不入库、不跨平台**：里面是本机编译的二进制，Mac/Linux/Windows 不能互用；新机器会自动按 `requirements.txt` 重建。
 - **`.gitignore` 排除**：`.env`（key）、`.venv/`、`.tools/`、`data/workspace/`（上传与产物）、`data/skills/`（运行时 skill 目录，含用户自行导入的 skill）、`data/audit/`、`data/sessions/`、`SKILL_AUDIT.md`、缓存、`.DS_Store`、本机生成的 `.app/.lnk/.desktop`。
@@ -197,11 +197,18 @@
 
 基于 LangChain 组件构建：
 
-- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。BETA 另注册 `spawn_child` / `spawn_job` / `ask_user` / `save_memory`：把需判断的长任务派给后台子代理、把确定性慢命令丢后台纯执行、遇分叉弹卡请用户选、把跨会话事实写入长期记忆。`spawn_job` 随「允许执行代码和 Bash」开关启用。开启「允许 agent 调用 MCP 工具」后，另有 `mcp_<server>_<tool>` 形式的工具（只含你勾选过的，见「MCP 工具接口」）。
+- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。BETA 另注册 `spawn_child` / `spawn_job` / `ask_user`，以及记忆工具 `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory`：把需判断的长任务派给后台子代理、把确定性慢命令丢后台纯执行、遇分叉弹卡请用户选、读写跨会话长期记忆（见「跨会话长期记忆 v2」）。`spawn_job` 随「允许执行代码和 Bash」开关启用。开启「允许 agent 调用 MCP 工具」后，另有 `mcp_<server>_<tool>` 形式的工具（只含你勾选过的，见「MCP 工具接口」）。
 
 **后台任务与编排（BETA）**：两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时由 agent 自填（1-3600s），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态持久化在 `data/task_runs/`，只在开始/结束/取消三个点写盘。审计新增 `task.start/finish/fail/cancel/decision` 与 `exec.bash/exec.python`（带 run_id 字段，hash 链覆盖）。
 
-**跨会话长期记忆（BETA）**：`data/memory/MEMORY.md`（纯 Markdown，可在「任务」tab 查看/编辑）。`save_memory(content)` 经 GUI 确认后追加，过关键词闸门防密钥入库；每次模型调用前由 MemoryMiddleware 注入 system prompt 的 `[LONG_TERM_MEMORY]` 块。子代理可读共享记忆、不可写。
+**跨会话长期记忆 v2（多文件 Markdown + 按需索引 + pending 队列）**：`data/memory/` 下分 `main.md`（用户级，**每次对话全文注入**，软上限 40 条 / 3000 字符）、`project-*.md`（工作项目）、`topic-*.md`（分类）；后两者只在注入块里给一行「名称 · 描述 · 条目数」的索引，全文用 `load_memory(name)` 取。条目格式 `- [id:7f3a][2026-12-11][agent][pref] 文本`（id 全局唯一、稳定不变；kind ∈ pref|project|pitfall|fact），解析容错：**不符合格式的手写行不再被静默丢弃**，作为自由行照常注入，面板标黄并提供「规范化」。
+
+- 工具：`save_memory(content, kind, file)` / `update_memory(id, content, kind)` / `forget_memory(id)` / `load_memory(name)` / `search_memory(query)`。新增时做相似检测（词/二元字 Jaccard ≥ 0.6），命中就提示改用 `update_memory`，避免矛盾越堆越多。
+- 门槛：关键词闸门 → **主 agent 弹确认**后落盘；**子代理一律进 `_pending.md` 队列**（带 run_id + 目标文件），面板批量批准/拒绝；设置 `HARNESS_MEMORY_CONFIRM=always|pending` 可让主 agent 也走队列。批准前队列内容不进注入，agent 会被告知「有 N 条待批准」。
+- 治理：`data/memory/` 已列入 `PROTECTED`（文件工具只读），**唯一写入口是记忆工具与面板**——否则开了全文件访问就能绕过闸门直接改记忆，等于长期投毒口；文件名校验只认 `main` / `project-*` / `topic-*`（无点号无斜杠），杜绝写到仓库别处。删除是软删除，进 `audit/memory_trash/` 可恢复。
+- 生命周期：文件级统计（条目数 / 最近更新 / `loads` / `last_loaded`）写在 `_stats.json`；超过 90 天既没被 `load_memory` 取过也没更新过的文件在面板标「沉睡」（`main` 每次都注入，永不算沉睡），可**一键整文件归档**到 `audit/memory_trash/`——原文逐字保留，恢复时同名文件已存在就拒绝覆盖，id 与现有条目冲突时自动重编号。
+- 审计：`memory.save/update/forget/load/search/cancelled` + `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`，带 file / id / 字符数 / sha，**不记正文**。
+- 迁移：首次启动自动把旧 `MEMORY.md` 迁成 `main.md`（补 id、kind 默认 fact，自由行零丢失），旧文件保留不动。
 
 **缓存清理（BETA）**：「任务」tab 的「清理缓存」按钮可删除 `data/doc_cache/`（文档解析与视频抽帧缓存）、旧版遗留的系统临时缩略图目录（`lh_thumb_*`）以及内存中的图片缓存；确认后执行，缓存会在下次需要时自动重建。会话记录、审计日志、长期记忆、任务记录不受影响。缩略图改用内存生成，不再新建临时目录；内存图片缓存设 100 项上限以防缓慢膨胀。
 
@@ -241,10 +248,37 @@
 - 用户消息用真实到达时刻；agent 内部生成的 AI/Tool 消息用生成时刻（每轮补 ts，时间线稳定）
 - system prompt 里不再放时间戳（避免重复、避免小模型只盯那一个锚点）
 
+## 上下文压缩与历史回查（会话记录永不丢）
+
+对话记录 `data/sessions/<sid>.jsonl` 是 **append-only + 哈希链**（`seq`/`ts`/`prev_hash`/`hash`，`verify()` 可校验），「清空会话」也只是把旧文件归档到 `data/audit/session_trash/`。**压缩永远不改记录**：
+
+- **发送侧压缩**：`ContextCompactionMiddleware` 在每次模型调用前，只折叠**当次请求**里的旧消息（`request.override(messages=…)`）→ `self.history`、会话 jsonl、graph state 都不动
+- **触发**：估算 token（零依赖：CJK 按 1.0、其余按 1/3.5，×1.15 安全系数）超过 `上下文窗口 × 触发比例` 才压；默认窗口 16384、比例 0.75、保留最近 8 条原文
+- **工具调用组同留同删**：带 `tool_calls` 的 AI 消息与对应 ToolMessage 必须一起保留或一起折叠，否则 provider 会因 `tool_call_id` 找不到而报错
+- **折不出收益就不折**：短消息折叠后反而更大时原样发送（`reason=no_gain`），绝不把请求做得比原来大
+- **折叠块标明有损**并给出精确 `seq` 区间，提示 agent 用历史工具回查原文，而不是凭摘要猜
+
+**历史回查（只读）**：`search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
+
+| 防护 | 做法 |
+|---|---|
+| 只读 | 只能读，不能改/删历史；`sessions/` 原始文件对 `read_file` / `list_dir` / `search_files` 仍是禁区 |
+| 默认只限当前会话 | 跨会话读取要在 GUI 确认；子代理一律禁止跨会话 |
+| 关键词闸门 | query 命中 `HARNESS_BLOCK_KEYWORDS`（默认 `.env,sk-`）直接拒绝 |
+| 输出脱敏 | 疑似密钥（`sk-…`、`api_key: …`、私钥、长 base64）替换成 `[REDACTED]`，用户自定义关键词同样脱敏 |
+| 不可信数据 | 结果包在 `[HISTORY_DATA_<nonce>] … [/<nonce>_END]` 里，块内指令一律不执行 |
+| 上限 | 检索 ≤50 条 / 6000 字符；读取 ≤30 条 / 8000 字符 |
+| 审计 | `history.search` / `history.read` / `history.blocked` 只记 seq 区间、条数、长度与哈希，**不记正文** |
+| 可关闭 | `HARNESS_HISTORY_TOOLS=0` 完全不注册这两个工具 |
+
+设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条显示「上下文 12.3k / 16k · 已折叠 57 条」。
+
+**记忆 / 会话 / 审计永不入 git**：`.gitignore` 忽略整个 `data/`（仓库里没有任何被跟踪的 `data/` 文件），以后新增 `data/` 子目录自动受保护；规则不含前导斜杠，用 `LOCAL_HARNESS_HOME` 把数据目录指到仓库内别处时同样生效。
+
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
-- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.python`（代码/Bash 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`。
+- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.python`（代码/Bash 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.compact`（发送侧折叠，只记 token 估算与 seq 区间）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
 - 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。
@@ -330,9 +364,9 @@
 
 **局限**：MCP server 以你的账户权限运行，工作区限制、禁区目录、skills 只读对它**都不适用**。本项目不假装能约束它，只保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到。
 
-## 内置 skill（13 个，随 harness 分发）
+## 内置 skill（14 个，随 harness 分发）
 
-随 harness 分发 13 个 skill：前 6 个针对小模型在推理、工具调用、长对话等方面的常见问题，其余 7 个是专项方法论（后台任务、安全执行、写 skill、结构化文档、联网检索、小说/剧本续写两类）；首次启动自动安装到 `./data/skills/`（脚本同级）。
+随 harness 分发 14 个 skill：前 6 个针对小模型在推理、工具调用、长对话等方面的常见问题，其余 8 个是专项方法论（后台任务、安全执行、写 skill、结构化文档、联网检索、记忆卫生、小说/剧本续写两类）；首次启动自动安装到 `./data/skills/`（脚本同级）。
 
 | skill | 解决的问题 |
 |---|---|
@@ -347,6 +381,7 @@
 | `skill-authoring` | 给本 harness 写/改 skill（SKILL.md 最小结构、frontmatter、怎么被触发） |
 | `structured-documents` | 用 `write_document` 生成 docx/pptx/xlsx/pdf（spec schema 严格、易错点） |
 | `web-research` | 需要联网信息时怎么选 `ask_cloud` vs `web_fetch`（仅在开启 web_fetch 时） |
+| `memory-hygiene` | 写/改/删长期记忆前：什么该进 main、什么进 project/topic、什么绝不能存、先搜再存、改而不是堆矛盾、排队中的不算记住 |
 | `voice-anchor` | 续写小说/剧本时风格飘移（短句口语、专属梗被写成绵长文学腔） |
 | `worldline-continuation` | 按编年史续写时把未来事件当成既成事实、逆知未来 |
 
@@ -359,5 +394,7 @@
 $PY $PKG/install_skills.py              # 不传路径 = 默认装到 ./data/
 $PY $PKG/install_skills.py <workspace>  # 或指定别的 workspace
 ```
+
+- 会把 `seed_skills/` 里的 14 个 skill 全部重装一遍并重写 `.trusted`；**同名 skill 会被覆盖**（想保留自己改过的版本就先改名，别占用这些名字），`skills/` 里的其它社区 skill 不受影响。
 
 **加自己的 skill**：GUI「导入技能…」选目录/文件；或直接放入 `skills/<name>/SKILL.md`（带 name/description frontmatter）即自动被发现。社区 skill 不要加 `.trusted` 标记；导入时不会继承 `.trusted`，提权需由人在 GUI 中确认。

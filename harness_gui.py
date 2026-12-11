@@ -463,6 +463,7 @@ class HarnessGUI:
         self._refresh_skills()
         self._load_settings()
         self._update_model_status()
+        self._update_ctx_status()
         self._show_tab(getattr(self, "current_tab", "chat"))
 
     def _switch_language(self):
@@ -691,6 +692,11 @@ class HarnessGUI:
             side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
             radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
         self.cloud_status.pack(side="top", fill="x", padx=14, pady=6)
+        # 上下文占用 / 折叠情况（来自 agent 最近一次模型调用）
+        self.ctx_status = RoundWidget(
+            side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
+            radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
+        self.ctx_status.pack(side="top", fill="x", padx=14, pady=6)
         # 语言切换：中文 / English，即时重建界面（写在 .env 里，重启保持）
         lang_row = tk.Frame(side, bg=SIDE_BG)
         lang_row.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
@@ -796,8 +802,9 @@ class HarnessGUI:
         self.task_count_lbl.pack(side="left")
         self._btn(top, t("task.refresh"), self._refresh_tasks,
                   parent_bg=BG, radius=8).pack(side="right", padx=(4, 0))
-        self._btn(top, t("memory.open"), self._open_memory,
-                  parent_bg=BG, radius=8).pack(side="right")
+        self.mem_btn = self._btn(top, t("memory.open"), self._open_memory,
+                                 parent_bg=BG, radius=8)
+        self.mem_btn.pack(side="right")
         self._btn(top, t("cache.clear"), self._clean_caches,
                   parent_bg=BG, radius=8).pack(side="right", padx=(4, 0))
 
@@ -812,6 +819,10 @@ class HarnessGUI:
         canvas.configure(yscrollcommand=sb.set)
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        try:
+            self._update_memory_badge()
+        except Exception:
+            pass
 
     def _clean_caches(self):
         """清理可重建缓存：磁盘 doc_cache + 旧缩略图临时目录 + 内存 PhotoImage 缓存。
@@ -842,32 +853,521 @@ class HarnessGUI:
         self._toast(t("cache.done").format(
             disk=res.summary(), mem=n_mem))
 
+    def _update_memory_badge(self):
+        """任务 tab 的「长期记忆」按钮角标：有待批准 / main 已满 / 有沉睡文件时提示。"""
+        btn = getattr(self, "mem_btn", None)
+        if btn is None:
+            return
+        try:
+            st = self.agent.memory_status()
+        except Exception:
+            return
+        label = t("memory.open")
+        if st.get("pending"):
+            label += f" · {t('memory.badge_pending', n=st['pending'])}"
+        elif st.get("main_full"):
+            label += f" · {t('memory.badge_full')}"
+        elif st.get("dormant"):
+            label += f" · {t('memory.badge_dormant', n=st['dormant'])}"
+        try:
+            btn.set_text(label)
+        except Exception:
+            pass
+
     def _open_memory(self):
-        """弹窗查看/编辑跨会话长期记忆（data/memory/MEMORY.md）。"""
-        from memory_store import MemoryStore
-        store = MemoryStore(self.ws)
+        """长期记忆面板：多文件 / 条目增删改 / pending 批量批准 / Markdown 原文编辑。"""
+        store = self.agent.memory
         win = tk.Toplevel(self.root)
         win.title(t("memory.title"))
-        win.geometry("760x560")
+        win.geometry("1040x700")
         win.transient(self.root)
-        tk.Label(win, text=t("memory.hint"), anchor="w",
-                 font=("PingFang SC", 10), fg=MUTED).pack(fill="x", padx=16, pady=(14, 6))
-        txt = scrolledtext.ScrolledText(win, wrap="word", font=("PingFang SC", 11))
-        txt.pack(fill="both", expand=True, padx=16, pady=4)
-        txt.insert("1.0", store.read())
+        st = {"file": "main", "q": "", "src": "all"}
+
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill="x", padx=16, pady=(12, 4))
+        status = tk.Label(top, text="", anchor="w", bg=BG, fg=TEXT, justify="left",
+                          wraplength=1000, font=("PingFang SC", 10))
+        status.pack(fill="x")
+
+        mode_row = tk.Frame(win, bg=BG)
+        mode_row.pack(fill="x", padx=16, pady=(0, 6))
+        mode_var = tk.StringVar(value=str(self.agent._mem.get("confirm", "always")))
+
+        def _mode():
+            v = "always" if mode_var.get() == "always" else "pending"
+            try:
+                vals = config_store.read_values(self.env_path)
+                vals["HARNESS_MEMORY_CONFIRM"] = v
+                config_store.save_values(vals, self.env_path)
+                self.agent.apply_memory_settings(vals)
+                if "HARNESS_MEMORY_CONFIRM" in getattr(self, "setting_vars", {}):
+                    self.setting_vars["HARNESS_MEMORY_CONFIRM"].set(v)
+            except Exception as e:
+                self._toast(f"{t('memory.fail')}: {type(e).__name__}: {str(e)[:120]}",
+                            error=True)
+
+        ttk.Checkbutton(mode_row, text=t("memory.confirm_mode"), variable=mode_var,
+                        onvalue="always", offvalue="pending",
+                        command=_mode).pack(side="left")
+        self._btn(mode_row, t("memory.trash"),
+                  lambda: self._memory_trash(win, render),
+                  parent_bg=BG, radius=8, padx=10, pady=4).pack(side="right")
+        self._btn(mode_row, t("memory.new_file"), lambda: self._memory_new_file(win, render),
+                  parent_bg=BG, radius=8, padx=10, pady=4).pack(side="right", padx=(0, 6))
+        arch_btn = self._btn(mode_row, t("memory.archive"),
+                             lambda: self._memory_archive_dormant(win, st, render),
+                             parent_bg=BG, radius=8, padx=10, pady=4)
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=4)
+        left = tk.Frame(body, bg=BG, width=250)
+        left.pack(side="left", fill="y", padx=(0, 10))
+        left.pack_propagate(False)
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True)
+
+        tools = tk.Frame(right, bg=BG)
+        tools.pack(fill="x", pady=(0, 6))
+        q_var = tk.StringVar(value="")
+        q_ent = ttk.Entry(tools, textvariable=q_var, width=26)
+        q_ent.pack(side="left")
+        src_var = tk.StringVar(value="all")
+        src_box = ttk.Combobox(tools, textvariable=src_var, width=8, state="readonly",
+                               values=("all", "agent", "user"))
+        src_box.pack(side="left", padx=(6, 0))
+        self._btn(tools, t("memory.edit_md"),
+                  lambda: self._memory_edit_md(win, st["file"], render),
+                  parent_bg=BG, radius=8, padx=10, pady=4).pack(side="right")
+        norm_btn = self._btn(tools, t("memory.normalize"),
+                             lambda: self._memory_normalize(win, st["file"], render),
+                             parent_bg=BG, radius=8, padx=10, pady=4)
+        norm_btn.pack(side="right", padx=(0, 6))
+
+        wrap = tk.Frame(right, bg=BG)
+        wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        listbox = tk.Frame(canvas, bg=BG)
+        listbox.bind("<Configure>",
+                     lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=listbox, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill="x", padx=16, pady=10)
+        self._btn(bar, t("close"), win.destroy, parent_bg=BG).pack(side="right")
+
+        def _set_file(name):
+            st["file"] = name
+            render()
+
+        def _status_text(files, pend):
+            main = next((f for f in files if f["name"] == "main"), None)
+            n = main["entries"] if main else 0
+            tok = max(1, int((main["chars"] if main else 0) / 3.2))
+            others = len(files) - (1 if main else 0)
+            txt = t("memory.status", n=n, tok=tok, f=others)
+            if pend:
+                txt += "  ·  " + t("memory.pending_count", n=len(pend))
+            if any(f["dormant"] for f in files):
+                txt += "  ·  " + t("memory.badge_dormant",
+                                   n=sum(1 for f in files if f["dormant"]))
+            return txt
+
+        def render():
+            for w in list(left.winfo_children()):
+                w.destroy()
+            for w in list(listbox.winfo_children()):
+                w.destroy()
+            files = store.list_files()
+            pend = store.list_pending()
+            if st["file"] != "__pending__" and not store.exists(st["file"]):
+                st["file"] = "main"          # 刚被归档 / 删除的文件
+            status.configure(text=_status_text(files, pend))
+            st["q"] = q_var.get().strip().lower()
+            st["src"] = src_var.get() or "all"
+            try:
+                norm_btn.pack_forget()
+                if st["file"] not in ("__pending__",) and store.issues(st["file"]):
+                    norm_btn.pack(side="right", padx=(0, 6))
+            except Exception:
+                pass
+            try:
+                arch_btn.pack_forget()
+                n_dormant = sum(1 for f in files if f["dormant"] and f["name"] != "main")
+                if n_dormant:
+                    arch_btn.set_text(t("memory.archive", n=n_dormant))
+                    arch_btn.pack(side="right", padx=(0, 6))
+            except Exception:
+                pass
+            # ---- 左列：文件 ----
+            tk.Label(left, text=t("memory.files"), bg=BG, fg=MUTED, anchor="w",
+                     font=("PingFang SC", 9)).pack(fill="x", pady=(0, 4))
+            for f in files:
+                tag = ""
+                if f["dormant"]:
+                    tag = " · " + t("memory.dormant")
+                if f["free_lines"]:
+                    tag += " · " + t("memory.badge_free", n=f["free_lines"])
+                label = f"{f['name']}  ({f['entries']}){tag}"
+                active = st["file"] == f["name"]
+                self._btn(left, label, lambda n=f["name"]: _set_file(n),
+                          kind="accent" if active else "default", parent_bg=BG,
+                          radius=8, padx=10, pady=5).pack(fill="x", pady=(0, 4))
+            if pend:
+                self._btn(left, f"{t('memory.pending')}  ({len(pend)})",
+                          lambda: _set_file("__pending__"),
+                          kind="accent" if st["file"] == "__pending__" else "default",
+                          parent_bg=BG, radius=8, padx=10, pady=5).pack(
+                    fill="x", pady=(8, 4))
+            # ---- 右列：条目 ----
+            if st["file"] == "__pending__":
+                self._render_pending(listbox, pend, win, render)
+                return
+            name = st["file"]
+            doc_items = []
+            raw = store.read_raw(name)
+            from memory_store import parse_text
+            doc = parse_text(raw, name)
+            for it in doc.items:
+                if it.kind == "entry" and it.entry is not None:
+                    doc_items.append(("entry", it.entry))
+                elif it.kind == "free":
+                    doc_items.append(("free", it.raw))
+            shown = 0
+            for kind, payload in doc_items:
+                if kind == "entry":
+                    e = payload
+                    if st["src"] != "all" and e.source != st["src"]:
+                        continue
+                    if st["q"] and st["q"] not in e.text.lower():
+                        continue
+                    shown += 1
+                    card = tk.Frame(listbox, bg=CARD, padx=12, pady=8)
+                    card.pack(fill="x", pady=(0, 6))
+                    head = tk.Frame(card, bg=CARD)
+                    head.pack(fill="x")
+                    tk.Label(head, text=f"[{e.id}]  {e.date}  ·  {e.source}  ·  {e.kind}",
+                             bg=CARD, fg=MUTED, anchor="w",
+                             font=("PingFang SC", 9)).pack(side="left")
+                    self._btn(head, t("memory.delete"),
+                              lambda i=e.id, n=name: self._memory_delete(win, n, i, render),
+                              parent_bg=CARD, radius=8, padx=8, pady=3).pack(side="right")
+                    self._btn(head, t("memory.edit"),
+                              lambda i=e.id, n=name: self._memory_edit(win, n, i, render),
+                              parent_bg=CARD, radius=8, padx=8,
+                              pady=3).pack(side="right", padx=(0, 6))
+                    tk.Label(card, text=e.text, bg=CARD, fg=TEXT, anchor="w",
+                             justify="left", wraplength=820,
+                             font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+                else:
+                    if st["q"] and st["q"] not in str(payload).lower():
+                        continue
+                    shown += 1
+                    card = tk.Frame(listbox, bg=CARD, padx=12, pady=8)
+                    card.pack(fill="x", pady=(0, 6))
+                    tk.Label(card, text=t("memory.free_line"), bg=CARD, fg=WARN_FG,
+                             anchor="w", font=("PingFang SC", 9)).pack(fill="x")
+                    tk.Label(card, text=str(payload), bg=CARD, fg=TEXT, anchor="w",
+                             justify="left", wraplength=820,
+                             font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+            if not shown:
+                tk.Label(listbox, text=t("memory.no_match") if (st["q"] or st["src"] != "all")
+                         else t("memory.empty"), bg=BG, fg=MUTED, anchor="w",
+                         font=("PingFang SC", 10)).pack(fill="x", pady=8)
+            self._update_memory_badge()
+
+        q_ent.bind("<KeyRelease>", lambda e: render())
+        src_box.bind("<<ComboboxSelected>>", lambda e: render())
+        render()
+        win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy(),
+                                                  self._update_memory_badge()))
+
+    def _render_pending(self, parent, pend, win, render):
+        """待批准队列：逐条批准 / 拒绝，或全部批准 / 全部拒绝。"""
+        if not pend:
+            tk.Label(parent, text=t("memory.pending_empty"), bg=BG, fg=MUTED,
+                     anchor="w", font=("PingFang SC", 10)).pack(fill="x", pady=8)
+            return
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(0, 8))
+        self._btn(row, t("memory.approve_all"),
+                  lambda: self._memory_pending(win, render, approve=True, pids=None),
+                  kind="accent", parent_bg=BG, radius=8, padx=10,
+                  pady=4).pack(side="left")
+        self._btn(row, t("memory.reject_all"),
+                  lambda: self._memory_pending(win, render, approve=False, pids=None),
+                  parent_bg=BG, radius=8, padx=10, pady=4).pack(side="left", padx=(6, 0))
+        for it in pend:
+            card = tk.Frame(parent, bg=CARD, padx=12, pady=8)
+            card.pack(fill="x", pady=(0, 6))
+            head = tk.Frame(card, bg=CARD)
+            head.pack(fill="x")
+            tk.Label(head, text=f"{it['op']} → {it['file']}"
+                                + (f"  ·  id {it['ref']}" if it["ref"] else "")
+                                + f"  ·  {it['kind']}  ·  {it['ts'][:16]}",
+                     bg=CARD, fg=MUTED, anchor="w",
+                     font=("PingFang SC", 9)).pack(side="left")
+            self._btn(head, t("memory.reject"),
+                      lambda p=it["pid"]: self._memory_pending(win, render,
+                                                               approve=False, pids=[p]),
+                      parent_bg=CARD, radius=8, padx=8, pady=3).pack(side="right")
+            self._btn(head, t("memory.approve"),
+                      lambda p=it["pid"]: self._memory_pending(win, render,
+                                                               approve=True, pids=[p]),
+                      kind="accent", parent_bg=CARD, radius=8, padx=8,
+                      pady=3).pack(side="right", padx=(0, 6))
+            if it["text"]:
+                tk.Label(card, text=it["text"], bg=CARD, fg=TEXT, anchor="w",
+                         justify="left", wraplength=820,
+                         font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+
+    # ---------------- 记忆面板的各个小动作 ----------------
+    def _memory_pending(self, win, render, *, approve: bool, pids):
+        try:
+            res = (self.agent.memory.approve_pending(pids) if approve
+                   else self.agent.memory.reject_pending(pids))
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:140]}", error=True)
+            return
+        if approve and res.get("failed"):
+            self._toast(t("memory.pending_fail", n=len(res["failed"])), error=True)
+        else:
+            self._toast(t("memory.pending_done", n=len(res.get("approved", []))
+                          if approve else res.get("rejected", 0)))
+        self._render_audit()
+        render()
+
+    def _memory_delete(self, win, name, entry_id, render):
+        if not messagebox.askyesno(t("memory.title"), t("memory.delete_ask"),
+                                   parent=win):
+            return
+        try:
+            res = self.agent.memory.forget(entry_id)
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:140]}", error=True)
+            return
+        if not res.get("ok"):
+            self._toast(str(res.get("error", ""))[:160], error=True)
+            return
+        self._toast(t("memory.deleted"))
+        self._render_audit()
+        render()
+
+    def _memory_edit(self, win, name, entry_id, render):
+        hit = self.agent.memory.find(entry_id)
+        if hit is None:
+            self._toast(t("memory.no_entry"), error=True)
+            return
+        _, cur = hit
+        dlg = tk.Toplevel(win)
+        dlg.title(t("memory.edit_title", id=entry_id))
+        dlg.geometry("640x300")
+        dlg.transient(win)
+        tk.Label(dlg, text=t("memory.edit_hint", file=name), anchor="w", fg=MUTED,
+                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 4))
+        txt = scrolledtext.ScrolledText(dlg, wrap="word", height=8,
+                                       font=("PingFang SC", 11))
+        txt.pack(fill="both", expand=True, padx=14, pady=4)
+        txt.insert("1.0", cur.text)
+        row = tk.Frame(dlg, bg=BG)
+        row.pack(fill="x", padx=14, pady=10)
+        kind_var = tk.StringVar(value=cur.kind)
+        ttk.Label(row, text=t("memory.kind")).pack(side="left")
+        ttk.Combobox(row, textvariable=kind_var, width=10, state="readonly",
+                     values=("pref", "project", "pitfall", "fact")).pack(
+            side="left", padx=(6, 0))
 
         def save():
-            if store.write(txt.get("1.0", "end")):
-                self._toast(t("memory.saved"))
-                win.destroy()
-            else:
-                self._toast(t("memory.fail"), error=True)
+            res = self.agent.memory.update(entry_id, text=txt.get("1.0", "end"),
+                                           kind=kind_var.get())
+            if not res.get("ok"):
+                self._toast(str(res.get("error", ""))[:200], error=True)
+                return
+            self._toast(t("memory.saved"))
+            self._render_audit()
+            dlg.destroy()
+            render()
 
-        self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")
-        self._btn(bar, t("confirm"), save, kind="accent", parent_bg=BG).pack(
-            side="right", padx=(0, 8))
+        self._btn(row, t("cancel"), dlg.destroy, parent_bg=BG).pack(side="right")
+        self._btn(row, t("confirm"), save, kind="accent",
+                  parent_bg=BG).pack(side="right", padx=(0, 8))
+
+    def _memory_new_file(self, win, render):
+        name = simpledialog.askstring(t("memory.new_file"), t("memory.new_file_hint"),
+                                      parent=win)
+        if not name:
+            return
+        name = name.strip()
+        desc = simpledialog.askstring(t("memory.new_file"), t("memory.new_file_desc"),
+                                      parent=win) or ""
+        res = self.agent.memory.create_file(name, desc)
+        if not res.get("ok"):
+            self._toast(str(res.get("error", ""))[:160], error=True)
+            return
+        self._toast(t("memory.file_created", name=name))
+        render()
+
+    def _memory_archive_dormant(self, win, st, render):
+        """一键归档沉睡文件（超过 90 天没加载也没更新）：整文件进回收站，可恢复。"""
+        store = self.agent.memory
+        try:
+            files = store.list_dormant()
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:140]}", error=True)
+            return
+        if not files:
+            self._toast(t("memory.archive_none"))
+            return
+        names = "\n".join(f"· {f['name']}（{f['entries']} 条，更新于 {f['updated'][:10]}）"
+                          for f in files)
+        msg = t("memory.archive_ask", names=names)
+        try:
+            targets = {f["name"] for f in files}
+            n_pend = sum(1 for p in store.list_pending() if p["file"] in targets)
+        except Exception:
+            n_pend = 0
+        if n_pend:
+            msg += "\n\n" + t("memory.archive_pending", n=n_pend)
+        if not messagebox.askyesno(t("memory.title"), msg, parent=win):
+            return
+        done, failed = 0, []
+        for f in files:
+            try:
+                res = store.archive_file(f["name"])
+            except Exception as e:
+                res = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:80]}"}
+            if res.get("ok"):
+                done += 1
+            else:
+                failed.append(f"{f['name']}: {str(res.get('error', ''))[:80]}")
+        if failed:
+            self._toast(t("memory.archive_fail", n=len(failed)) + " "
+                        + "; ".join(failed)[:200], error=True)
+        else:
+            self._toast(t("memory.archived", n=done))
+        self._render_audit()
+        render()
+
+    def _memory_normalize(self, win, name, render):
+        res = self.agent.memory.normalize(name)
+        if not res.get("ok"):
+            self._toast(str(res.get("error", ""))[:160], error=True)
+            return
+        self._toast(t("memory.normalized", n=res.get("fixed", 0),
+                      f=res.get("free_lines", 0)))
+        render()
+
+    def _memory_edit_md(self, win, name, render):
+        """高级入口：直接编辑 Markdown 原文。保存时原样落盘，不合规行只提示不丢弃。"""
+        store = self.agent.memory
+        if name == "__pending__":
+            return
+        raw = store.read_raw(name)
+        dlg = tk.Toplevel(win)
+        dlg.title(t("memory.md_title", name=name))
+        dlg.geometry("820x600")
+        dlg.transient(win)
+        tk.Label(dlg, text=t("memory.md_warn"), anchor="w", fg=WARN_FG,
+                 justify="left", wraplength=790,
+                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 4))
+        txt = scrolledtext.ScrolledText(dlg, wrap="word", font=("PingFang SC", 11))
+        txt.pack(fill="both", expand=True, padx=14, pady=4)
+        txt.insert("1.0", raw)
+        issue_lbl = tk.Label(dlg, text="", anchor="w", fg=WARN_FG, justify="left",
+                             wraplength=790, font=("PingFang SC", 9))
+        issue_lbl.pack(fill="x", padx=14)
+        bar = tk.Frame(dlg, bg=BG)
+        bar.pack(fill="x", padx=14, pady=10)
+
+        def save():
+            res = store.write_raw(name, txt.get("1.0", "end").rstrip() + "\n")
+            if not res.get("ok"):
+                self._toast(str(res.get("error", ""))[:160], error=True)
+                return
+            issues = res.get("issues", [])
+            if issues:
+                preview = "; ".join(f"L{i['lineno']}: {i['text'][:40]}"
+                                    for i in issues[:5])
+                issue_lbl.configure(text=t("memory.issues", n=len(issues)) + " " + preview)
+                self._toast(t("memory.saved"))
+                render()
+                return
+            self._toast(t("memory.saved"))
+            dlg.destroy()
+            render()
+
+        self._btn(bar, t("cancel"), dlg.destroy, parent_bg=BG).pack(side="right")
+        self._btn(bar, t("confirm"), save, kind="accent",
+                  parent_bg=BG).pack(side="right", padx=(0, 8))
+
+    def _memory_trash(self, win, outer=None):
+        dlg = tk.Toplevel(win)
+        dlg.title(t("memory.trash"))
+        dlg.geometry("620x420")
+        dlg.transient(win)
+        tk.Label(dlg, text=t("memory.trash_hint"), anchor="w", fg=MUTED,
+                 justify="left", wraplength=590,
+                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 6))
+        wrap = tk.Frame(dlg, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=14, pady=4)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        box = tk.Frame(canvas, bg=BG)
+        box.bind("<Configure>",
+                 lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=box, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def render():
+            for w in list(box.winfo_children()):
+                w.destroy()
+            items = self.agent.memory.list_trash()
+            if not items:
+                tk.Label(box, text=t("memory.trash_empty"), bg=BG, fg=MUTED,
+                         anchor="w", font=("PingFang SC", 10)).pack(fill="x", pady=8)
+                return
+            for it in items:
+                card = tk.Frame(box, bg=CARD, padx=10, pady=6)
+                card.pack(fill="x", pady=(0, 6))
+                if it.get("type") == "file":
+                    label = (f"{t('memory.trash_file')}  ·  {it['file']}  ·  "
+                             f"{it.get('entries') or '?'} {t('memory.entries')}"
+                             f"  ·  {it['at'][:16]}")
+                else:
+                    label = f"{it['name']}  ·  {it['file']}  ·  id {it['id']}"
+                tk.Label(card, text=label, bg=CARD, fg=MUTED, anchor="w",
+                         font=("PingFang SC", 9)).pack(side="left")
+                self._btn(card, t("memory.restore"),
+                          lambda n=it["name"]: self._memory_restore(dlg, n, refresh),
+                          parent_bg=CARD, radius=8, padx=8, pady=3).pack(side="right")
+
+        def refresh():
+            render()
+            if outer is not None:       # 恢复后让主面板的文件列表也跟着刷新
+                try:
+                    outer()
+                except Exception:
+                    pass
+
+        render()
+
+    def _memory_restore(self, dlg, trash_name, render):
+        res = self.agent.memory.restore_trash(trash_name)
+        if not res.get("ok"):
+            self._toast(str(res.get("error", ""))[:160], error=True)
+            return
+        if res.get("type") == "file":
+            self._toast(t("memory.file_restored", name=res.get("file", "")))
+        else:
+            self._toast(t("memory.restored", id=res.get("id", "")))
+        self._render_audit()
+        render()
+        self._update_memory_badge()
 
     def _refresh_tasks(self):
         """从 TaskRunner 读任务列表，渲染卡片（仅任务 tab 可见时调用）。"""
@@ -1248,6 +1748,10 @@ class HarnessGUI:
 
         self.setting_vars: dict[str, tk.StringVar] = {}
         self.setting_entries: dict[str, ttk.Entry] = {}
+        # 记忆写入门槛的开关在「长期记忆」面板里（设置页保持一屏不滚动）；
+        # 这里仍要建 var，否则 _save_settings 遍历 DEFAULTS 会 KeyError。
+        self.setting_vars["HARNESS_MEMORY_CONFIRM"] = tk.StringVar(
+            value=config_store.DEFAULTS["HARNESS_MEMORY_CONFIRM"])
 
         def make_builder(parent):
             r = [0]
@@ -1350,6 +1854,31 @@ class HarnessGUI:
         fullB(tk.Label(lower, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
               pady=(1, 4))
+
+        # ---- 上下文压缩 + 历史回查（发送侧折叠；记录永不改动）----
+        secB(t("section.context"))
+        ctx_row = tk.Frame(lower, bg=CARD)
+        ctx_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_CTX_COMPACT", config_store.DEFAULTS["HARNESS_CTX_COMPACT"]))
+        self.setting_vars["HARNESS_CTX_COMPACT"] = var
+        ttk.Checkbutton(ctx_row, text=t("perm.ctx_compact"), variable=var,
+                        onvalue="auto", offvalue="off").pack(side="left")
+        hist_row = tk.Frame(lower, bg=CARD)
+        hist_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_HISTORY_TOOLS", config_store.DEFAULTS["HARNESS_HISTORY_TOOLS"]))
+        self.setting_vars["HARNESS_HISTORY_TOOLS"] = var
+        ttk.Checkbutton(hist_row, text=t("perm.history_tools"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
+        fldB(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
+        fldB(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
+        fldB(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
+        fullB(tk.Label(lower, text=t("perm.context_hint"), bg=CARD, fg=MUTED,
+                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+              pady=(2, 1))
 
         # 保存按钮：下层右下角
         self._btn(lower, t("save.apply"), self._save_settings, kind="accent",
@@ -1458,11 +1987,13 @@ class HarnessGUI:
         """GUI 线程：显示"允许执行？"确认条，event 由后台线程等待。"""
         self._exec_confirm_event = event
         self._exec_confirm_result = False
-        # kind 决定文案：bash / python / memory / mcp（以前只有 bash/python，其余全被显示成 Python）
+        # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
         label = t(f"confirm.kind.{kind}") if kind in (
-            "bash", "python", "memory", "mcp") else kind
+            "bash", "python", "memory", "mcp", "history") else kind
         preview = str(detail).replace("\n", " ")[:180]
-        self.confirm_lbl.configure(text=t("confirm.exec", label=label, preview=preview))
+        # history 用自己的句式（"执行 翻查…"读起来别扭）
+        tpl = "confirm.history" if kind == "history" else "confirm.exec"
+        self.confirm_lbl.configure(text=t(tpl, label=label, preview=preview))
         self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
     def _request_exec_confirm(self, kind: str, detail: str) -> bool:
@@ -1531,6 +2062,29 @@ class HarnessGUI:
         ok = self.agent.bridge.llm is not None
         self.cloud_status.set_text(f"●  {t('cloud')}  {t('configured') if ok else t('not_configured')}")
         self.cloud_status.set_colors(fg=CYAN if ok else SIDE_MUTED)
+
+    def _update_ctx_status(self):
+        """侧栏显示上下文占用 / 折叠情况（来自 agent 最近一次模型调用）。"""
+        w = getattr(self, "ctx_status", None)
+        if w is None:
+            return
+        try:
+            st = self.agent.context_stats() or {}
+        except Exception:
+            st = {}
+        if not st:
+            w.set_text(t("ctx.idle"))
+            return
+        before = int(st.get("before", 0) or 0)
+        window = int(st.get("window", 0) or 0)
+        folded = int(st.get("folded", 0) or 0)
+        txt = f"{t('ctx.status')} {before / 1000:.1f}k"
+        if window:
+            txt += f" / {window / 1000:.0f}k"
+        if folded:
+            txt += f" · {t('ctx.folded', n=folded)}"
+        w.set_text(txt)
+        w.set_colors(fg=WARN_FG if (window and before > window * 0.9) else SIDE_TEXT)
 
     def _on_chat_click(self, event=None):
         """点对话区：若焦点在主输入框，自动取消其焦点。"""
@@ -2711,10 +3265,15 @@ class HarnessGUI:
                 allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
+            # 上下文窗口 / 自动折叠 / 历史回查开关热更新
+            self.agent.apply_context_settings(new)
+            # 记忆写入门槛（always=确认 / pending=进队列）热更新
+            self.agent.apply_memory_settings(new)
         except Exception as e:
             self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
             return
         self._update_model_status()
+        self._update_ctx_status()
         self._render_audit()
         self._toast(t("toast.config_ok", p=path))
 
@@ -3036,6 +3595,7 @@ class HarnessGUI:
                     self.send_btn.set_enabled(True)
                     self._refresh_sessions()
                     self._render_audit()
+                    self._update_ctx_status()
                     if getattr(self, "_mcp_dirty", False):
                         self._after_mcp_change()   # 回复期间改过 MCP 勾选 → 现在重建工具
                     if getattr(self, "_current_tab_key", "") == "tasks":
