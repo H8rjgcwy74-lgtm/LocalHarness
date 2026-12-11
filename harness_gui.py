@@ -55,6 +55,34 @@ theme.apply(globals())
 import app_paths
 ASSETS = app_paths.resource("assets")
 
+# 复选框 indicator：clam 默认在选中时画 "×"，换成对勾。用 Pillow 自绘，
+# 跨平台一致（aqua 主题 Windows/Linux 没有），且随主题色高亮。
+# 按 root 缓存 PhotoImage 并保持引用，防止被 GC 后图标变空白。
+_CHECK_MARK_CACHE: dict = {}
+
+def _check_mark_images(root):
+    """返回 (选中, 未选中) 两张对勾图标 PhotoImage，按 root 缓存防 GC。"""
+    key = id(root)
+    if key in _CHECK_MARK_CACHE:
+        return _CHECK_MARK_CACHE[key]
+    from PIL import Image, ImageDraw, ImageTk
+    sz = 16
+
+    def _draw(checked: bool):
+        im = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        if checked:
+            d.rounded_rectangle((1, 1, sz - 2, sz - 2), radius=3, fill=CYAN_DARK)
+            d.line([(4, 8), (7, 11), (12, 5)], fill="#FFFFFF", width=2)
+        else:
+            d.rounded_rectangle((2, 2, sz - 3, sz - 3), radius=3,
+                                outline=MUTED, width=2)
+        return ImageTk.PhotoImage(im)
+
+    pair = (_draw(True), _draw(False))
+    _CHECK_MARK_CACHE[key] = pair
+    return pair
+
 
 def _short(sid: str | None) -> str:
     return (sid or "")[-8:]
@@ -526,6 +554,44 @@ class HarnessGUI:
                     relief="rounded", borderwidth=1, padding=(20, 9),
                     font=("PingFang SC", 12, "bold"))
         s.map("TabActive.TButton", background=[("active", CARD)])
+        # 设置页子标签：三个等宽按钮，跟主 tab 同一套视觉语言。尺寸保持原样
+        # （不放大），未选中灰底深灰字、选中白底青色粗字。用按钮而非 Notebook
+        # 是因为 Notebook 的标签宽度由文字决定，三个会宽窄不一。
+        s.configure("Settings.Sub.TButton", background=TAB_BG, foreground=MUTED,
+                    font=("PingFang SC", 11), padding=(14, 7), borderwidth=1,
+                    relief="flat")
+        s.map("Settings.Sub.TButton", background=[("active", TAB_HOVER)])
+        s.configure("Settings.SubActive.TButton", background=CARD, foreground=CYAN_DARK,
+                    font=("PingFang SC", 11, "bold"), padding=(14, 7), borderwidth=1,
+                    relief="flat")
+        s.map("Settings.SubActive.TButton", background=[("active", CARD)])
+        # 设置页输入框：分页后空间宽裕，padding 加大、字重正常，视觉更舒展
+        s.configure("Settings.TEntry", fieldbackground=ENTRY_BG, foreground=TEXT,
+                    background=ENTRY_BG, bordercolor=ENTRY_BORDER,
+                    lightcolor=ENTRY_BORDER, darkcolor=ENTRY_BORDER,
+                    insertcolor=TEXT, padding=(10, 9), font=("PingFang SC", 11))
+        s.map("Settings.TEntry", fieldbackground=[("focus", ENTRY_BG)],
+              foreground=[("focus", TEXT)])
+        s.configure("Settings.TCheckbutton", background=CARD, foreground=TEXT,
+                    font=("PingFang SC", 11))
+
+        # 复选框选中态：clam 默认画 "×"，换成对勾。自定义 image indicator，
+        # 全局应用到 TCheckbutton（Settings.* 子类继承）。主题重建时 element 已存在
+        # 就复用，避免重复创建报错；图标用品牌青底白勾 + 灰空框，深浅主题都清晰。
+        try:
+            on_img, off_img = _check_mark_images(self.root)
+            if "LHcheck.ind" not in s.element_names():
+                s.element_create(
+                    "LHcheck.ind", "image", off_img,
+                    ("selected", on_img), ("disabled", off_img),
+                    ("selected disabled", on_img), width=16, height=16)
+            s.layout("TCheckbutton", [
+                ("Checkbutton.padding", {"sticky": "nswe", "children": [
+                    ("LHcheck.ind", {"side": "left", "sticky": ""}),
+                    ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                        ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+        except Exception:
+            pass  # 图标不可用时退回 clam 原生样式，不影响功能
 
         s.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, rowheight=29, borderwidth=0)
@@ -1731,20 +1797,50 @@ class HarnessGUI:
         def toggle():
             for k in ("LOCAL_API_KEY", "DASHSCOPE_API_KEY"):
                 self.setting_entries[k].configure(show="" if show.get() else "*")
-        ttk.Checkbutton(top, text=t("show.key"), variable=show,
+        ttk.Checkbutton(top, style="Settings.TCheckbutton", text=t("show.key"), variable=show,
                         command=toggle).pack(side="right", padx=14, pady=10)
-        # 分层布局：上层「本地模型 | 云模型」两卡片并排，下层「高级权限」横贯卡片。
-        # 所有设置项一屏显示，不依赖 Canvas 滚动。
-        card = tk.Frame(tab, bg=BG)
-        card.pack(fill="both", expand=True, padx=14, pady=(0, 8))
-        upper = tk.Frame(card, bg=BG)
-        upper.pack(side="top", fill="x", pady=(0, 8))
-        left = tk.Frame(upper, bg=CARD)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
-        right = tk.Frame(upper, bg=CARD)
-        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
-        lower = tk.Frame(card, bg=CARD)
-        lower.pack(side="top", fill="x")
+        # 三个子页：模型 / 权限与关键词 / 上下文。Qoder 那轮加了 MCP 开关 +
+        # 上下文压缩两块后，单页内容涨到 820px+，底部保存按钮被窗口截掉。
+        # 用三个等宽按钮切换页面（Notebook 标签宽度随文字变、三个会宽窄不一）；
+        # 内容区一个容器叠放三页、tkraise 切换，保存按钮固定在下方恒可见。
+        sub_bar = tk.Frame(tab, bg=BG)
+        sub_bar.pack(side="top", fill="x", padx=14, pady=(2, 6))
+        body = tk.Frame(tab, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        model_page = tk.Frame(body, bg=BG)
+        perm_page = tk.Frame(body, bg=BG)
+        ctx_page = tk.Frame(body, bg=BG)
+        for p in (model_page, perm_page, ctx_page):
+            p.place(relx=0, rely=0, relwidth=1, relheight=1)   # 叠放，靠 tkraise 切换
+
+        sub_buttons = {}
+        sub_pages = {"model": model_page, "perm": perm_page, "context": ctx_page}
+        def show_sub(key):
+            sub_pages[key].tkraise()
+            for k, b in sub_buttons.items():
+                b.configure(style=("Settings.SubActive.TButton" if k == key
+                                   else "Settings.Sub.TButton"))
+        for key, label in (("model", t("settings.sub.model")),
+                           ("perm", t("settings.sub.perm")),
+                           ("context", t("settings.sub.context"))):
+            b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
+                           command=lambda k=key: show_sub(k))
+            b.pack(side="left", fill="y", padx=(0, 6))
+            sub_buttons[key] = b
+        show_sub("model")
+
+        # 模型子页：本地 / 云两卡片上下堆叠，按内容自然高度排布、整体靠上。
+        # 不给 expand / 弹性行——否则本地卡（6 字段）会把高度吃光，云卡（3 字段）
+        # 被挤到只剩一行、Model 和 API key 看不到。
+        left = tk.Frame(model_page, bg=CARD)
+        left.pack(side="top", fill="x", pady=(0, 8))
+        right = tk.Frame(model_page, bg=CARD)
+        right.pack(side="top", fill="x")
+        # 权限 / 上下文子页：卡片按内容自然高度、靠上排布
+        lower_perm = tk.Frame(perm_page, bg=CARD)
+        lower_perm.pack(fill="x")
+        lower_ctx = tk.Frame(ctx_page, bg=CARD)
+        lower_ctx.pack(fill="x")
 
         self.setting_vars: dict[str, tk.StringVar] = {}
         self.setting_entries: dict[str, ttk.Entry] = {}
@@ -1753,34 +1849,84 @@ class HarnessGUI:
         self.setting_vars["HARNESS_MEMORY_CONFIRM"] = tk.StringVar(
             value=config_store.DEFAULTS["HARNESS_MEMORY_CONFIRM"])
 
+        # 尺寸令牌：所有间距以设计单位表示，实际像素 = 单位 × scale。
+        # scale 由内容区可用高度动态求出（见文件末尾的 _auto_scale），
+        # 因此代码里不散落写死的布局 px——窗口高就舒展、窗口矮就收紧。
+        M = {
+            "pad_x": 20,           # 卡片左右内边距
+            "field_y": 5,          # 字段行上下
+            "section_y": (18, 6),  # 小节标题上下
+            "line_y": (0, 10),     # 小节分隔线下
+            "row_y": 5,            # 复选框/开关行上下
+            "entry_pad": (10, 9),  # 输入框内边距
+            "full_y": 2,           # 说明文字上下
+            "hint_y": (2, 1),      # 提示文字上下
+            "warn_y": (1, 4),      # 警告文字上下
+            "font_field": 11,      # 字段/输入字号
+            "font_hint": 9,        # 提示文字字号
+            "font_section": 11,    # 小节标题字号
+        }
+        # 缩放边界（比例，非 px）
+        MIN_SCALE, FIT_RATIO, SCALE_EPS = 0.55, 0.95, 0.02
+        scale_items = []  # (widget, pady_token, padx_token or None)
+
+        def _px(token, s):
+            if isinstance(token, tuple):
+                return tuple(max(0, round(v * s)) for v in token)
+            return max(0, round(token * s))
+
+        def _reg(widget, pad_y, pad_x=None):
+            scale_items.append((widget, pad_y, pad_x))
+
         def make_builder(parent):
             r = [0]
             def section(title):
-                ttk.Label(parent, text=title, style="Section.TLabel").grid(
-                    row=r[0], column=0, columnspan=2, sticky="w", padx=18, pady=(14, 3))
-                tk.Frame(parent, bg=LINE, height=1).grid(
-                    row=r[0] + 1, column=0, columnspan=2, sticky="ew", padx=18, pady=(0, 6))
+                lab = ttk.Label(parent, text=title, style="Section.TLabel")
+                lab.grid(row=r[0], column=0, columnspan=2, sticky="w",
+                         padx=_px(M["pad_x"], 1), pady=_px(M["section_y"], 1))
+                _reg(lab, "section_y", "pad_x")
+                line = tk.Frame(parent, bg=LINE, height=1)
+                line.grid(row=r[0] + 1, column=0, columnspan=2, sticky="ew",
+                          padx=_px(M["pad_x"], 1), pady=_px(M["line_y"], 1))
+                _reg(line, "line_y", "pad_x")
                 r[0] += 2
             def field(label, key, secret=False):
-                ttk.Label(parent, text=label, style="Field.TLabel").grid(
-                    row=r[0], column=0, sticky="w", padx=18, pady=3)
+                lab = ttk.Label(parent, text=label, style="Field.TLabel")
+                lab.grid(row=r[0], column=0, sticky="w",
+                         padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
+                _reg(lab, "field_y", "pad_x")
                 var = tk.StringVar()
                 ent = ttk.Entry(parent, textvariable=var, width=40,
-                                show="*" if secret else "")
-                ent.grid(row=r[0], column=1, sticky="ew", padx=(8, 18), pady=3)
+                                style="Settings.TEntry", show="*" if secret else "")
+                ent.grid(row=r[0], column=1, sticky="ew",
+                         padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
+                         pady=_px(M["field_y"], 1))
+                _reg(ent, "field_y")
                 ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
                 self.setting_vars[key] = var
                 self.setting_entries[key] = ent
                 r[0] += 1
-            def full(widget, **kw):
-                widget.grid(row=r[0], column=0, columnspan=2, sticky="w", padx=18, **kw)
+            def full(widget, pady=None, **kw):
+                pad = pady if pady is not None else ("full_y", None)
+                # 允许调用方传 token 名，或沿用默认 full_y
+                tok = pad if isinstance(pad, str) else "full_y"
+                widget.grid(row=r[0], column=0, columnspan=2, sticky="w",
+                            padx=_px(M["pad_x"], 1), pady=_px(M[tok], 1), **kw)
+                _reg(widget, tok, "pad_x")
                 r[0] += 1
             parent.columnconfigure(1, weight=1)
             return section, field, full, r
 
+        def _grid_reg(widget, row, pad_y="row_y", pad_x="pad_x"):
+            """开关行：按 token 设置 grid 内边距并纳入统一缩放。"""
+            widget.grid(row=row, column=0, columnspan=2, sticky="ew",
+                        padx=_px(M[pad_x], 1), pady=_px(M[pad_y], 1))
+            _reg(widget, pad_y, pad_x)
+
         secL, fldL, fullL, rL = make_builder(left)
         secR, fldR, fullR, rR = make_builder(right)
-        secB, fldB, fullB, rB = make_builder(lower)
+        secB, fldB, fullB, rB = make_builder(lower_perm)
+        secC, fldC, fullC, rC = make_builder(lower_ctx)
 
         # ---- 左列：本地模型 ----
         secL(t("section.local"))
@@ -1800,91 +1946,139 @@ class HarnessGUI:
         # ---- 下层：高级权限（横贯全宽）----
         secB(t("section.advanced"))
         # 权限开关：前两个一行，新建技能单独一行（文案较长）
-        perm_row = tk.Frame(lower, bg=CARD)
-        perm_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        perm_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(perm_row, rB[0])
         rB[0] += 1
         for key, label in (("HARNESS_FULL_ACCESS", t("perm.full_access")),
                            ("HARNESS_ALLOW_EXEC", t("perm.allow_exec"))):
             var = tk.StringVar(value=self.setting_vars.get(key, config_store.DEFAULTS[key]))
             self.setting_vars[key] = var
-            ttk.Checkbutton(perm_row, text=label, variable=var,
+            ttk.Checkbutton(perm_row, style="Settings.TCheckbutton", text=label, variable=var,
                             onvalue="1", offvalue="0").pack(side="left", padx=(0, 18))
-        skillw_row = tk.Frame(lower, bg=CARD)
-        skillw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        skillw_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(skillw_row, rB[0])
         rB[0] += 1
         var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_ALLOW_SKILL_WRITE", config_store.DEFAULTS["HARNESS_ALLOW_SKILL_WRITE"]))
         self.setting_vars["HARNESS_ALLOW_SKILL_WRITE"] = var
-        ttk.Checkbutton(skillw_row, text=t("perm.allow_skill_write"), variable=var,
+        ttk.Checkbutton(skillw_row, style="Settings.TCheckbutton", text=t("perm.allow_skill_write"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
-        web_row = tk.Frame(lower, bg=CARD)
-        web_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        web_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(web_row, rB[0])
         rB[0] += 1
         var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_ALLOW_WEB_FETCH", config_store.DEFAULTS["HARNESS_ALLOW_WEB_FETCH"]))
         self.setting_vars["HARNESS_ALLOW_WEB_FETCH"] = var
-        ttk.Checkbutton(web_row, text=t("perm.allow_web_fetch"), variable=var,
+        ttk.Checkbutton(web_row, style="Settings.TCheckbutton", text=t("perm.allow_web_fetch"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
         # MCP 总开关 + 管理入口（BETA）：勾选只决定"是否启用"，具体放行哪些工具在管理窗里勾
-        mcp_row = tk.Frame(lower, bg=CARD)
-        mcp_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        mcp_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(mcp_row, rB[0])
         rB[0] += 1
         var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_ALLOW_MCP", config_store.DEFAULTS["HARNESS_ALLOW_MCP"]))
         self.setting_vars["HARNESS_ALLOW_MCP"] = var
-        ttk.Checkbutton(mcp_row, text=t("perm.allow_mcp"), variable=var,
+        ttk.Checkbutton(mcp_row, style="Settings.TCheckbutton", text=t("perm.allow_mcp"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
         self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
                   parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
         # 拦截关键词单独一行
-        kw_row = tk.Frame(lower, bg=CARD)
-        kw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        kw_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(kw_row, rB[0])
         rB[0] += 1
         ttk.Label(kw_row, text=t("perm.keywords"), style="Field.TLabel").pack(side="left")
         kw_var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_BLOCK_KEYWORDS", config_store.DEFAULTS["HARNESS_BLOCK_KEYWORDS"]))
         self.setting_vars["HARNESS_BLOCK_KEYWORDS"] = kw_var
-        kw_ent = ttk.Entry(kw_row, textvariable=kw_var, width=40)
-        kw_ent.pack(side="left", padx=(8, 0))
+        kw_ent = ttk.Entry(kw_row, textvariable=kw_var, width=40,
+                           style="Settings.TEntry")
+        kw_ent.pack(side="left", padx=(10, 0))
         kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
         self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
-        fullB(tk.Label(lower, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
+        fullB(tk.Label(lower_perm, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
-              pady=(2, 1))
-        fullB(tk.Label(lower, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
+              pady="hint_y")
+        fullB(tk.Label(lower_perm, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
-              pady=(1, 4))
+              pady="warn_y")
 
-        # ---- 上下文压缩 + 历史回查（发送侧折叠；记录永不改动）----
-        secB(t("section.context"))
-        ctx_row = tk.Frame(lower, bg=CARD)
-        ctx_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
-        rB[0] += 1
+        # ---- 上下文子页：压缩 + 历史回查（发送侧折叠；记录永不改动）----
+        secC(t("section.context"))
+        ctx_row = tk.Frame(lower_ctx, bg=CARD)
+        _grid_reg(ctx_row, rC[0])
+        rC[0] += 1
         var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_CTX_COMPACT", config_store.DEFAULTS["HARNESS_CTX_COMPACT"]))
         self.setting_vars["HARNESS_CTX_COMPACT"] = var
-        ttk.Checkbutton(ctx_row, text=t("perm.ctx_compact"), variable=var,
+        ttk.Checkbutton(ctx_row, style="Settings.TCheckbutton", text=t("perm.ctx_compact"), variable=var,
                         onvalue="auto", offvalue="off").pack(side="left")
-        hist_row = tk.Frame(lower, bg=CARD)
-        hist_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
-        rB[0] += 1
+        hist_row = tk.Frame(lower_ctx, bg=CARD)
+        _grid_reg(hist_row, rC[0])
+        rC[0] += 1
         var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_HISTORY_TOOLS", config_store.DEFAULTS["HARNESS_HISTORY_TOOLS"]))
         self.setting_vars["HARNESS_HISTORY_TOOLS"] = var
-        ttk.Checkbutton(hist_row, text=t("perm.history_tools"), variable=var,
+        ttk.Checkbutton(hist_row, style="Settings.TCheckbutton", text=t("perm.history_tools"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
-        fldB(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
-        fldB(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
-        fldB(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
-        fullB(tk.Label(lower, text=t("perm.context_hint"), bg=CARD, fg=MUTED,
+        fldC(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
+        fldC(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
+        fldC(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
+        fullC(tk.Label(lower_ctx, text=t("perm.context_hint"), bg=CARD, fg=MUTED,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
-              pady=(2, 1))
+              pady="hint_y")
 
-        # 保存按钮：下层右下角
-        self._btn(lower, t("save.apply"), self._save_settings, kind="accent",
-                  parent_bg=CARD, radius=11, padx=20, pady=9,
-                  font=("PingFang SC", 11, "bold")).grid(
-            row=rB[0], column=0, columnspan=2, sticky="e", padx=18, pady=(2, 10))
+        # ---- 自适应缩放：唯一输入是内容区可用高度，唯一输出是 scale ----
+        # 每个间距都注册为 (控件, 令牌名)，实际像素 = 令牌 × scale，没有散落的
+        # 写死 px。scale = clamp(可用高度 / 所需高度, MIN_SCALE, 1)，
+        # 窗口高就舒展、窗口矮就按比例收紧，三个子页全部字段始终可见。
+        _style = ttk.Style(self.root)
+        self._setting_scale_last = [None]
+
+        def _apply_scale(f):
+            f = max(MIN_SCALE, min(1.0, f))
+            for w, tok_y, tok_x in scale_items:
+                try:
+                    kw = {"pady": _px(M[tok_y], f)}
+                    if tok_x:
+                        kw["padx"] = _px(M[tok_x], f)
+                    w.grid_configure(**kw)
+                except Exception:
+                    pass
+            _style.configure("Settings.TEntry",
+                             padding=(_px(M["entry_pad"][0], f),
+                                      _px(M["entry_pad"][1], f)),
+                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+            _style.configure("Settings.TCheckbutton",
+                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+            # 字段/小节/提示字号随 scale；全局样式名，只作用于设置页
+            _style.configure("Field.TLabel",
+                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+            _style.configure("Section.TLabel",
+                             font=("PingFang SC", max(9, round(M["font_section"] * f)), "bold"))
+
+        _apply_scale(1.0)
+        tab.update_idletasks()
+        needed = max(p.winfo_reqheight() for p in (model_page, perm_page, ctx_page))
+
+        def _auto_scale(event=None):
+            avail = event.height if event is not None else body.winfo_height()
+            if avail <= 0 or needed <= 0:
+                return
+            f = min(1.0, avail / needed * FIT_RATIO)
+            prev = self._setting_scale_last[0]
+            if prev is not None and abs(prev - f) < SCALE_EPS:
+                return
+            self._setting_scale_last[0] = f
+            _apply_scale(f)
+
+        body.bind("<Configure>", _auto_scale, add="+")
+
+        # 保存按钮：内容区下方的固定条，切到任何子页都可见可点
+        save_bar = tk.Frame(tab, bg=BG)
+        save_bar.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
+        self._btn(save_bar, t("save.apply"), self._save_settings, kind="accent",
+                  parent_bg=BG, radius=11, padx=20, pady=9,
+                  font=("PingFang SC", 11, "bold")).pack(side="right")
 
     # ---------------- 日志 ----------------
     def _build_audit_tab(self, tab: tk.Frame):
@@ -2064,27 +2258,23 @@ class HarnessGUI:
         self.cloud_status.set_colors(fg=CYAN if ok else SIDE_MUTED)
 
     def _update_ctx_status(self):
-        """侧栏显示上下文占用 / 折叠情况（来自 agent 最近一次模型调用）。"""
+        """侧栏显示当前会话的上下文占用百分比（从会话历史估算，空会话 0%）。"""
         w = getattr(self, "ctx_status", None)
         if w is None:
             return
-        try:
-            st = self.agent.context_stats() or {}
-        except Exception:
-            st = {}
-        if not st:
-            w.set_text(t("ctx.idle"))
-            return
-        before = int(st.get("before", 0) or 0)
+        st = self.agent.context_usage()
+        used = int(st.get("used", 0) or 0)
         window = int(st.get("window", 0) or 0)
+        pct = int(st.get("pct", 0) or 0)
         folded = int(st.get("folded", 0) or 0)
-        txt = f"{t('ctx.status')} {before / 1000:.1f}k"
-        if window:
-            txt += f" / {window / 1000:.0f}k"
+        # 百分比为主；绝对 token 用折叠后的实际发送量（不是历史原始大小）
+        txt = t("ctx.usage", pct=pct)
+        if used:
+            txt += f" · {used / 1000:.1f}k/{window / 1000:.0f}k" if window else f" · {used / 1000:.1f}k"
         if folded:
             txt += f" · {t('ctx.folded', n=folded)}"
         w.set_text(txt)
-        w.set_colors(fg=WARN_FG if (window and before > window * 0.9) else SIDE_TEXT)
+        w.set_colors(fg=WARN_FG if pct >= 90 else SIDE_TEXT)
 
     def _on_chat_click(self, event=None):
         """点对话区：若焦点在主输入框，自动取消其焦点。"""
@@ -3069,6 +3259,7 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
+        self._update_ctx_status()
         self._toast(t("toast.switched"))
 
     def _session_rename(self, idx: int):
@@ -3125,6 +3316,7 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
+        self._update_ctx_status()
         self._toast(t("toast.created"))
 
     def _delete_session(self):
@@ -3140,6 +3332,7 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
+        self._update_ctx_status()
         self._toast(t("toast.deleted"))
 
     def _clear(self):
@@ -3154,6 +3347,7 @@ class HarnessGUI:
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
+        self._update_ctx_status()
         self._toast(t("toast.cleared"))
 
     # ---------------- 技能 ----------------
