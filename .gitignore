@@ -8,21 +8,13 @@ mcp.json
 mcp.json.tmp
 mcp_logs/
 
-# 用户私有数据：agent 自由读写区、上传文件、产物 —— 绝不入库
-data/workspace/
-
-# 运行时数据（会话历史 / 审计 / 缓存，含本机隐私，默认忽略）
-data/cloud_cache/
-data/doc_cache/
-data/audit/
-data/sessions/
-data/.seed_skills_installed
-
-# 运行时 skill 目录：首次启动从 seed_skills/ 自动复制生成（含本机导入的社区 skill），不入库
-data/skills/
-# 后台任务状态 + 跨会话长期记忆（运行时用户数据，绝不入库）
-data/task_runs/
-data/memory/
+# 用户私有数据 + 运行时数据（记忆 / 会话记录 / 审计 / 上传 / 缓存 / 后台任务 / 运行时 skill）
+# —— 全部是本机隐私，绝不入库。
+# 已核实仓库里没有任何被跟踪的 data/ 文件，所以整目录忽略：
+#   * 以后新增任何 data/ 子目录都自动受保护，不用再逐条补规则；
+#   * 规则不含前导斜杠 → 任意层级都匹配，用 LOCAL_HARNESS_HOME 把数据目录
+#     指到仓库内别处（如 <repo>/runtime/data）时同样生效。
+data/
 # 社区 skill 审查记录：仅本机保留，不随 git 分发
 SKILL_AUDIT.md
 

@@ -13,6 +13,7 @@ tool_calls / additional_kwargs["ts"] 都能原样往返。
 from __future__ import annotations
 
 import json
+import re
 import uuid
 import time
 import hashlib
@@ -30,6 +31,58 @@ def _now() -> str:
 def _new_id() -> str:
     return ("s_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + "_"
             + uuid.uuid4().hex[:6])
+
+
+# 会话 id 只可能是 _new_id() 生成的形状；工具传进来的 sid 先过这一道，
+# 绝不允许用入参拼路径（防 ../ 与绝对路径）。
+_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _content_text(content: Any) -> str:
+    """把 message content（字符串或多模态块列表）压成纯文本，供检索/展示。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for b in content:
+            if isinstance(b, dict):
+                t = b.get("text")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+                elif b.get("type") in ("image_url", "image", "video", "input_audio"):
+                    parts.append("[media]")
+                else:
+                    parts.append(f"[{b.get('type', 'block')}]")
+            else:
+                parts.append(str(b)[:200])
+        return "\n".join(parts)
+    return str(content) if content is not None else ""
+
+
+def _record_view(rec: dict) -> dict:
+    """把一条 jsonl 记录转成只读视图（seq / 时间 / role / 文本 / 工具调用）。"""
+    outer = rec.get("data") or {}
+    inner = outer.get("data") if isinstance(outer.get("data"), dict) else outer
+    role = str(rec.get("type") or outer.get("type") or inner.get("type") or "message")
+    view: dict[str, Any] = {
+        "seq": int(rec.get("seq", 0) or 0),
+        "ts_local": str(rec.get("ts_local", "")),
+        "role": role,
+        "text": _content_text(inner.get("content")),
+    }
+    calls = []
+    for tc in (inner.get("tool_calls") or []):
+        if isinstance(tc, dict):
+            calls.append({"name": str(tc.get("name", "")),
+                          "id": str(tc.get("id", "")),
+                          "args": tc.get("args", {})})
+    if calls:
+        view["tool_calls"] = calls
+    if inner.get("tool_call_id"):
+        view["tool_call_id"] = str(inner["tool_call_id"])
+    if inner.get("name"):
+        view["name"] = str(inner["name"])
+    return view
 
 
 class SessionStore:
@@ -206,13 +259,14 @@ class SessionStore:
             pass
         return msgs
 
-    def append_messages(self, messages: list[Any], sid: str | None = None):
-        """追加消息（每条带 seq/ts/hash 链），并更新元数据。"""
+    def append_messages(self, messages: list[Any], sid: str | None = None) -> list[int]:
+        """追加消息（每条带 seq/ts/hash 链），并更新元数据。返回本次分配到的 seq 列表。"""
         sid = sid or self.index.get("active")
         if not sid or not messages:
-            return
+            return []
         path = self.dir / f"{sid}.jsonl"
         seq, prev = self._tail(path)
+        assigned: list[int] = []
         try:
             with path.open("a", encoding="utf-8") as f:
                 for m in messages:
@@ -230,6 +284,7 @@ class SessionStore:
                     rec["hash"] = h
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     seq, prev = seq + 1, h
+                    assigned.append(seq)
                 f.flush()
         except Exception as e:
             print(f"[SESSION_WRITE_FAILED] {sid}: {e}", flush=True)
@@ -238,6 +293,7 @@ class SessionStore:
             meta["message_count"] = seq
             meta["updated_at"] = _now()
             self._save_index()
+        return assigned
 
     def _tail(self, path: Path) -> tuple[int, str]:
         if not path.exists():
@@ -281,3 +337,89 @@ class SessionStore:
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
         return {"ok": True, "count": count, "error": ""}
+
+    # ---------- 只读记录访问（历史回查用；只读，绝不写） ----------
+    def known(self, sid: str) -> bool:
+        """这个 sid 是不是 index 里登记过的会话（工具入参校验用）。"""
+        s = str(sid or "")
+        return bool(_SID_RE.match(s)) and self._meta(s) is not None
+
+    def _records_path(self, sid: str | None) -> Path | None:
+        """只认 index 里登记过的 sid —— 路径永远不由工具入参直接拼。"""
+        s = str(sid or self.index.get("active") or "")
+        if not self.known(s):
+            return None
+        p = self.dir / f"{s}.jsonl"
+        return p if p.exists() else None
+
+    def load_records(self, sid: str | None = None) -> list[dict]:
+        """读某会话的全部记录（只读视图，含 seq）。未知会话返回 []。"""
+        path = self._records_path(sid)
+        if path is None:
+            return []
+        out: list[dict] = []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(_record_view(json.loads(line)))
+                    except Exception:
+                        continue
+        except Exception:
+            return []
+        return out
+
+    def load_messages_seq(self, sid: str | None = None) -> tuple[list[Any], list[int]]:
+        """同 load_messages，但同时给出每条消息的 seq（一一对应）。"""
+        path = self._records_path(sid)
+        if path is None:
+            return [], []
+        msgs: list[Any] = []
+        seqs: list[int] = []
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if "data" not in rec:
+                        continue
+                    got = messages_from_dict([rec["data"]])
+                    msgs.extend(got)
+                    seqs.extend([int(rec.get("seq", 0) or 0)] * len(got))
+        except Exception:
+            pass
+        return msgs, seqs
+
+    def read_records(self, seq_from: int, seq_to: int, sid: str | None = None) -> list[dict]:
+        """按 seq 区间读原文（闭区间）。"""
+        try:
+            lo, hi = int(seq_from), int(seq_to)
+        except Exception:
+            return []
+        if lo > hi:
+            lo, hi = hi, lo
+        return [r for r in self.load_records(sid) if lo <= r["seq"] <= hi]
+
+    def search_records(self, query: str, sid: str | None = None,
+                       limit: int = 20) -> list[dict]:
+        """在会话记录里按关键词检索（纯 grep，零依赖）。返回最近 limit 条命中。"""
+        q = str(query or "").strip().lower()
+        if not q:
+            return []
+        try:
+            lim = max(1, int(limit))
+        except Exception:
+            lim = 20
+        hits: list[dict] = []
+        for r in self.load_records(sid):
+            hay = r.get("text", "")
+            for c in r.get("tool_calls", []):
+                hay += " " + str(c.get("name", ""))
+            if q in hay.lower():
+                hits.append(r)
+        return hits[-lim:]

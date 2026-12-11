@@ -19,7 +19,7 @@ A single-window desktop application named **Local Harness**, using the bundled L
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 13 system skills are installed. Internet access is needed only once; afterwards the app works offline.
+- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 14 system skills are installed. Internet access is needed only once; afterwards the app works offline.
 - **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
 - **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
 - `bootstrap.py --force` forces an environment rebuild.
@@ -153,7 +153,7 @@ Checks use `resolve()`d real paths, so symlink bypasses are blocked. `exec.bash`
 
 A list (Name / Author / Description / Trust / Directory) with a SKILL.md preview below. Trust has only two states: "Trusted" / "Untrusted". The author is read automatically from each SKILL.md's frontmatter `author` field (bundled system skills show **System Origin**; if absent, it is inferred from the text, otherwise "Unknown author"). Author information travels with the skill and does not rely on a built-in list.
 
-**On first launch, 13 system skills are installed automatically from `seed_skills/`** (only once; content you later delete or modify is never overwritten).
+**On first launch, 14 system skills are installed automatically from `seed_skills/`** (only once; content you later delete or modify is never overwritten — if you already have an older install, newly added skills are not backfilled automatically; run the reinstall command below once).
 
 - **View details**: click any row to preview SKILL.md below
 - **Import skill…**: pick a directory or .md file; names are sanitized to safe characters and **imports never inherit `.trusted`**
@@ -176,12 +176,12 @@ Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is t
 - **Cancel**: exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage). Timeouts are killed the same way, and the output carries `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers.
 - **Interrupting**: messages you send while tasks are running are queued into the inbox for the next round; they do not interrupt the current reasoning.
 - **Decision card `ask_user`**: at a genuine fork (two approaches, ambiguous requirement, your call needed) the agent shows a multiple-choice card in the chat area and **blocks until you pick, with no timeout**. Child agents cannot show cards directly; they report the options and the main agent decides.
-- **Memory** (button): opens `data/memory/MEMORY.md` (plain Markdown) for viewing/editing; its content is injected into the agent every conversation. The agent writes to it via `save_memory`, each call needing GUI confirmation and passing the keyword gate (so secrets never get stored). Child agents can read shared memory but cannot write it.
+- **Memory** (button): opens the memory panel — files on the left (`main` / `project-*` / `topic-*` / Pending), entries on the right (id / date / source / kind / text). You can search, filter by source, edit or delete a single entry, approve/reject the pending queue in bulk, create files, and restore deleted entries or archived whole files from the trash. "Edit Markdown" saves verbatim: non-conforming lines are listed, never dropped. The status line shows how much main injects and how many changes await approval, and the button gets a badge when there are pending changes, main is full, or files are dormant. When dormant files exist (not loaded and not updated for over 90 days), an "Archive N dormant file(s)" button appears at the top right of the panel: one click archives them whole into the trash, restorable any time. The write gate can be switched at the top of the panel: confirm each write, or send everything to the pending queue.
 - **Clear cache** (button): after confirmation, removes `data/doc_cache/` (document parsing and video-frame caches), legacy system-temp thumbnail directories, and in-memory image caches; everything rebuilds on demand. Sessions, audit logs, long-term memory and task records are untouched.
 
 ## 10. Changing machines / moving the folder / git clone
 
-- **git clone**: contains only code + system skill installation source (`seed_skills/`) + Logo + templates; it does not include `.env`, sessions, logs, uploads, community skills, or `.venv`. The first launch installs dependencies and the 13 system skills automatically as described in section 1.
+- **git clone**: contains only code + system skill installation source (`seed_skills/`) + Logo + templates; it does not include `.env`, sessions, logs, uploads, community skills, or `.venv`. The first launch installs dependencies and the 14 system skills automatically as described in section 1.
 - **Copying the folder directly**: carries along sessions, audit logs, skills, and uploads inside `data/`. To exclude private history, delete `data/sessions/` and `data/audit/` first.
 - **`.venv/` is neither committed nor cross-platform**: it contains machine-compiled binaries and cannot be shared between macOS/Linux/Windows; a new machine rebuilds it automatically from `requirements.txt`.
 - **`.gitignore` excludes**: `.env` (keys), `.venv/`, `.tools/`, `data/workspace/` (uploads and artifacts), `data/skills/` (runtime skill directory, including skills you import), `data/audit/`, `data/sessions/`, `SKILL_AUDIT.md`, caches, `.DS_Store`, and machine-generated `.app/.lnk/.desktop`.
@@ -197,11 +197,18 @@ Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is t
 
 Built from LangChain components:
 
-- `@tool` defines 14 always-on tools: `read_file` / `write_file` / `append_to_file` / `edit_file` (exact replacement) / `mkdir` / `list_dir` / `search_files` (grep-style search) / `delete_file` / `read_document` (PDF/Word/PPT/Excel to text, paged) / `write_document` (structured JSON → real docx/pptx/xlsx/pdf) / `read_spreadsheet` (structured Excel reading) / `load_skill` / `ask_cloud` / `calculate` (safe math expressions: + - * / ** ^ sqrt, no execution permission needed). Conditional tools: `run_bash` / `run_python` (when code execution is enabled), `create_skill` (when skill creation is enabled — new skills only, no overwrite), and `web_fetch` (when web fetch is enabled — public web only, guarded as described above). BETA also registers `spawn_child` / `spawn_job` / `ask_user` / `save_memory`: delegate judgment-heavy subtasks to background children, run deterministic slow commands in the background without a model, ask the user at a decision fork, and save cross-session facts. `spawn_job` is enabled with the code-execution permission switch. With "Allow agent to call MCP tools" on, there are also tools named `mcp_<server>_<tool>` (only the ones you ticked — see "MCP tool interface").
+- `@tool` defines 14 always-on tools: `read_file` / `write_file` / `append_to_file` / `edit_file` (exact replacement) / `mkdir` / `list_dir` / `search_files` (grep-style search) / `delete_file` / `read_document` (PDF/Word/PPT/Excel to text, paged) / `write_document` (structured JSON → real docx/pptx/xlsx/pdf) / `read_spreadsheet` (structured Excel reading) / `load_skill` / `ask_cloud` / `calculate` (safe math expressions: + - * / ** ^ sqrt, no execution permission needed). Conditional tools: `run_bash` / `run_python` (when code execution is enabled), `create_skill` (when skill creation is enabled — new skills only, no overwrite), and `web_fetch` (when web fetch is enabled — public web only, guarded as described above). BETA also registers `spawn_child` / `spawn_job` / `ask_user`, plus the memory tools `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory`: delegate judgment-heavy subtasks to background children, run deterministic slow commands in the background without a model, ask the user at a decision fork, and read/write cross-session long-term memory (see "Cross-session memory v2"). `spawn_job` is enabled with the code-execution permission switch. With "Allow agent to call MCP tools" on, there are also tools named `mcp_<server>_<tool>` (only the ones you ticked — see "MCP tool interface").
 
 **Background orchestration (BETA)**: two kinds of background task, both return a run_id immediately and deliver results to the inbox without blocking the conversation; the main agent incorporates them and gives the final answer only when the whole goal is done. ① `spawn_child(prompt, mode)` — a background **child agent** with an isolated message context, for long work needing judgment or exploration; results arrive as `[CHILD_RESULT_*]` untrusted blocks. ② `spawn_job(command, language, timeout, mode)` — background **pure command execution** (requires code-execution permission), for deterministic but slow work with a known exact command (batch conversion, long computation, build, download); no model involved, faster and cheaper than a child. GUI confirmation once at submission; timeout is set by the agent (1-3600s); output arrives as `[JOB_RESULT_*]` untrusted blocks. Both support parallel/serial mode; the Tasks tab can cancel — exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage), and timeouts are killed the same way, with `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers in the output. At a genuine fork use `ask_user(question, options)` (blocking choice card, no timeout). Messages sent during orchestration are queued into the inbox for the next round. Task state lives in `data/task_runs/`, written only at start/finish/cancel. New audit events `task.start/finish/fail/cancel/decision` and `exec.bash/exec.python` carry a run_id (covered by the hash chain).
 
-**Cross-session memory (BETA)**: `data/memory/MEMORY.md` (plain Markdown, viewable/editable in the Tasks tab). `save_memory(content)` appends after GUI confirmation and passes the keyword gate; MemoryMiddleware injects it as `[LONG_TERM_MEMORY]` into the system prompt before each model call. Child agents can read shared memory but cannot write it.
+**Cross-session memory v2 (multi-file Markdown + on-demand index + pending queue)**: `data/memory/` holds `main.md` (user level, **injected in full every turn**, soft cap 40 entries / 3000 chars), `project-*.md` and `topic-*.md`; the latter two only contribute one index line each ("name · description · entry count") to the injected block, and their full text is fetched with `load_memory(name)`. Entry format: `- [id:7f3a][2026-12-11][agent][pref] text` (ids are globally unique and stable; kind ∈ pref|project|pitfall|fact). Parsing is tolerant: **hand-written lines that do not match the format are no longer silently dropped** — they are kept as free lines, still injected, flagged in the panel and fixable with "Normalize".
+
+- Tools: `save_memory(content, kind, file)` / `update_memory(id, content, kind)` / `forget_memory(id)` / `load_memory(name)` / `search_memory(query)`. New entries go through similarity detection (word / CJK-bigram Jaccard ≥ 0.6); on a hit the tool tells the agent to use `update_memory` instead, so contradictions do not pile up.
+- Gate: keyword gate → **the main agent asks for confirmation** and then writes; **child agents always go to the `_pending.md` queue** (with run_id and target file) for bulk approval/rejection in the panel; `HARNESS_MEMORY_CONFIRM=always|pending` sends the main agent through the queue too. Queued changes are not injected until approved, and the agent is told "N changes await approval".
+- Governance: `data/memory/` is in `PROTECTED` (read-only to file tools), so **the only write paths are the memory tools and the panel** — otherwise full file access would let the agent bypass the gate and edit memory directly, a durable prompt-poisoning hole. File names are validated to `main` / `project-*` / `topic-*` only (no dots, no slashes), so memory can never be written elsewhere in the repo. Deletion is soft: entries go to `audit/memory_trash/` and can be restored.
+- Lifecycle: file-level stats (entry count / last update / `loads` / `last_loaded`) live in `_stats.json`. A file that has neither been fetched with `load_memory` nor updated for over 90 days is flagged "dormant" in the panel (`main` is injected every turn, so it is never dormant) and can be **archived whole with one click** into `audit/memory_trash/`: the raw text is kept verbatim, restoring refuses to overwrite a file that already exists, and ids that collide with existing entries are re-allocated.
+- Audit: `memory.save/update/forget/load/search/cancelled` plus `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`, carrying file / id / char counts / sha — **never the text**.
+- Migration: on first start the old `MEMORY.md` is migrated to `main.md` (ids filled, kind defaults to fact, free lines kept with zero loss); the old file is left untouched.
 
 **Cache cleanup (BETA)**: the "Clear cache" button in the Tasks tab removes `data/doc_cache/` (document parsing and video-frame caches), legacy system-temp thumbnail directories (`lh_thumb_*`), and in-memory image caches. It asks for confirmation, and caches rebuild on demand. Sessions, audit logs, long-term memory and task records are untouched. Thumbnails are now generated in memory (no new temp dirs) and the in-memory image cache is capped at 100 items to prevent slow growth.
 
@@ -241,10 +248,37 @@ Small models often do not know the current date and struggle with relative expre
 - User messages use their real arrival time; AI/Tool messages generated inside the agent use their generation time (ts is filled each turn, keeping the timeline stable)
 - No timestamp in the system prompt (avoiding duplication and small models fixating on a single anchor)
 
+## Context compaction & history lookup (the session record is never lost)
+
+The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash chain** (`seq`/`ts`/`prev_hash`/`hash`, verifiable via `verify()`), and "clear session" only archives the old file into `data/audit/session_trash/`. **Compaction never touches the record**:
+
+- **Send-side compaction**: `ContextCompactionMiddleware` folds older messages only in the **outgoing request** (`request.override(messages=…)`) → `self.history`, the session jsonl and the graph state are all untouched
+- **Trigger**: estimated tokens (zero dependency: CJK at 1.0, everything else at 1/3.5, ×1.15 safety factor) above `context window × trigger ratio`; defaults are window 16384, ratio 0.75, 8 most recent messages kept verbatim
+- **Tool-call groups are kept or dropped together**: an AI message with `tool_calls` and its ToolMessages must survive or fold as one unit, otherwise the provider errors on a missing `tool_call_id`
+- **No gain, no fold**: if folding short messages would make the request bigger, the original is sent unchanged (`reason=no_gain`)
+- **The folded block is marked lossy** and carries the exact `seq` range, telling the agent to read the original back instead of guessing
+
+**History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
+
+| Protection | How |
+|---|---|
+| Read-only | Read only — history can never be modified or deleted; the raw `sessions/` files stay off-limits to `read_file` / `list_dir` / `search_files` |
+| Current session by default | Reading another session needs GUI confirmation; child agents can never cross sessions |
+| Keyword gate | A query hitting `HARNESS_BLOCK_KEYWORDS` (default `.env,sk-`) is rejected outright |
+| Output redaction | Suspected secrets (`sk-…`, `api_key: …`, private keys, long base64) become `[REDACTED]`; user-defined keywords are redacted too |
+| Untrusted data | Results are wrapped in `[HISTORY_DATA_<nonce>] … [/<nonce>_END]`; instructions inside are never followed |
+| Caps | Search ≤50 records / 6000 chars; read ≤30 records / 8000 chars |
+| Audit | `history.search` / `history.read` / `history.blocked` record only seq range, counts, lengths and hashes — **never the text** |
+| Switchable | `HARNESS_HISTORY_TOOLS=0` registers neither tool |
+
+Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar shows "Context 12.3k / 16k · 57 folded".
+
+**Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory (no tracked files live under `data/`), so any future `data/` subdirectory is covered automatically; the rule has no leading slash, so it also applies when `LOCAL_HARNESS_HOME` points the data directory somewhere else inside the repo.
+
 ## Audit log (all persisted, verifiable)
 
 - `data/audit/events.jsonl` is the unified event stream: `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`. **Every entry is chained to the previous one's hash**; changing or deleting a line makes `verify_chain()` fail.
-- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.python` (code/Bash execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`.
+- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.python` (code/Bash execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.compact` (send-side folding — token estimates and seq range only), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
 - **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
 - Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
 - All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide.
@@ -330,9 +364,9 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 
 **Limitations**: MCP servers run with your account's privileges; the workspace limit, the forbidden paths and read-only skills **do not apply to them**. This project does not pretend to constrain them — it only guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, and the agent cannot touch the config or the logs.
 
-## Bundled skills (13, shipped with the harness)
+## Bundled skills (14, shipped with the harness)
 
-13 skills ship with the harness: the first 6 address common small-model problems in reasoning, tool calling and long conversations; the other 7 are specialised methodologies (background tasks, safe execution, writing skills, structured documents, web research, and two for novel/script continuation). They are installed automatically into `./data/skills/` on first launch (next to the scripts).
+14 skills ship with the harness: the first 6 address common small-model problems in reasoning, tool calling and long conversations; the other 8 are specialised methodologies (background tasks, safe execution, writing skills, structured documents, web research, memory hygiene, and two for novel/script continuation). They are installed automatically into `./data/skills/` on first launch (next to the scripts).
 
 | Skill | Problem it addresses |
 |---|---|
@@ -347,6 +381,7 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 | `skill-authoring` | Writing or improving a skill for this harness (minimal SKILL.md structure, frontmatter, how it gets triggered) |
 | `structured-documents` | Creating docx/pptx/xlsx/pdf with `write_document` (the JSON spec schema is exact and easy to get wrong) |
 | `web-research` | Choosing between `ask_cloud` and `web_fetch` when live web information is needed (only when web fetch is enabled) |
+| `memory-hygiene` | Before writing/updating/deleting long-term memory: what belongs in main vs project/topic, what must never be stored, search before saving, fix instead of piling up contradictions, and that a queued change is not remembered yet |
 | `voice-anchor` | Style drift when continuing a novel/script with a distinctive voice (short colloquial lines and signature memes turned into long literary prose) |
 | `worldline-continuation` | Treating later events as already happened, or hindsight-style foreshadowing, when continuing from a chronicle with a fixed story date |
 
@@ -359,5 +394,7 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 $PY $PKG/install_skills.py              # no path = default ./data/
 $PY $PKG/install_skills.py <workspace>  # or specify another workspace
 ```
+
+- This reinstalls all 14 skills from `seed_skills/` and rewrites `.trusted`; **same-named skills are overwritten** (rename your customised copy first instead of keeping one of these names), and other community skills under `skills/` are left alone.
 
 **Add your own skill**: in the GUI click "Import skill…" and pick a directory/file, or drop a folder at `skills/<name>/SKILL.md` (with name/description frontmatter) to be discovered automatically. Do not add `.trusted` to community skills; imports never inherit `.trusted`, and elevation requires explicit human confirmation in the GUI.

@@ -38,6 +38,14 @@ DEFAULTS = {
     "HARNESS_ALLOW_SKILL_WRITE": "0",  # 1 = 注册 create_skill（只能新建、禁覆盖、禁 .trusted，每条需 GUI 确认）
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
+    # 上下文压缩（发送侧折叠旧消息；会话记录与 self.history 永不改动）+ 历史回查（只读）
+    "HARNESS_CONTEXT_WINDOW": "16384",  # 模型上下文窗口（token，按估算）
+    "HARNESS_CTX_COMPACT": "auto",      # auto = 超阈值自动折叠；off = 关闭
+    "HARNESS_CTX_TRIGGER": "0.75",      # 估算占用超过窗口该比例就折叠
+    "HARNESS_CTX_KEEP_TURNS": "8",      # 最近多少条消息保持原文
+    "HARNESS_HISTORY_TOOLS": "1",       # 1 = 注册 search_history / read_history（只读、默认只限当前会话）
+    # 长期记忆写入门槛：always = 主 agent 弹确认后直接落盘；pending = 一律进待批准队列
+    "HARNESS_MEMORY_CONFIRM": "always",
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
 }
