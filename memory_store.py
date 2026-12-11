@@ -754,22 +754,26 @@ class MemoryStore:
         return self.forget(it["ref"])
 
     def approve_pending(self, pids: list[str] | None = None) -> dict:
-        items = self.list_pending()
-        want = set(pids) if pids else {i["pid"] for i in items}
-        ok, failed, rest = [], [], []
-        for it in items:
-            if it["pid"] not in want:
-                rest.append(it)
-                continue
-            res = self._apply_pending(it)
-            if res.get("ok"):
-                ok.append({"pid": it["pid"], "op": it["op"], "file": it["file"],
-                           "id": res.get("id", "")})
-            else:
-                failed.append({"pid": it["pid"],
-                               "error": str(res.get("error", ""))[:160]})
-                rest.append(it)
+        # 整个"快照 → 逐条 apply → 写回"必须在同一把锁内完成。
+        # 旧实现锁外 list_pending()、只在写回时加锁：后台子代理若在中间
+        # add_pending，新条目不在快照里，会被 _write_pending(rest) 整体覆盖丢失。
+        # self._lock 是 RLock，_apply_pending → add/update/forget 内部再取锁不会死锁。
         with self._lock:
+            items = self.list_pending()
+            want = set(pids) if pids else {i["pid"] for i in items}
+            ok, failed, rest = [], [], []
+            for it in items:
+                if it["pid"] not in want:
+                    rest.append(it)
+                    continue
+                res = self._apply_pending(it)
+                if res.get("ok"):
+                    ok.append({"pid": it["pid"], "op": it["op"], "file": it["file"],
+                               "id": res.get("id", "")})
+                else:
+                    failed.append({"pid": it["pid"],
+                                   "error": str(res.get("error", ""))[:160]})
+                    rest.append(it)
             self._write_pending(rest)
         self._log("memory.pending.approve", {"approved": len(ok),
                                              "failed": len(failed)}, actor="user")
@@ -777,11 +781,13 @@ class MemoryStore:
                 "remaining": len(rest)}
 
     def reject_pending(self, pids: list[str] | None = None) -> dict:
-        items = self.list_pending()
-        want = set(pids) if pids else {i["pid"] for i in items}
-        dropped = [it for it in items if it["pid"] in want]
-        rest = [it for it in items if it["pid"] not in want]
+        # 同 approve_pending：快照与写回必须在同一临界区，否则并发 add_pending
+        # 的条目会被覆盖。RLock 保证 _archive_pending 内的操作可重入。
         with self._lock:
+            items = self.list_pending()
+            want = set(pids) if pids else {i["pid"] for i in items}
+            dropped = [it for it in items if it["pid"] in want]
+            rest = [it for it in items if it["pid"] not in want]
             for it in dropped:
                 self._archive_pending(it)
             self._write_pending(rest)

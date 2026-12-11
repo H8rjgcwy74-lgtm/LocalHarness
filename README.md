@@ -110,7 +110,7 @@
 
 五个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
 
-- **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外只有两类：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权），以及下表的硬禁区。
+- **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权）、**程序自身的源码/资源目录始终只读**（防 agent 改写自己的代码留下持久后门；源码模式与打包模式、macOS/Windows/Linux 一致生效，workspace 子树不受此限），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。
 - **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是 community（不可信）身份，需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
 - **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
@@ -124,12 +124,13 @@
 | `sessions/`（会话历史） | 防篡改、防历史外带 |
 | `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
 | `mcp.json` / `mcp_logs/`（与 `.env` 同级） | 防 agent 自己勾工具、换 server 命令（等于自我提权 + 任意命令执行） |
+| 程序源码/资源目录（`harness_core.py` 等，含 `seed_skills/`、`assets/`） | 防 agent 改写自己的代码，下次启动生效的持久后门；三个平台一致 |
 
-路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。审计记录 `exec.bash` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
+路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。源码目录按程序实际安装位置解析（源码模式 = 程序文件夹，打包模式 = bundle 解包目录），不写死分隔符；workspace 是源码目录的子目录时会被排除，不影响正常读写。审计记录 `exec.bash` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
 
-**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
+**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：提到程序源码文件名或源码目录绝对路径就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
-> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词闸门约束，但无法做到命令级绝对路径拦截。只在你信任的场景开启，并逐条审阅确认。
+> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门约束，但无法做到命令级绝对路径拦截（例如绕过文件名手写路径拼接）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
 
 > ⚠️ MCP 提示：MCP server 是**以你的账户权限运行的外部进程**——工作区限制、禁区目录、skills 只读对它都不适用（它想读 `.env` 也能读）。本项目能做的是：只注册你勾选的工具、每次调用要你点头、结果一律当不可信数据、配置与日志对 agent 不可写。**只连你信任的 server**。
 
