@@ -1,6 +1,6 @@
 # Local Harness（LangChain 版）
 
-本地运行的桌面 agent：工作区自由读写；**默认**唯一对外通道是受限的 `ask_cloud`（仅用于搜索，需人工配置）——开启 `web_fetch` 或代码/Bash 执行后，还会多出 `web_fetch` 与 shell 出网两条路径（均需逐次 GUI 确认并过关键词闸门，见第 5 节）。
+本地运行的桌面 agent：工作区自由读写；**默认**唯一对外通道是受限的 `ask_cloud`（仅用于搜索，需人工配置）——开启 `web_fetch` 或代码/Bash 执行后，还会多出 `web_fetch` 与 shell 出网两条路径（均需逐次 GUI 确认并过关键词闸门，见第 5 节）；开启 MCP 后，server 进程还能以你的账户权限自行联网与读写（不受工作区与禁区限制，见「MCP 工具接口」）。
 单窗口桌面应用，名称 **Local Harness**，使用随附 Logo 图标；数据只在本机，会话与日志全程可校验。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
@@ -108,12 +108,13 @@
 
 ### 高级权限（默认关闭）
 
-两个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
+五个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
 
-- **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。
+- **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外只有两类：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。
 - **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是 community（不可信）身份，需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
 - **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
+- **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`，BETA）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。
 
 **始终禁止 agent 访问（即使开关全开）**：
 
@@ -122,12 +123,15 @@
 | `audit/`（审计日志） | 防篡改 |
 | `sessions/`（会话历史） | 防篡改、防历史外带 |
 | `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
+| `mcp.json` / `mcp_logs/`（与 `.env` 同级） | 防 agent 自己勾工具、换 server 命令（等于自我提权 + 任意命令执行） |
 
 路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。审计记录 `exec.bash` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
 
-**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content——以后新增工具也必须接同一闸门。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
+**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
 > ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词闸门约束，但无法做到命令级绝对路径拦截。只在你信任的场景开启，并逐条审阅确认。
+
+> ⚠️ MCP 提示：MCP server 是**以你的账户权限运行的外部进程**——工作区限制、禁区目录、skills 只读对它都不适用（它想读 `.env` 也能读）。本项目能做的是：只注册你勾选的工具、每次调用要你点头、结果一律当不可信数据、配置与日志对 agent 不可写。**只连你信任的 server**。
 
 ## 6. 文件与产物（「对话」tab 输入框上方）
 
@@ -163,7 +167,7 @@
 
 ## 9. 任务与后台（「任务」tab，BETA）
 
-顶部三个按钮：**刷新** / **长期记忆** / **清理缓存**；下方是任务卡片列表（时间、`[AGENT]` 或 `[JOB]` 类型标签、状态、提示词、结果预览），进行中的任务可**取消**，已结束的可**删除**。
+顶部三个按钮：**刷新** / **长期记忆** / **清理缓存**；下方是任务卡片列表（时间、`[AGENT]` 或 `[JOB]` 类型标签、状态、提示词、结果预览），进行中的任务可**取消**，已结束的可**删除**。开启 MCP 后，列表最上方会多出 **MCP server 进程卡片**（名称、状态、pid、运行时长、调用次数、工具数），可随时**启动 / 终止 / 重启**或打开日志——与后台任务同一套进程组级 kill。
 
 - **两类后台任务**（都由 agent 发起，立即返回 run_id，不阻塞对话）：
   - **`spawn_child`（后台子代理）**：走模型推理，用独立消息上下文，适合需要判断/探索的长任务或多步工具调用。
@@ -193,7 +197,7 @@
 
 基于 LangChain 组件构建：
 
-- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。BETA 另注册 `spawn_child` / `spawn_job` / `ask_user` / `save_memory`：把需判断的长任务派给后台子代理、把确定性慢命令丢后台纯执行、遇分叉弹卡请用户选、把跨会话事实写入长期记忆。`spawn_job` 随「允许执行代码和 Bash」开关启用。
+- `@tool` 定义 14 个常驻工具：`read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式搜索）/ `delete_file` / `read_document`（PDF/Word/PPT/Excel 转文本，分页）/ `write_document`（结构化 JSON → 真 docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate`（安全数学表达式：加减乘除、乘方 `**`/`^`、开方 `sqrt` 等，无需开启执行权限）。另有条件工具：`run_bash` / `run_python`（开启「允许执行代码和 Bash」后注册）、`create_skill`（开启「允许 agent 新建技能」后注册，只能新建不可覆盖）、`web_fetch`（开启「允许 agent 抓取网页」后注册，仅公网、防护见上）。BETA 另注册 `spawn_child` / `spawn_job` / `ask_user` / `save_memory`：把需判断的长任务派给后台子代理、把确定性慢命令丢后台纯执行、遇分叉弹卡请用户选、把跨会话事实写入长期记忆。`spawn_job` 随「允许执行代码和 Bash」开关启用。开启「允许 agent 调用 MCP 工具」后，另有 `mcp_<server>_<tool>` 形式的工具（只含你勾选过的，见「MCP 工具接口」）。
 
 **后台任务与编排（BETA）**：两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时由 agent 自填（1-3600s），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态持久化在 `data/task_runs/`，只在开始/结束/取消三个点写盘。审计新增 `task.start/finish/fail/cancel/decision` 与 `exec.bash/exec.python`（带 run_id 字段，hash 链覆盖）。
 
@@ -275,7 +279,7 @@
 
 ## ask_cloud 安全闸门（默认唯一 egress）
 
-> 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见第 5 节）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，只能靠逐条确认 + 关键词闸门约束，无法做命令级拦截）。
+> 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见第 5 节）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，只能靠逐条确认 + 关键词闸门约束，无法做命令级拦截）。开启 MCP（`HARNESS_ALLOW_MCP=1`）后还会多出第三条：MCP server 进程以你的账户权限运行，可自行联网与读写。
 
 1. `len(query) >= 20` → 拒绝（无法传入长密钥或整段文件）
 2. 敏感模式：私钥头 / `sk-` / `api_key=` / 疑似 base64 块 → 拒绝
@@ -283,6 +287,48 @@
 4. 随机 nonce 包裹：`[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"
 5. 审计只记哈希与长度，不记正文
 6. **无调用次数限制**；相同 query 使用缓存以节省 token
+
+## MCP 工具接口（BETA，默认关）
+
+通用 MCP（Model Context Protocol）接口：让 agent 调用**本地 stdio MCP server** 提供的工具。总开关 `HARNESS_ALLOW_MCP` 默认 `0`，在「设置」tab 勾选后生效；开关旁有「MCP 工具管理」按钮。
+
+**配置**：与 `.env` 同级的 `mcp.json`（权限 0600，**agent 不可读写**，同属禁区）。格式：
+
+```json
+{
+  "version": 1,
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/Documents"],
+      "env": {},
+      "cwd": "",
+      "enabled": true,
+      "allowed_tools": { "read_file": true }
+    }
+  }
+}
+```
+
+- `enabled`：MCP 总开关打开时是否自动启动这个 server。
+- `allowed_tools`：**只有这里为 `true` 的工具才会注册给 agent**。server 新发现的工具默认不在表里（默认不勾），必须在管理窗里手动勾，勾选即写回 `mcp.json`。**没有数量上限**，界面只把"已勾 N 个"作为信息展示，不做任何拦截。
+- `tools_cache`：程序自动维护的工具清单缓存（name / description / inputSchema），server 没运行时也能在管理窗里看到并勾选。
+
+**运行方式**：每个 server 一个子进程（`start_new_session=True`，独立进程组），stdio 上跑 JSON-RPC 2.0（一行一条消息）；握手 `initialize` → `notifications/initialized` → `tools/list`（支持翻页）→ `tools/call`。工具的 `inputSchema` **原样交给模型**（不转换、不裁剪），因此 server 的入参契约不会被改坏。只支持本地 stdio server；远程（HTTP / SSE）暂不支持。
+
+**治理链**（与 `run_bash` / `web_fetch` 同一套）：
+
+1. 关键词闸门先过入参，命中直接拒绝、不进确认流
+2. **每次调用都要 GUI 确认**（无确认通道的 CLI 一律拒绝，绝不静默调用）
+3. 结果包进 `[MCP_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块，块内指令一律不执行
+4. 工具对模型暴露名为 `mcp_<server>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
+5. 审计 `mcp.start` / `mcp.stop` / `mcp.fail` / `mcp.call` / `mcp.killed` / `mcp.error`（入参与结果只记长度 + SHA256，不记正文）
+
+**进程控制**：与后台任务完全一致——终止 = 对整个进程组 SIGKILL（不按进程名匹配、不误伤其它进程）；**终止后不自动重启**，agent 再调用会拿到明确的 `[MCP_SERVER_KILLED]` 错误，需要你在「任务」tab 手动重启。关闭 MCP 总开关或退出应用时杀掉所有 server 进程组。server 的 stderr 写到 `mcp_logs/<server>.log`（同样对 agent 不可读）。
+
+**依赖**：零新增依赖——客户端是自带的极简 stdio 实现（`mcp_client.py` / `mcp_manager.py`），不引入官方 `mcp` SDK（它会拖进 starlette / uvicorn / pyjwt 等一串服务端依赖，且进程 pid 藏在 anyio task group 里不好强杀）。server 自己需要它的运行时：`npx` 要 Node、`uvx` 要 uv，找不到可执行文件时给出明确报错。打包成 app 从 Finder 启动时 PATH 很短，程序会自动补一次登录 shell 的 PATH + 常见 bin 目录。
+
+**局限**：MCP server 以你的账户权限运行，工作区限制、禁区目录、skills 只读对它**都不适用**。本项目不假装能约束它，只保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到。
 
 ## 内置 skill（13 个，随 harness 分发）
 
