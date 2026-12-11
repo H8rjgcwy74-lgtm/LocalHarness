@@ -254,7 +254,7 @@ Small models often do not know the current date and struggle with relative expre
 The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash chain** (`seq`/`ts`/`prev_hash`/`hash`, verifiable via `verify()`), and "clear session" only archives the old file into `data/audit/session_trash/`. **Compaction never touches the record**:
 
 - **Send-side compaction**: `ContextCompactionMiddleware` folds older messages only in the **outgoing request** (`request.override(messages=…)`) → `self.history`, the session jsonl and the graph state are all untouched
-- **Trigger**: estimated tokens (zero dependency: CJK at 1.0, everything else at 1/3.5, ×1.15 safety factor) above `context window × trigger ratio`; defaults are window 16384, ratio 0.75, 8 most recent messages kept verbatim
+- **Trigger**: estimated tokens (zero dependency: CJK at 1.0, everything else at 1/3.5, ×1.15 safety factor) above `context window × trigger ratio`; defaults are window 16384, ratio 0.75, 8 most recent messages kept verbatim. `HARNESS_CONTEXT_WINDOW` is a **fold-threshold reference, not the model's real context limit** — set it to your model's actual window; too small only makes folding happen earlier, it does not cap what the model can receive
 - **Tool-call groups are kept or dropped together**: an AI message with `tool_calls` and its ToolMessages must survive or fold as one unit, otherwise the provider errors on a missing `tool_call_id`
 - **No gain, no fold**: if folding short messages would make the request bigger, the original is sent unchanged (`reason=no_gain`)
 - **The folded block is marked lossy** and carries the exact `seq` range, telling the agent to read the original back instead of guessing
@@ -272,7 +272,9 @@ The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash
 | Audit | `history.search` / `history.read` / `history.blocked` record only seq range, counts, lengths and hashes — **never the text** |
 | Switchable | `HARNESS_HISTORY_TOOLS=0` registers neither tool |
 
-Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar shows "Context 12.3k / 16k · 57 folded".
+Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after folding** (not the raw history size), e.g. "Context 18% · 2.9k/16k · 30 folded"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
+
+`read_file` is text-only: binary files (images / PDF / zip / Office, detected by NUL bytes or invalid UTF-8) are rejected, so byte streams cannot be decoded into hundreds of thousands of garbage characters that permanently pollute the session history and inflate context usage. Use `read_document` / `read_spreadsheet` or the image preview for those.
 
 **Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory (no tracked files live under `data/`), so any future `data/` subdirectory is covered automatically; the rule has no leading slash, so it also applies when `LOCAL_HARNESS_HOME` points the data directory somewhere else inside the repo.
 

@@ -1045,8 +1045,22 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 pass   # 全访问模式：workspace 外路径，禁区已由 safe_resolve 拦
             if not p.is_file():
                 return {"ok": False, "error": "not a file"}
+            # 二进制文件（图片/PDF/zip/office 等）不能当文本读：UTF-8 replace 会把
+            # 字节流变成几十万字符的乱码，永久污染会话历史并撑爆上下文估算。
+            # 用字节头探测：含 NUL 或无法 UTF-8 解码 → 拒绝，引导用专用工具。
+            head = p.open("rb").read(4096)
+            if b"\x00" in head:
+                return {"ok": False, "error":
+                        "binary file detected; use read_document / read_spreadsheet "
+                        "or the image preview instead of read_file"}
+            try:
+                head.decode("utf-8")
+            except UnicodeDecodeError:
+                return {"ok": False, "error":
+                        "binary file detected; use read_document / read_spreadsheet "
+                        "or the image preview instead of read_file"}
             return {"ok": True, "path": disp(p),
-                    "content": p.read_text(encoding="utf-8", errors="replace")[:200000]}
+                    "content": p.read_text(encoding="utf-8")[:200000]}
         except Exception as e:
             return {"ok": False, "error": str(e)[:200]}
 
@@ -2383,7 +2397,7 @@ class ContextCompactionMiddleware(AgentMiddleware):
             if before <= budget:
                 self.last_stats = {"applied": False, "before": before, "after": before,
                                    "folded": 0, "kept": len(msgs), "window": self.window,
-                                   "trigger": self.trigger}
+                                   "trigger": self.trigger, "sid": self._sid()}
                 return handler(request)
             # 逐档收紧：先减"保留条数"，再减"每行摘要长度"，直到压进预算；
             # 折不出收益（消息本来就短）就原样发送，绝不把请求做得比原来更大。
@@ -2414,11 +2428,12 @@ class ContextCompactionMiddleware(AgentMiddleware):
                 self.last_stats = {"applied": False, "reason": "no_gain",
                                    "before": before, "after": before, "folded": 0,
                                    "kept": len(msgs), "window": self.window,
-                                   "trigger": self.trigger}
+                                   "trigger": self.trigger, "sid": self._sid()}
                 return handler(request)
             new, stats = best
             stats = dict(stats)
-            stats.update({"window": self.window, "trigger": self.trigger})
+            stats.update({"window": self.window, "trigger": self.trigger,
+                          "sid": self._sid()})
             self.last_stats = stats
             if stats.get("applied"):
                 # 只改当次请求：优先用 override 生成新 request（官方推荐写法），
@@ -2774,6 +2789,58 @@ class Agent:
             return dict(self.compact_mw.last_stats or {})
         except Exception:
             return {}
+
+    def context_usage(self) -> dict:
+        """当前会话的上下文占用，从会话历史直接估算，不依赖是否调用过模型。
+
+        显示的是**实际发给模型的占用**：历史若超预算，先按发送侧的同一套
+        compact_messages 折叠一次，用折叠后的 token 算百分比——否则一条读图
+        ToolMessage（30 万字符）会让占用虚高到 100%，而真正发送时它已被折叠。
+        self.history 在切会话 / 新建 / 清空时都会换成对应会话的消息，占用天然属于
+        当前会话；空会话 → 0%。按 (会话, 消息数, 最后一条) 缓存，避免状态条刷新时
+        反复重算超大历史。
+        """
+        try:
+            window = max(1024, int(self._ctx.get("window", 16384)))
+            trigger = min(0.95, max(0.2, float(self._ctx.get("trigger", 0.75))))
+            keep = max(2, int(self._ctx.get("keep_turns", 8)))
+            msgs = list(self.history or [])
+            sid = self.sessions.active_id() or ""
+            budget = int(window * trigger)
+
+            # 缓存键：会话 + 消息数 + 首尾消息 id（历史只在追加/切换时变化）
+            head_id = str(getattr(msgs[0], "id", "")) if msgs else ""
+            tail_id = str(getattr(msgs[-1], "id", "")) if msgs else ""
+            key = (sid, len(msgs), head_id, tail_id, window, trigger, keep)
+            cached = getattr(self, "_ctx_usage_cache", None)
+            if cached is None:
+                cached = self._ctx_usage_cache = {}
+                self._ctx_usage_cache_key = None
+            if self._ctx_usage_cache_key == key:
+                return dict(cached.get(sid, {}))
+
+            raw = estimate_messages_tokens(msgs)
+            folded = 0
+            used = raw
+            if raw > budget:
+                try:
+                    cand, st = compact_messages(
+                        msgs, keep_recent=keep, system_text="", max_line=200,
+                        seq_getter=self._seq_range)
+                    if st.get("applied"):
+                        used = int(st.get("after", raw))
+                        folded = int(st.get("folded", 0) or 0)
+                except Exception:
+                    pass  # 折叠失败就退回原始估算，不影响显示
+            pct = min(100, round(used / window * 100)) if window else 0
+            result = {"before": raw, "used": used, "window": window, "pct": pct,
+                      "folded": folded, "messages": len(msgs)}
+            cached[sid] = result
+            self._ctx_usage_cache_key = key
+            return dict(result)
+        except Exception:
+            return {"before": 0, "used": 0, "window": 0, "pct": 0,
+                    "folded": 0, "messages": 0}
 
     def apply_context_settings(self, values: dict[str, str] | None = None):
         """设置页改了上下文窗口 / 自动压缩 / 历史回查后热更新。"""

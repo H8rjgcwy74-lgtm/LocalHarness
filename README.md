@@ -254,7 +254,7 @@
 对话记录 `data/sessions/<sid>.jsonl` 是 **append-only + 哈希链**（`seq`/`ts`/`prev_hash`/`hash`，`verify()` 可校验），「清空会话」也只是把旧文件归档到 `data/audit/session_trash/`。**压缩永远不改记录**：
 
 - **发送侧压缩**：`ContextCompactionMiddleware` 在每次模型调用前，只折叠**当次请求**里的旧消息（`request.override(messages=…)`）→ `self.history`、会话 jsonl、graph state 都不动
-- **触发**：估算 token（零依赖：CJK 按 1.0、其余按 1/3.5，×1.15 安全系数）超过 `上下文窗口 × 触发比例` 才压；默认窗口 16384、比例 0.75、保留最近 8 条原文
+- **触发**：估算 token（零依赖：CJK 按 1.0、其余按 1/3.5，×1.15 安全系数）超过 `上下文窗口 × 触发比例` 才压；默认窗口 16384、比例 0.75、保留最近 8 条原文。`HARNESS_CONTEXT_WINDOW` 只是**折叠阈值参考值，不是模型真实上下文上限**，按你模型的实际窗口填（偏小只会让折叠提前，不限制模型能收多少）
 - **工具调用组同留同删**：带 `tool_calls` 的 AI 消息与对应 ToolMessage 必须一起保留或一起折叠，否则 provider 会因 `tool_call_id` 找不到而报错
 - **折不出收益就不折**：短消息折叠后反而更大时原样发送（`reason=no_gain`），绝不把请求做得比原来大
 - **折叠块标明有损**并给出精确 `seq` 区间，提示 agent 用历史工具回查原文，而不是凭摘要猜
@@ -272,7 +272,9 @@
 | 审计 | `history.search` / `history.read` / `history.blocked` 只记 seq 区间、条数、长度与哈希，**不记正文** |
 | 可关闭 | `HARNESS_HISTORY_TOOLS=0` 完全不注册这两个工具 |
 
-设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条显示「上下文 12.3k / 16k · 已折叠 57 条」。
+设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条按**当前会话**的历史估算占用，显示的是**折叠后实际会发送的 token**（不是历史原始大小），形如「上下文 18% · 2.9k/16k · 已折叠 30 条」；百分比 ≥90% 变警示色。空会话显示 0%。切换 / 新建 / 清空会话后自动刷新。
+
+`read_file` 只读文本：遇到二进制文件（图片 / PDF / zip / Office 等，字节头含 NUL 或无法 UTF-8 解码）会直接拒绝，避免把字节流解码成几十万字符的乱码、永久污染会话历史并虚高上下文占用；读这类文件请用 `read_document` / `read_spreadsheet` 或图片预览。
 
 **记忆 / 会话 / 审计永不入 git**：`.gitignore` 忽略整个 `data/`（仓库里没有任何被跟踪的 `data/` 文件），以后新增 `data/` 子目录自动受保护；规则不含前导斜杠，用 `LOCAL_HARNESS_HOME` 把数据目录指到仓库内别处时同样生效。
 

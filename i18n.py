@@ -249,6 +249,9 @@ TEXT: dict[str, dict[str, str]] = {
 
     # ---- 设置 tab ----
     "settings.title": {"zh": "模型设置", "en": "Model settings"},
+    "settings.sub.model": {"zh": "模型", "en": "Model"},
+    "settings.sub.perm": {"zh": "权限与关键词", "en": "Permissions & keywords"},
+    "settings.sub.context": {"zh": "上下文", "en": "Context"},
     "section.local": {"zh": "本地模型", "en": "Local model"},
     "section.cloud": {"zh": "云模型（仅用于搜索功能）",
                       "en": "Cloud model (search only)"},
@@ -283,6 +286,7 @@ TEXT: dict[str, dict[str, str]] = {
     "confirm.history": {"zh": "⚠ 允许 agent {label}？  {preview}",
                         "en": "⚠ Allow the agent to {label}?  {preview}"},
     "ctx.status": {"zh": "上下文", "en": "Context"},
+    "ctx.usage": {"zh": "上下文 {pct}%", "en": "Context {pct}%"},
     "ctx.folded": {"zh": "已折叠 {n} 条", "en": "{n} folded"},
     "ctx.idle": {"zh": "上下文 —", "en": "Context —"},
     "field.timeout": {"zh": "Timeout（秒）", "en": "Timeout (s)"},
