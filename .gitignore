@@ -2,6 +2,12 @@
 .env
 *.env
 
+# MCP 配置与日志（正常位于用户数据目录，不在仓库内；其中 server 的 env 可能含密钥，
+# 用 LOCAL_HARNESS_HOME 指到仓库内时也绝不入库）
+mcp.json
+mcp.json.tmp
+mcp_logs/
+
 # 用户私有数据：agent 自由读写区、上传文件、产物 —— 绝不入库
 data/workspace/
 

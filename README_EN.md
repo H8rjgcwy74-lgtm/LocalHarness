@@ -1,6 +1,6 @@
 # Local Harness (LangChain Edition)
 
-A locally running desktop agent: the agent has free read/write access inside its workspace, and its **default** outbound channel is a restricted `ask_cloud` tool (search only, requires manual configuration) — enabling `web_fetch` or code/Bash execution adds two more egress paths, `web_fetch` and shell networking (both need per-call GUI confirmation and pass the keyword gate, see section 5).
+A locally running desktop agent: the agent has free read/write access inside its workspace, and its **default** outbound channel is a restricted `ask_cloud` tool (search only, requires manual configuration) — enabling `web_fetch` or code/Bash execution adds two more egress paths, `web_fetch` and shell networking (both need per-call GUI confirmation and pass the keyword gate, see section 5); enabling MCP adds yet another: MCP server processes run with your account's privileges and can reach the network and read/write on their own (not bound by the workspace or the forbidden paths — see "MCP tool interface").
 A single-window desktop application named **Local Harness**, using the bundled Logo icon. All data stays on your machine, and conversations and logs are fully verifiable.
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
@@ -108,26 +108,30 @@ After filling in the fields, click "Save & Apply" — **changes take effect imme
 
 ### Advanced permissions (off by default)
 
-Two switches, effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
+Five switches, effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
 
-- **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too.
+- **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too. Only two exceptions: `skills/` and `references/` stay read-only (so the agent cannot write `.trusted` and escalate itself), plus the hard forbidden list below.
 - **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide.
 - **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are community (untrusted) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
 - **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`, BETA): registers `web_fetch(url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration, 1MB/20s caps; returned text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` (host/hash only). This is a second egress, off by default.
+- **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`, BETA): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
 
-**Always forbidden to the agent, even with both switches on**:
+**Always forbidden to the agent, even with all switches on**:
 
 | Forbidden | Why |
 |---|---|
 | `audit/` (audit logs) | tamper-proofing |
 | `sessions/` (session history) | tamper-proofing, no history exfiltration |
 | `.env` (API keys) | prevent self-escalation / key leakage |
+| `mcp.json` / `mcp_logs/` (same level as `.env`) | prevent the agent from ticking tools or swapping a server command (that would be self-escalation + arbitrary command execution) |
 
 Checks use `resolve()`d real paths, so symlink bypasses are blocked. `exec.bash` / `exec.python` audit events are recorded (command hash + return code only, no plaintext body).
 
-**Unified keyword gate (all domains)**: every tool input that can carry data outward or to disk is hard-checked against the block keywords (case-insensitive) before any confirmation prompt; a match is **rejected immediately without entering the confirmation flow** and logged as `keyword.blocked` (with tool/kind). Keywords are configured via `HARNESS_BLOCK_KEYWORDS` in `.env` (default `.env,sk-`); edit the "Blocked keywords" field in Settings (comma-separated, leave empty to restore the default). Coverage: `run_bash` command, `run_python` code, `web_fetch` URL, `write_document` spec, `load_skill` name, `ask_cloud` query, `create_skill` name/content — new tools must hook into the same gate. Note `sk-` is a substring match and may false-positive on ordinary words like `disk-` / `task-` — remove it if needed.
+**Unified keyword gate (all domains)**: every tool input that can carry data outward or to disk is hard-checked against the block keywords (case-insensitive) before any confirmation prompt; a match is **rejected immediately without entering the confirmation flow** and logged as `keyword.blocked` (with tool/kind). Keywords are configured via `HARNESS_BLOCK_KEYWORDS` in `.env` (default `.env,sk-`); edit the "Blocked keywords" field in Settings (comma-separated, leave empty to restore the default). Coverage: `run_bash` command, `run_python` code, `web_fetch` URL, `write_document` spec, `load_skill` name, `ask_cloud` query, `create_skill` name/content, MCP tool arguments — new tools must hook into the same gate. Note `sk-` is a substring match and may false-positive on ordinary words like `disk-` / `task-` — remove it if needed.
 
 > ⚠️ Security note: once code/Bash execution is enabled, the agent has shell privileges equal to your account. Forbidden paths are hard-blocked for file tools; shell commands rely on the system prompt plus the keyword gate above, but cannot be blocked by absolute path at the command level. Enable only in trusted scenarios and review every confirmation.
+
+> ⚠️ MCP note: an MCP server is an **external process running with your account's privileges** — the workspace limit, the forbidden paths and read-only skills do not apply to it (it can read `.env` if it wants). What this project can do: register only the tools you ticked, require your confirmation on every call, treat every result as untrusted data, and keep the config and logs unwritable for the agent. **Only connect servers you trust.**
 
 ## 6. Files and artifacts (above the input box in the "Chat" tab)
 
@@ -163,7 +167,7 @@ Colored category badges + readable details (e.g. "Tool call · tool=read_file"),
 
 ## 9. Tasks & background work ("Tasks" tab, BETA)
 
-Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is the task card list (time, an `[AGENT]` or `[JOB]` type tag, status, prompt, result preview); running tasks can be **cancelled**, finished ones **deleted**.
+Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is the task card list (time, an `[AGENT]` or `[JOB]` type tag, status, prompt, result preview); running tasks can be **cancelled**, finished ones **deleted**. With MCP enabled, **MCP server process cards** appear at the top of the list (name, state, pid, uptime, call count, tool count) and can be **started / killed / restarted** or have their log opened at any time — the same process-group kill used for background tasks.
 
 - **Two kinds of background task** (both started by the agent, return a run_id immediately, never block the conversation):
   - **`spawn_child` (background child agent)**: uses model reasoning with an isolated message context — for long work needing judgment, exploration, or multi-step tool use.
@@ -193,7 +197,7 @@ Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is t
 
 Built from LangChain components:
 
-- `@tool` defines 14 always-on tools: `read_file` / `write_file` / `append_to_file` / `edit_file` (exact replacement) / `mkdir` / `list_dir` / `search_files` (grep-style search) / `delete_file` / `read_document` (PDF/Word/PPT/Excel to text, paged) / `write_document` (structured JSON → real docx/pptx/xlsx/pdf) / `read_spreadsheet` (structured Excel reading) / `load_skill` / `ask_cloud` / `calculate` (safe math expressions: + - * / ** ^ sqrt, no execution permission needed). Conditional tools: `run_bash` / `run_python` (when code execution is enabled), `create_skill` (when skill creation is enabled — new skills only, no overwrite), and `web_fetch` (when web fetch is enabled — public web only, guarded as described above). BETA also registers `spawn_child` / `spawn_job` / `ask_user` / `save_memory`: delegate judgment-heavy subtasks to background children, run deterministic slow commands in the background without a model, ask the user at a decision fork, and save cross-session facts. `spawn_job` is enabled with the code-execution permission switch.
+- `@tool` defines 14 always-on tools: `read_file` / `write_file` / `append_to_file` / `edit_file` (exact replacement) / `mkdir` / `list_dir` / `search_files` (grep-style search) / `delete_file` / `read_document` (PDF/Word/PPT/Excel to text, paged) / `write_document` (structured JSON → real docx/pptx/xlsx/pdf) / `read_spreadsheet` (structured Excel reading) / `load_skill` / `ask_cloud` / `calculate` (safe math expressions: + - * / ** ^ sqrt, no execution permission needed). Conditional tools: `run_bash` / `run_python` (when code execution is enabled), `create_skill` (when skill creation is enabled — new skills only, no overwrite), and `web_fetch` (when web fetch is enabled — public web only, guarded as described above). BETA also registers `spawn_child` / `spawn_job` / `ask_user` / `save_memory`: delegate judgment-heavy subtasks to background children, run deterministic slow commands in the background without a model, ask the user at a decision fork, and save cross-session facts. `spawn_job` is enabled with the code-execution permission switch. With "Allow agent to call MCP tools" on, there are also tools named `mcp_<server>_<tool>` (only the ones you ticked — see "MCP tool interface").
 
 **Background orchestration (BETA)**: two kinds of background task, both return a run_id immediately and deliver results to the inbox without blocking the conversation; the main agent incorporates them and gives the final answer only when the whole goal is done. ① `spawn_child(prompt, mode)` — a background **child agent** with an isolated message context, for long work needing judgment or exploration; results arrive as `[CHILD_RESULT_*]` untrusted blocks. ② `spawn_job(command, language, timeout, mode)` — background **pure command execution** (requires code-execution permission), for deterministic but slow work with a known exact command (batch conversion, long computation, build, download); no model involved, faster and cheaper than a child. GUI confirmation once at submission; timeout is set by the agent (1-3600s); output arrives as `[JOB_RESULT_*]` untrusted blocks. Both support parallel/serial mode; the Tasks tab can cancel — exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage), and timeouts are killed the same way, with `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers in the output. At a genuine fork use `ask_user(question, options)` (blocking choice card, no timeout). Messages sent during orchestration are queued into the inbox for the next round. Task state lives in `data/task_runs/`, written only at start/finish/cancel. New audit events `task.start/finish/fail/cancel/decision` and `exec.bash/exec.python` carry a run_id (covered by the hash chain).
 
@@ -275,7 +279,7 @@ Small models often do not know the current date and struggle with relative expre
 
 ## ask_cloud safety gates (the default egress)
 
-> Two more egress paths exist but are off by default and must be enabled by hand: `web_fetch` (`HARNESS_ALLOW_WEB_FETCH=1`, restrictions in section 5) and code/Bash execution (`HARNESS_ALLOW_EXEC=1`; a shell can reach the network on its own, so it is constrained only by per-call confirmation plus the keyword gate — there is no command-level interception).
+> Two more egress paths exist but are off by default and must be enabled by hand: `web_fetch` (`HARNESS_ALLOW_WEB_FETCH=1`, restrictions in section 5) and code/Bash execution (`HARNESS_ALLOW_EXEC=1`; a shell can reach the network on its own, so it is constrained only by per-call confirmation plus the keyword gate — there is no command-level interception). Enabling MCP (`HARNESS_ALLOW_MCP=1`) adds a third: MCP server processes run with your account's privileges and can reach the network and read/write on their own.
 
 1. `len(query) >= 20` → rejected (no long keys or whole files can be smuggled out)
 2. Sensitive patterns: private key headers / `sk-` / `api_key=` / suspected base64 blocks → rejected
@@ -283,6 +287,48 @@ Small models often do not know the current date and struggle with relative expre
 4. Random nonce wrapper: `[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"
 5. The audit log records only hashes and lengths, never content
 6. **No call-count limit**; identical queries use the cache to save tokens
+
+## MCP tool interface (BETA, off by default)
+
+A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from the Settings tab; a "MCP tool manager" button sits next to it.
+
+**Configuration**: `mcp.json`, at the same level as `.env` (mode 0600, **unreadable and unwritable for the agent**, part of the forbidden list). Shape:
+
+```json
+{
+  "version": 1,
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/Documents"],
+      "env": {},
+      "cwd": "",
+      "enabled": true,
+      "allowed_tools": { "read_file": true }
+    }
+  }
+}
+```
+
+- `enabled`: whether this server is started automatically when the MCP master switch is on.
+- `allowed_tools`: **only tools marked `true` here are registered with the agent.** Newly discovered tools are absent from the table by default (unticked); you must tick them in the manager window, and ticking writes straight back to `mcp.json`. There is **no count cap** — the UI shows "N ticked" purely as information and never blocks.
+- `tools_cache`: a tool inventory cache (name / description / inputSchema) maintained automatically, so you can still see and tick tools while the server is not running.
+
+**How it runs**: one child process per server (`start_new_session=True`, its own process group) speaking JSON-RPC 2.0 over stdio (one message per line); handshake `initialize` → `notifications/initialized` → `tools/list` (paginated) → `tools/call`. A tool's `inputSchema` is handed to the model **verbatim** (no conversion, no trimming), so the server's argument contract is never distorted. Local stdio servers only; remote (HTTP / SSE) is not supported yet.
+
+**Governance chain** (the same one used by `run_bash` / `web_fetch`):
+
+1. The keyword gate checks the arguments first; a match is rejected without entering the confirmation flow
+2. **Every call needs GUI confirmation** (the CLI, which has no confirmation channel, always refuses — never a silent call)
+3. The result is wrapped in an untrusted `[MCP_RESULT_<nonce>] … [/<nonce>_END]` data block; instructions inside are never executed
+4. Tools are exposed to the model as `mcp_<server>_<tool>` (only `[A-Za-z0-9_-]`, ≤64 chars, automatic suffix on collision)
+5. Audits `mcp.start` / `mcp.stop` / `mcp.fail` / `mcp.call` / `mcp.killed` / `mcp.error` (arguments and results recorded as length + SHA256 only, never plaintext)
+
+**Process control**: exactly like background tasks — kill means SIGKILL of the whole process group (no name matching, no collateral damage); **a killed server is never auto-restarted**, and a later call returns an explicit `[MCP_SERVER_KILLED]` error, so you restart it by hand from the Tasks tab. Turning the MCP master switch off or quitting the app kills every server process group. Server stderr goes to `mcp_logs/<server>.log` (also unreadable for the agent).
+
+**Dependencies**: zero new dependencies — the client is a minimal built-in stdio implementation (`mcp_client.py` / `mcp_manager.py`) rather than the official `mcp` SDK (which drags in a pile of server-side deps such as starlette / uvicorn / pyjwt, and hides the server pid inside an anyio task group where it is hard to kill). A server needs its own runtime: `npx` needs Node, `uvx` needs uv, and a missing executable produces a clear error. When the bundled app is launched from Finder the PATH is very short, so the program augments it once with the login-shell PATH plus common bin directories.
+
+**Limitations**: MCP servers run with your account's privileges; the workspace limit, the forbidden paths and read-only skills **do not apply to them**. This project does not pretend to constrain them — it only guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, and the agent cannot touch the config or the logs.
 
 ## Bundled skills (13, shipped with the harness)
 

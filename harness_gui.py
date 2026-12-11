@@ -404,6 +404,7 @@ class HarnessGUI:
         self._pending_action = None
         self._toast_seq = 0
         self.current_tab = "chat"
+        self._mcp_dirty = False   # 回复期间改过 MCP 勾选 → 回复结束后再重建工具
         # 语言：从 .env / 环境载入（在任何 t() 调用之前）
         i18n.load_from_env(self.env_path)
 
@@ -875,6 +876,43 @@ class HarnessGUI:
             return
         for w in list(self.task_list.winfo_children()):
             w.destroy()
+        # ---- MCP server 进程卡片（和后台任务一样可以随时终止/重启）----
+        mgr = getattr(self.agent, "mcp", None)
+        mcp_states = mgr.status_all() if mgr is not None else []
+        if mgr is not None:
+            tk.Label(self.task_list, text=t("mcp.section"), bg=BG, fg=HEADING_FG,
+                     font=("PingFang SC", 11, "bold")).pack(anchor="w", pady=(0, 4))
+            for st in mcp_states:
+                card = tk.Frame(self.task_list, bg=CARD, padx=12, pady=8)
+                card.pack(fill="x", pady=(0, 8), padx=2)
+                st_txt = t(f"mcp.st.{st.get('state', 'stopped')}")
+                head = f"{st['name']}  [{st_txt}]  {st.get('command_line', '')[:70]}"
+                ttk.Label(card, text=head, style="Field.TLabel", wraplength=760,
+                          justify="left").pack(anchor="w")
+                ttk.Label(card, text=t("mcp.info", pid=st.get("pid") or "-",
+                                       uptime=st.get("uptime", 0),
+                                       calls=st.get("calls", 0),
+                                       tools=len(st.get("tool_defs") or [])),
+                          style="Field.TLabel", wraplength=760,
+                          justify="left").pack(anchor="w", pady=(2, 0))
+                if st.get("last_error"):
+                    ttk.Label(card, text=str(st["last_error"])[:200], style="Field.TLabel",
+                              wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
+                btns = tk.Frame(card, bg=CARD)
+                btns.pack(anchor="w", pady=(6, 0))
+                running = st.get("state") in ("ready", "starting")
+                first = t("mcp.stop") if running else t("mcp.start")
+                first_action = "stop" if running else "start"
+                self._btn(btns, first,
+                          lambda a=first_action, n=st["name"]: self._mcp_bg(a, n),
+                          parent_bg=CARD, radius=8, padx=8).pack(side="left", padx=(0, 6))
+                self._btn(btns, t("mcp.restart"),
+                          lambda n=st["name"]: self._mcp_bg("restart", n),
+                          parent_bg=CARD, radius=8, padx=8).pack(side="left", padx=(0, 6))
+                if st.get("log_path"):
+                    self._btn(btns, t("mcp.log"),
+                              lambda p=st["log_path"]: _open_path(Path(p)),
+                              parent_bg=CARD, radius=8, padx=8).pack(side="left")
         runs = runner.list_runs(limit=50)
         status_i18n = {"pending": "task.st.pending", "running": "task.st.running",
                        "succeeded": "task.st.ok", "failed": "task.st.fail",
@@ -904,8 +942,27 @@ class HarnessGUI:
                                                self._refresh_tasks()),
                       parent_bg=CARD, radius=8, padx=8).pack(side="left")
         active = sum(1 for r in runs if r.get("status") in ("pending", "running"))
-        self.task_count_lbl.configure(text=t("task.summary").format(
-            total=len(runs), active=active))
+        summary = t("task.summary").format(total=len(runs), active=active)
+        if mgr is not None:
+            summary += "  ｜  " + t("mcp.summary").format(
+                total=len(mcp_states),
+                active=sum(1 for s in mcp_states
+                           if s.get("state") in ("ready", "starting")))
+        self.task_count_lbl.configure(text=summary)
+
+    def _mcp_bg(self, action: str, name: str):
+        """任务页的 MCP 按钮：起停可能阻塞几秒，放后台线程，完成后刷新界面。"""
+        def worker():
+            try:
+                self._mcp_action(action, name)
+            except Exception as e:
+                self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+            try:
+                self.root.after(0, self._after_mcp_change)
+                self.root.after(0, self._refresh_tasks)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_chat_tab(self, tab: tk.Frame):
         card = tk.Frame(tab, bg=CARD)
@@ -1264,6 +1321,17 @@ class HarnessGUI:
         self.setting_vars["HARNESS_ALLOW_WEB_FETCH"] = var
         ttk.Checkbutton(web_row, text=t("perm.allow_web_fetch"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
+        # MCP 总开关 + 管理入口（BETA）：勾选只决定"是否启用"，具体放行哪些工具在管理窗里勾
+        mcp_row = tk.Frame(lower, bg=CARD)
+        mcp_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_ALLOW_MCP", config_store.DEFAULTS["HARNESS_ALLOW_MCP"]))
+        self.setting_vars["HARNESS_ALLOW_MCP"] = var
+        ttk.Checkbutton(mcp_row, text=t("perm.allow_mcp"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
         # 拦截关键词单独一行
         kw_row = tk.Frame(lower, bg=CARD)
         kw_row.grid(row=rB[0], column=0, columnspan=2, sticky="ew", padx=18, pady=3)
@@ -1390,9 +1458,11 @@ class HarnessGUI:
         """GUI 线程：显示"允许执行？"确认条，event 由后台线程等待。"""
         self._exec_confirm_event = event
         self._exec_confirm_result = False
-        label = "Bash" if kind == "bash" else "Python"
+        # kind 决定文案：bash / python / memory / mcp（以前只有 bash/python，其余全被显示成 Python）
+        label = t(f"confirm.kind.{kind}") if kind in (
+            "bash", "python", "memory", "mcp") else kind
         preview = str(detail).replace("\n", " ")[:180]
-        self.confirm_lbl.configure(text=f"⚠ 允许 agent 执行 {label}？  {preview}")
+        self.confirm_lbl.configure(text=t("confirm.exec", label=label, preview=preview))
         self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
     def _request_exec_confirm(self, kind: str, detail: str) -> bool:
@@ -2639,6 +2709,7 @@ class HarnessGUI:
                 config_store.enabled(new, "HARNESS_ALLOW_EXEC"),
                 allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
                 allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
+                allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
         except Exception as e:
             self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
@@ -2646,6 +2717,173 @@ class HarnessGUI:
         self._update_model_status()
         self._render_audit()
         self._toast(t("toast.config_ok", p=path))
+
+    # ---------------- MCP 管理（BETA，默认关） ----------------
+    def _mcp_mgr_for_ui(self):
+        """返回 (manager, live)。live=False = 总开关关着：只能改配置，不能起进程。"""
+        mgr = getattr(self.agent, "mcp", None)
+        if mgr is not None:
+            return mgr, True
+        import mcp_manager
+        return mcp_manager.MCPManager(self.ws, audit=None), False
+
+    def _mcp_action(self, action: str, name: str):
+        mgr = getattr(self.agent, "mcp", None)
+        if mgr is None:
+            return
+        if action == "start":
+            mgr.start(name)
+        elif action == "stop":
+            mgr.stop(name, reason="user")
+        elif action == "restart":
+            mgr.restart(name)
+        elif action == "refresh":
+            mgr.refresh_tools(name)
+
+    def _after_mcp_change(self):
+        """MCP 配置/状态变了 → 重建 agent 工具列表（不重启任何 server 进程）。
+        agent 正在回复时不动 graph，记个脏标记等回复结束再重建。"""
+        if self.busy:
+            self._mcp_dirty = True
+            self._toast(t("busy"), error=True)
+            return
+        try:
+            self.agent.refresh_tools()
+            self._mcp_dirty = False
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+
+    def _open_mcp_window(self):
+        win = tk.Toplevel(self.root)
+        win.title(t("mcp.title"))
+        win.geometry("940x640")
+        win.transient(self.root)
+        tk.Label(win, text=t("mcp.warn"), anchor="w", justify="left", wraplength=900,
+                 fg=WARN_FG, font=("PingFang SC", 10)).pack(fill="x", padx=16, pady=(14, 6))
+        import mcp_manager as _mm
+        tk.Label(win, text=t("mcp.path_hint", p=str(_mm.config_path())), anchor="w",
+                 fg=MUTED, font=("PingFang SC", 9)).pack(fill="x", padx=16, pady=(0, 8))
+        wrap = tk.Frame(win, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=16, pady=4)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        body = tk.Frame(canvas, bg=BG)
+        body.bind("<Configure>",
+                  lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def run_bg(fn):
+            """起停 server 会阻塞几秒，别卡住界面。"""
+            def worker():
+                try:
+                    fn()
+                except Exception as e:
+                    self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+                try:
+                    self.root.after(0, self._after_mcp_change)
+                    win.after(0, render)
+                except Exception:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
+
+        def render():
+            for w in list(body.winfo_children()):
+                w.destroy()
+            mgr, live = self._mcp_mgr_for_ui()
+            if not live:
+                tk.Label(body, text=t("mcp.off"), bg=BG, fg=MUTED, anchor="w",
+                         justify="left", wraplength=880,
+                         font=("PingFang SC", 10)).pack(fill="x", pady=(0, 8))
+            states = mgr.status_all()
+            if not states:
+                tk.Label(body, text=t("mcp.none"), bg=BG, fg=MUTED, anchor="w",
+                         wraplength=880, font=("PingFang SC", 10)).pack(fill="x")
+                return
+            for st in states:
+                name = st["name"]
+                card = tk.Frame(body, bg=CARD, padx=12, pady=8)
+                card.pack(fill="x", pady=(0, 8))
+                head = tk.Frame(card, bg=CARD)
+                head.pack(fill="x")
+                en = tk.BooleanVar(value=bool(st.get("enabled")))
+
+                def _toggle(n=name, var=en):
+                    m2, _ = self._mcp_mgr_for_ui()
+                    m2.set_server_enabled(n, bool(var.get()))
+                    self._after_mcp_change()
+                    render()
+
+                ttk.Checkbutton(head, text=t("mcp.enabled"), variable=en,
+                                command=_toggle).pack(side="left")
+                st_txt = t(f"mcp.st.{st.get('state', 'stopped')}")
+                tk.Label(head, text=f"{name}   [{st_txt}]", bg=CARD, fg=HEADING_FG,
+                         font=("PingFang SC", 11, "bold")).pack(side="left", padx=(10, 0))
+                tk.Label(card, text=st.get("command_line", ""), bg=CARD, fg=MUTED,
+                         anchor="w", wraplength=860, justify="left",
+                         font=("PingFang SC", 9)).pack(fill="x", pady=(2, 0))
+                tk.Label(card, text=t("mcp.info", pid=st.get("pid") or "-",
+                                      uptime=st.get("uptime", 0),
+                                      calls=st.get("calls", 0),
+                                      tools=len(st.get("tool_defs") or [])),
+                         bg=CARD, fg=MUTED, anchor="w",
+                         font=("PingFang SC", 9)).pack(fill="x")
+                if st.get("last_error"):
+                    tk.Label(card, text=str(st["last_error"])[:300], bg=CARD, fg=WARN_FG,
+                             anchor="w", wraplength=860, justify="left",
+                             font=("PingFang SC", 9)).pack(fill="x", pady=(2, 0))
+                btns = tk.Frame(card, bg=CARD)
+                btns.pack(anchor="w", pady=(6, 0))
+                if live:
+                    for label_key, action in (("mcp.start", "start"),
+                                              ("mcp.stop", "stop"),
+                                              ("mcp.restart", "restart"),
+                                              ("mcp.refresh", "refresh")):
+                        self._btn(btns, t(label_key),
+                                  lambda a=action, n=name: run_bg(
+                                      lambda: self._mcp_action(a, n)),
+                                  parent_bg=CARD, radius=8, padx=10,
+                                  pady=4).pack(side="left", padx=(0, 6))
+                if st.get("log_path"):
+                    self._btn(btns, t("mcp.log"),
+                              lambda p=st["log_path"]: _open_path(Path(p)),
+                              parent_bg=CARD, radius=8, padx=10,
+                              pady=4).pack(side="left")
+                tk.Label(card, text=t("mcp.tools"), bg=CARD, fg=MUTED, anchor="w",
+                         font=("PingFang SC", 9)).pack(fill="x", pady=(8, 2))
+                tdefs = st.get("tool_defs") or []
+                allowed = st.get("allowed_tools") or {}
+                if not tdefs:
+                    tk.Label(card, text=t("mcp.notools"), bg=CARD, fg=MUTED, anchor="w",
+                             font=("PingFang SC", 9)).pack(fill="x")
+                for td in tdefs:
+                    tname = str(td.get("name"))
+                    v = tk.BooleanVar(value=bool(allowed.get(tname)))
+
+                    def _tick(n=name, tn=tname, var=v):
+                        m2, _ = self._mcp_mgr_for_ui()
+                        m2.set_tool_enabled(n, tn, bool(var.get()))
+                        self._after_mcp_change()
+                        render()
+
+                    row = tk.Frame(card, bg=CARD)
+                    row.pack(fill="x")
+                    ttk.Checkbutton(row, text=tname, variable=v,
+                                    command=_tick).pack(side="left")
+                    d = (td.get("description") or "").replace("\n", " ")[:110]
+                    if d:
+                        tk.Label(row, text=d, bg=CARD, fg=MUTED, anchor="w",
+                                 font=("PingFang SC", 9)).pack(side="left", padx=(8, 0))
+                ticked = sum(1 for td in tdefs if allowed.get(str(td.get("name"))))
+                tk.Label(card, text=t("mcp.count", n=ticked), bg=CARD, fg=MUTED,
+                         anchor="w", font=("PingFang SC", 9)).pack(fill="x", pady=(4, 0))
+
+        render()
+        self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")
 
     # ---------------- 输入 / 聊天 ----------------
     def _clear_entry_chip_images(self):
@@ -2798,6 +3036,8 @@ class HarnessGUI:
                     self.send_btn.set_enabled(True)
                     self._refresh_sessions()
                     self._render_audit()
+                    if getattr(self, "_mcp_dirty", False):
+                        self._after_mcp_change()   # 回复期间改过 MCP 勾选 → 现在重建工具
                     if getattr(self, "_current_tab_key", "") == "tasks":
                         self._refresh_tasks()
         except queue.Empty:
@@ -2843,6 +3083,7 @@ def main(splash=None):
     allow_exec = config_store.enabled(vals, "HARNESS_ALLOW_EXEC")
     allow_skill_write = config_store.enabled(vals, "HARNESS_ALLOW_SKILL_WRITE")
     allow_web_fetch = config_store.enabled(vals, "HARNESS_ALLOW_WEB_FETCH")
+    allow_mcp = config_store.enabled(vals, "HARNESS_ALLOW_MCP")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
@@ -2859,6 +3100,7 @@ def main(splash=None):
                   full_access=full_access, allow_exec=allow_exec,
                   allow_skill_write=allow_skill_write,
                   allow_web_fetch=allow_web_fetch,
+                  allow_mcp=allow_mcp,
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
@@ -2873,6 +3115,19 @@ def main(splash=None):
     app = HarnessGUI(root, agent, ws, env_path=args.env)
     app.q = q
     app_holder["app"] = app
+
+    def _on_close():
+        # 退出前杀掉所有 MCP server 进程组 + 收掉后台任务线程池，不留孤儿进程
+        try:
+            agent.shutdown()
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
     root.lift()
     root.attributes("-topmost", True)
     root.after(300, lambda: root.attributes("-topmost", False))

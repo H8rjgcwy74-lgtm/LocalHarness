@@ -39,3 +39,8 @@ pyinstaller-hooks-contrib==2026.11
 # 视频抽帧：自带静态 ffmpeg 二进制（Mac/Linux/Windows wheel 均有），
 # 让大视频也能喂给多模态模型；无需系统安装、无需管理员权限
 imageio-ffmpeg==0.8.2
+
+# MCP 工具接口（mcp_client.py / mcp_manager.py）：**零新增依赖**，故意不引入官方 `mcp` SDK
+# —— 客户端是自带的极简 stdio JSON-RPC 实现；官方 SDK 会拖进 starlette/uvicorn/pyjwt 等
+# 一串服务端依赖，且 server 进程 pid 藏在 anyio task group 里，无法按进程组强杀。
+# MCP server 自己需要它的运行时（npx→Node / uvx→uv），不归本文件管。

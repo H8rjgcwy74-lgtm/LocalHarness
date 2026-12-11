@@ -66,6 +66,47 @@ TEXT: dict[str, dict[str, str]] = {
     "task.queued": {"zh": "已收到，将在下一个节点生效",
                     "en": "Received, will apply at the next step"},
 
+    # ---- MCP（BETA，默认关）----
+    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（只注册你勾选的工具，每次调用都需你确认）",
+                       "en": "Allow the agent to call MCP tools (only tools you tick are registered; every call needs your confirmation)"},
+    "mcp.manage": {"zh": "管理 MCP 工具…", "en": "Manage MCP tools…"},
+    "mcp.title": {"zh": "MCP 工具管理（BETA）", "en": "MCP tools (BETA)"},
+    "mcp.warn": {"zh": "⚠ MCP server 是以你的账户权限运行的外部进程：工作区限制、禁区目录、"
+                       "skills 只读对它都不适用。只有你勾选的工具才会注册给 agent，"
+                       "每次调用仍需你确认；返回结果一律当作不可信数据。",
+                 "en": "⚠ An MCP server is an external process running with your account privileges: "
+                       "workspace limits, forbidden paths and read-only skills do NOT apply to it. "
+                       "Only tools you tick are registered, every call still needs your confirmation, "
+                       "and results are always treated as untrusted data."},
+    "mcp.path_hint": {"zh": "server 定义在 {p}（agent 写不到这里）。",
+                      "en": "Servers are defined in {p} (the agent cannot write there)."},
+    "mcp.none": {"zh": "mcp.json 里还没有 server。先按 README 的格式加一个，再点「刷新」。",
+                 "en": "No servers in mcp.json yet. Add one (see README format), then press Refresh."},
+    "mcp.off": {"zh": "MCP 总开关当前关闭：这里可以先勾工具，保存总开关后才会真正启动 server。",
+                "en": "The MCP master switch is off: you can pre-tick tools here; servers only start once the switch is saved."},
+    "mcp.section": {"zh": "MCP server 进程", "en": "MCP server processes"},
+    "mcp.summary": {"zh": "MCP server：{total} 个，{active} 个运行中",
+                    "en": "MCP servers: {total}, {active} running"},
+    "mcp.enabled": {"zh": "启用", "en": "Enabled"},
+    "mcp.start": {"zh": "启动", "en": "Start"},
+    "mcp.stop": {"zh": "终止", "en": "Kill"},
+    "mcp.restart": {"zh": "重启", "en": "Restart"},
+    "mcp.refresh": {"zh": "刷新工具", "en": "Refresh tools"},
+    "mcp.log": {"zh": "日志", "en": "Log"},
+    "mcp.tools": {"zh": "工具（勾选才会注册给 agent；新发现的工具默认不勾）",
+                  "en": "Tools (only ticked ones are registered; newly discovered tools default to unticked)"},
+    "mcp.notools": {"zh": "（还没拿到工具清单：先启动 server 再点「刷新工具」）",
+                    "en": "(no tool list yet: start the server, then press Refresh tools)"},
+    "mcp.st.ready": {"zh": "运行中", "en": "Running"},
+    "mcp.st.starting": {"zh": "启动中", "en": "Starting"},
+    "mcp.st.stopped": {"zh": "已停止", "en": "Stopped"},
+    "mcp.st.killed": {"zh": "已终止", "en": "Killed"},
+    "mcp.st.error": {"zh": "出错", "en": "Error"},
+    "mcp.st.exited": {"zh": "已退出", "en": "Exited"},
+    "mcp.info": {"zh": "pid={pid}  已运行 {uptime}s  调用 {calls} 次  工具 {tools} 个",
+                 "en": "pid={pid}  up {uptime}s  calls {calls}  tools {tools}"},
+    "mcp.count": {"zh": "已选 {n} 个工具", "en": "{n} tools ticked"},
+
     # ---- 长期记忆 ----
     "memory.open": {"zh": "长期记忆", "en": "Memory"},
     "memory.title": {"zh": "长期记忆（跨会话）", "en": "Long-term memory"},
@@ -86,6 +127,12 @@ TEXT: dict[str, dict[str, str]] = {
     # ---- 通用按钮 / 确认 ----
     "cancel": {"zh": "取消", "en": "Cancel"},
     "confirm": {"zh": "确认", "en": "Confirm"},
+    "confirm.exec": {"zh": "⚠ 允许 agent 执行 {label}？  {preview}",
+                     "en": "⚠ Allow the agent to run {label}?  {preview}"},
+    "confirm.kind.bash": {"zh": "Bash", "en": "Bash"},
+    "confirm.kind.python": {"zh": "Python", "en": "Python"},
+    "confirm.kind.memory": {"zh": "长期记忆", "en": "memory save"},
+    "confirm.kind.mcp": {"zh": "MCP 工具", "en": "an MCP tool"},
     "you": {"zh": "你", "en": "You"},
     "agent": {"zh": "agent", "en": "agent"},
     "theme.dark": {"zh": "深色", "en": "Dark"},

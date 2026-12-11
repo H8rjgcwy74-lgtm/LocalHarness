@@ -37,6 +37,7 @@ DEFAULTS = {
     "HARNESS_ALLOW_EXEC": "0",    # 1 = 注册 run_bash/run_python（每条仍需 GUI 确认）
     "HARNESS_ALLOW_SKILL_WRITE": "0",  # 1 = 注册 create_skill（只能新建、禁覆盖、禁 .trusted，每条需 GUI 确认）
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
+    "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
 }
