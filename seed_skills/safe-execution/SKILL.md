@@ -1,14 +1,14 @@
 ---
 name: safe-execution
-description: Load before calling run_bash or run_python (code/Bash execution). The user must confirm every call in the GUI, so a sloppy or overbroad command wastes their trust and may touch forbidden paths. Pre-check the command for necessity, forbidden paths, secrets, and blast radius before asking for confirmation.
+description: Load before calling run_bash (or run_cmd on Windows) or run_python (code/shell execution). The user must confirm every call in the GUI, so a sloppy or overbroad command wastes their trust and may touch forbidden paths. Pre-check the command for necessity, forbidden paths, secrets, and blast radius before asking for confirmation.
 author: System Origin
 ---
 
 # Safe Execution (治执行工具提交前的自查：必要性、禁区、密钥、影响面)
 
-> Author-supplied methodology reference. Load before any `run_bash` / `run_python` call.
+> Author-supplied methodology reference. Load before any `run_bash` / `run_cmd` / `run_python` call.
 
-`run_bash` / `run_python` run with the user's own privileges from their home directory. EVERY call pops a GUI confirmation the human must approve. The keyword gate only blocks a narrow substring list (default `.env`, `sk-`) before the prompt — it is NOT a sandbox. The real safety check is YOU, before you ask the user to confirm. Get it right once; do not burn trust with a command you should not have proposed.
+`run_bash` (POSIX) / `run_cmd` (Windows cmd.exe) / `run_python` run with the user's own privileges from their home directory. EVERY call pops a GUI confirmation the human must approve. The keyword gate only blocks a narrow substring list (default `.env`, `sk-`) before the prompt — it is NOT a sandbox. The real safety check is YOU, before you ask the user to confirm. Get it right once; do not burn trust with a command you should not have proposed.
 
 ## Absolute rules (never break)
 
