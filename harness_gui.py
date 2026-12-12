@@ -536,6 +536,12 @@ class HarnessGUI:
                     font=("PingFang SC", 11))
         s.configure("Section.TLabel", background=CARD, foreground=CYAN_DARK,
                     font=("PingFang SC", 11, "bold"))
+        # 设置页专用标签样式：自适应缩放只改这里，别动全局 Field/Section——
+        # 全局样式还被确认条、决策卡、任务卡等界面共用，改它会把别的 tab 字体一起缩。
+        s.configure("Settings.Field.TLabel", background=CARD, foreground=TEXT,
+                    font=("PingFang SC", 11))
+        s.configure("Settings.Section.TLabel", background=CARD, foreground=CYAN_DARK,
+                    font=("PingFang SC", 11, "bold"))
         s.configure("TLabel", background=BG, foreground=TEXT, font=("PingFang SC", 11))
         # 输入框（设置页等 ttk.Entry）：跟随主题，深色主题不再刺眼白底。
         # clam 的 TEntry 用 fieldbackground 画输入区；边框相关色统一成 ENTRY_BORDER。
@@ -1881,7 +1887,7 @@ class HarnessGUI:
         def make_builder(parent):
             r = [0]
             def section(title):
-                lab = ttk.Label(parent, text=title, style="Section.TLabel")
+                lab = ttk.Label(parent, text=title, style="Settings.Section.TLabel")
                 lab.grid(row=r[0], column=0, columnspan=2, sticky="w",
                          padx=_px(M["pad_x"], 1), pady=_px(M["section_y"], 1))
                 _reg(lab, "section_y", "pad_x")
@@ -1891,7 +1897,7 @@ class HarnessGUI:
                 _reg(line, "line_y", "pad_x")
                 r[0] += 2
             def field(label, key, secret=False):
-                lab = ttk.Label(parent, text=label, style="Field.TLabel")
+                lab = ttk.Label(parent, text=label, style="Settings.Field.TLabel")
                 lab.grid(row=r[0], column=0, sticky="w",
                          padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
                 _reg(lab, "field_y", "pad_x")
@@ -1986,7 +1992,8 @@ class HarnessGUI:
         kw_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(kw_row, rB[0])
         rB[0] += 1
-        ttk.Label(kw_row, text=t("perm.keywords"), style="Field.TLabel").pack(side="left")
+        ttk.Label(kw_row, text=t("perm.keywords"),
+                  style="Settings.Field.TLabel").pack(side="left")
         kw_var = tk.StringVar(value=self.setting_vars.get(
             "HARNESS_BLOCK_KEYWORDS", config_store.DEFAULTS["HARNESS_BLOCK_KEYWORDS"]))
         self.setting_vars["HARNESS_BLOCK_KEYWORDS"] = kw_var
@@ -2050,10 +2057,11 @@ class HarnessGUI:
                              font=("PingFang SC", max(9, round(M["font_field"] * f))))
             _style.configure("Settings.TCheckbutton",
                              font=("PingFang SC", max(9, round(M["font_field"] * f))))
-            # 字段/小节/提示字号随 scale；全局样式名，只作用于设置页
-            _style.configure("Field.TLabel",
+            # 字段/小节字号随 scale 只改 Settings.* 专用样式；
+            # 全局面板（确认条 / 决策卡 / 任务卡）的 Field.TLabel 保持原字号。
+            _style.configure("Settings.Field.TLabel",
                              font=("PingFang SC", max(9, round(M["font_field"] * f))))
-            _style.configure("Section.TLabel",
+            _style.configure("Settings.Section.TLabel",
                              font=("PingFang SC", max(9, round(M["font_section"] * f)), "bold"))
 
         _apply_scale(1.0)
@@ -2183,7 +2191,7 @@ class HarnessGUI:
         self._exec_confirm_result = False
         # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
         label = t(f"confirm.kind.{kind}") if kind in (
-            "bash", "python", "memory", "mcp", "history") else kind
+            "bash", "cmd", "python", "memory", "mcp", "history") else kind
         preview = str(detail).replace("\n", " ")[:180]
         # history 用自己的句式（"执行 翻查…"读起来别扭）
         tpl = "confirm.history" if kind == "history" else "confirm.exec"

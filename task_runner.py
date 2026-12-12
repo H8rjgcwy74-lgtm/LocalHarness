@@ -233,7 +233,13 @@ class TaskRunner:
         if proc is not None:
             try:
                 import os, signal
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                if os.name == "nt":
+                    # Windows 没有进程组：taskkill /T 连子进程一起杀
+                    import subprocess as _sp
+                    _sp.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True, timeout=10)
+                else:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
                 try:
                     proc.kill()
