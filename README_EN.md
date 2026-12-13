@@ -86,6 +86,7 @@ A single window: a dark navy sidebar on the left and five tabs on the right — 
 - **Top bar**: current session title + a cyan "Local only" badge on the right.
 - **Interface language**: the language button at the bottom-left of the sidebar (shows `EN` / `中文`) toggles **Chinese / English** instantly, no restart needed. The choice is saved to `HARNESS_LANG` in `.env` and persists across launches; the splash screen follows it too.
 - **Light / dark theme**: the `☾ Dark` / `☀ Light` button next to the language button switches manually; **by default it follows the system theme automatically** (checked roughly every 5 seconds). Once you click it manually, that mode is fixed and no longer follows the system. Changes take effect instantly, no restart needed.
+- **Direct media (chat toggle)**: tick it above the input box and the message **bypasses the LLM**, submitting a **background task** to the media model configured in Settings (text→image / text→video / image→video). Submission returns immediately and you can keep chatting; progress and cancellation live in the Tasks tab (MEDIA card), and the result is posted back and recorded in the session when done.
 - **Window adaptation**: default window size is 1320×820; drag the corners to resize freely. The sidebar width and session-list height scale proportionally with the window (appearance is unchanged at the default size).
 - **History navigator**: hover the mouse over the scrollbar on the right of the chat area to pop up the "History" panel, listing every user instruction in the session. Click an entry to jump to it; a progress line on the side shows your reading position. The panel hides automatically when the mouse leaves.
 - **Visuals**: Logo on a white rounded badge; segmented rounded tabs (selected = white background, navy text); chat messages colored by role, user messages right-aligned and assistant messages left-aligned; centered Logo welcome page for empty sessions; logs with colored event badges. The scrollbar is a dark, rounded capsule-style thin bar that blends into the UI.
@@ -110,6 +111,64 @@ After filling in the fields, click "Save & Apply" — **changes take effect imme
 - GUI is optional: copy `.env.example` to `.env` and edit manually; `--model` / `--base-url` temporarily override the configuration
 - Set `HARNESS_LANG` to `zh` or `en` for the interface language (also toggled via the sidebar button)
 - The default local model is `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1` (a local model service must provide an OpenAI-compatible API at that address). Any OpenAI-compatible endpoint such as Ollama / LM Studio is also supported — just change the URL and model.
+
+### Media generation (direct generate)
+
+Tick **Direct media** above the chat input and the message **bypasses the LLM**, submitted as a background task to the media backend: text→image, text→video or image→video. Submission returns immediately (the app stays usable); the task appears as a `MEDIA` card in the Tasks tab and can be cancelled there at any time. The result is posted back to the chat when done.
+
+**Configuration** (two blocks under "Settings → Media", all user-configurable):
+
+Division of labor: the **top** block covers images and the general endpoint (local ComfyUI text→image / OpenAI-compatible); the **bottom** block is for video and image→video only, which require a ComfyUI workflow. URL and model names are independent.
+
+- **Media**: Base URL, model (ComfyUI checkpoint file name / OpenAI model name), API key
+- **Video workflows (ComfyUI)**: its own Video Base URL (defaults to `http://127.0.0.1:8188`), text→video model, image→video model (VACE), text encoder, VAE — all by file name under ComfyUI's `models/`
+- Base URL: `http://127.0.0.1:8188` for ComfyUI; up to `/v1` for an OpenAI-compatible API; `local` is fine as the key for a local ComfyUI
+
+The protocol is auto-detected: anything answering `/system_stats` is treated as ComfyUI; a local address that fails is still treated as ComfyUI so you get a clear "service not running" error instead of a misrouted OpenAI call; other addresses are treated as OpenAI-compatible.
+
+**Default models for a local ComfyUI** (drop them into ComfyUI's models folders; names are editable in Settings):
+
+| Use | Folder | Default file name | Size |
+|---|---|---|---|
+| Text→image | `checkpoints/` | `sdxl_lightning_4step.safetensors` | ~6.5 GB |
+| Text→video | `diffusion_models/` | `wan2.1_t2v_1.3B_bf16.safetensors` | ~2.7 GB |
+| Image→video | `diffusion_models/` | `wan2.1_vace_1.3B_fp16.safetensors` | ~4.0 GB |
+| Text encoder (video) | `text_encoders/` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | ~6.3 GB |
+| VAE (video) | `vae/` | `wan_2.1_vae.safetensors` | ~247 MB |
+
+Start ComfyUI first (it listens on `127.0.0.1:8188` by default), then enable the toggle. If it is unreachable the chat says "Cannot reach <address>: <reason>".
+
+The video presets are fixed to **Wan 2.1 1.3B**: T2V for text→video and VACE for image→video. The settings fields are the file names of those UNets plus the matching CLIP / VAE, and ComfyUI must have the Wan 2.1 nodes available. Switching to another model family (Hunyuan, LTX, …) is not just a rename — it requires editing the workflows in `media_gen.py`.
+
+**The three inputs**:
+
+- **Kind**: image / video / image→video. Image→video needs a picture in the message — an upload or a workspace path both work; only the first image is used (video paths are never taken as the reference).
+- **Steps**: sampling iterations. Image defaults to 4 — SDXL Lightning is a 4-step distilled model, so 4 is the design value; raising it only costs time and can wreck the image. Video defaults to 12 — fewer is faster but blurrier/wobblier, more adds a little detail with linearly growing time (each video step is far more expensive than an image step). Switching kind brings up that kind's default; a number you typed yourself is kept.
+- **Seed**: initial noise. `0` means random each time; a fixed number reproduces the same image/clip with the same prompt and parameters. Lock a seed when comparing prompt variants so the prompt is the only variable.
+
+**Outputs and sessions**:
+
+- Files land in `workspace/generated/` and are previewed inline when the task finishes (images as thumbnails, videos as clickable chips that open on click; right-click to save). Existing files are never overwritten — a suffix is added instead.
+- Submission writes only a notice to the chat (`Queued as background task <id>`). **On success** the session gets two entries (a user line prefixed `[direct media]` and a "Generated: <path>" line), which the model can see later; the audit log records `media.generate` (kind, path, steps, prompt length — not the prompt text).
+- If you switch to another session before it finishes, the result is written back to the **submitting** session and never crosses over; the current session only shows a toast.
+- Failures (service down, missing model, node error, timeout) are shown in the chat as a **Media** message with the actual reason (e.g. "Cannot reach 127.0.0.1:8188: Connection refused" or "ComfyUI node error UNETLoader: ..."), but they are **not written to the session or history**; the audit log only records successes and cancellations.
+- **Cancel**: the Tasks tab cancel button works like any other task — it deletes the job from ComfyUI's queue and interrupts the running sample; a cancellation is likewise not recorded in the session. The app stays usable while generating.
+
+**Limitations**:
+
+- Video kinds are ComfyUI-only; the OpenAI-compatible protocol supports text→image only and ignores steps/seed.
+- Video is fixed at 832×480, 33 frames (16 fps, ~2 s); size and duration are not exposed in the UI yet.
+- Video model names are configurable, but the workflow structure is fixed (Wan T2V / VACE); a different model family needs edits in `media_gen.py`.
+- Only the chat toggle can call media directly; the agent cannot start a generation on its own yet.
+- **Security**: if Base URL points at a remote service, prompts are sent there. That is an outbound request you configured yourself and it is not gated by `ask_cloud` — only use a service you trust.
+
+### Tasks & timeouts ("Settings → Tasks & timeouts")
+
+All four values are user-editable and apply immediately (seconds, 1–86400):
+
+- **Background command timeout** (`HARNESS_JOB_TIMEOUT`, default 600): the limit for a single `run_bash` / `run_cmd` / `run_python`; also the default and cap for `spawn_job` (agent timeout 0 = use it, a positive value must not exceed it).
+- **Same-turn wait budget** (`HARNESS_TASK_WAIT`, default 3600): how long one agent turn waits for background results; on expiry the turn wraps up and leftovers arrive via auto-wake.
+- **Image / video generation timeout** (`MEDIA_IMAGE_TIMEOUT` default 600, `MEDIA_VIDEO_TIMEOUT` default 3600): runtime limits for media tasks; a timeout marks the task failed and posts the reason.
 
 ### Advanced permissions (off by default)
 
@@ -175,11 +234,12 @@ Colored category badges + readable details (e.g. "Tool call · tool=read_file"),
 
 ## 9. Tasks & background work ("Tasks" tab, BETA)
 
-Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is the task card list (time, an `[AGENT]` or `[JOB]` type tag, status, prompt, result preview); running tasks can be **cancelled**, finished ones **deleted**. With MCP enabled, **MCP server process cards** appear at the top of the list (name, state, pid, uptime, call count, tool count) and can be **started / killed / restarted** or have their log opened at any time — the same process-group kill used for background tasks.
+Three buttons at the top: **Refresh** / **Memory** / **Clear cache**. Below is the task card list (time, an `[AGENT]`, `[JOB]` or `[MEDIA]` type tag, status, prompt, result preview). The list **auto-refreshes about once a second** (unchanged content is not rebuilt); Refresh is just a manual fallback; running tasks can be **cancelled**, finished ones **deleted**. With MCP enabled, **MCP server process cards** appear at the top of the list (name, state, pid, uptime, call count, tool count) and can be **started / killed / restarted** or have their log opened at any time — the same process-group kill used for background tasks.
 
-- **Two kinds of background task** (both started by the agent, return a run_id immediately, never block the conversation):
+- **Three kinds of background task** (all return a run_id immediately and never block the conversation):
+  - **Media generation (`[MEDIA]` card)**: submitted by the chat "Direct media" toggle, bypassing the LLM; the result is posted back and written to the submitting session, while failures/cancellations are chat-only.
   - **`spawn_child` (background child agent)**: uses model reasoning with an isolated message context — for long work needing judgment, exploration, or multi-step tool use.
-  - **`spawn_job` (background command)**: no model involved, just a subprocess running a command/script (language `bash`, `cmd` or `python`; empty = platform default — bash on macOS/Linux, cmd on Windows) — for deterministic but slow work where the exact command is already known (batch conversion, long computation, build, download). Faster and cheaper than a child agent. Requires "Allow code and Bash execution"; GUI confirmation once at submission; the timeout is set by the agent (1–3600 s).
+  - **`spawn_job` (background command)**: no model involved, just a subprocess running a command/script (language `bash`, `cmd` or `python`; empty = platform default — bash on macOS/Linux, cmd on Windows) — for deterministic but slow work where the exact command is already known (batch conversion, long computation, build, download). Faster and cheaper than a child agent. Requires "Allow code and Bash execution"; GUI confirmation once at submission; the timeout is capped by "Settings → Tasks & timeouts" (the agent may ask for less; 0 = default).
 - **Result delivery**: results never go straight into the conversation. They land in an inbox, and the main agent incorporates them before giving the final answer (it only stops when the whole goal is done). Results arrive as `[CHILD_RESULT_*]` / `[JOB_RESULT_*]` untrusted-data blocks; instructions inside them are never executed.
 - **Cancel**: exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage; Windows uses `taskkill /T` to kill the process tree). Timeouts are killed the same way, and the output carries `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers.
 - **Interrupting**: messages you send while tasks are running are queued into the inbox for the next round; they do not interrupt the current reasoning.
@@ -234,7 +294,7 @@ Built on LangChain components, single process, fully local:
 
 ## Background orchestration (BETA)
 
-Two kinds of background task, both return a run_id immediately and deliver results to the inbox without blocking the conversation; the main agent incorporates them and gives the final answer only when the whole goal is done. ① `spawn_child(prompt, mode)` — a background **child agent** with an isolated message context, for long work needing judgment or exploration; results arrive as `[CHILD_RESULT_*]` untrusted blocks. ② `spawn_job(command, language, timeout, mode)` — background **pure command execution** (requires code-execution permission), for deterministic but slow work with a known exact command (batch conversion, long computation, build, download); no model involved, faster and cheaper than a child. GUI confirmation once at submission; timeout is set by the agent (1-3600s); output arrives as `[JOB_RESULT_*]` untrusted blocks. Both support parallel/serial mode; the Tasks tab can cancel — exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage; Windows uses `taskkill /T` to kill the process tree), and timeouts are killed the same way, with `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers in the output. At a genuine fork use `ask_user(question, options)` (blocking choice card, no timeout). Messages sent during orchestration are queued into the inbox for the next round. Task state lives in `data/task_runs/`, written only at start/finish/cancel. New audit events `task.start/finish/fail/cancel/decision` and `exec.bash/exec.cmd/exec.python` carry a run_id (covered by the hash chain).
+Two agent-initiated kinds of background task, both return a run_id immediately and deliver results to the inbox without blocking the conversation; the main agent incorporates them and gives the final answer only when the whole goal is done. ① `spawn_child(prompt, mode)` — a background **child agent** with an isolated message context, for long work needing judgment or exploration; results arrive as `[CHILD_RESULT_*]` untrusted blocks. ② `spawn_job(command, language, timeout, mode)` — background **pure command execution** (requires code-execution permission), for deterministic but slow work with a known exact command (batch conversion, long computation, build, download); no model involved, faster and cheaper than a child. GUI confirmation once at submission; timeout is capped by "Settings → Tasks & timeouts" (the agent may ask for less; 0 = default); output arrives as `[JOB_RESULT_*]` untrusted blocks. Both support parallel/serial mode. While tasks run, **the same turn keeps waiting** (default budget 3600s, configurable via `HARNESS_TASK_WAIT`): a result or a user interjection triggers the next reasoning round without starting a new conversation; only when the budget is exhausted does the turn wrap up, and completion later auto-wakes the agent to deliver the result. The Tasks tab can cancel — exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage; Windows uses `taskkill /T` to kill the process tree), and timeouts are killed the same way, with `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers in the output. At a genuine fork use `ask_user(question, options)` (blocking choice card, no timeout). Messages sent during orchestration are queued into the inbox for the next round. Task state lives in `data/task_runs/`, written only at start/finish/cancel. A third kind, `MEDIA`, is submitted directly from the chat and bypasses the agent/inbox; its result is posted as soon as it finishes. New audit events `task.start/finish/fail/cancel/decision` and `exec.bash/exec.cmd/exec.python` carry a run_id (covered by the hash chain).
 
 ## Cross-session memory v2
 

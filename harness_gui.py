@@ -427,6 +427,15 @@ class HarnessGUI:
         self.env_path = env_path
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self._wake_pending = False
+        try:
+            self.agent.set_wake_callback(self._on_agent_wake)
+        except Exception:
+            pass
+        try:
+            self.agent.set_media_callback(self._on_media_event)
+        except Exception:
+            pass
         self.session_sids: list[str] = []
         self._setting_sessions = False
         self._pending_action = None
@@ -580,10 +589,40 @@ class HarnessGUI:
               foreground=[("focus", TEXT)])
         s.configure("Settings.TCheckbutton", background=CARD, foreground=TEXT,
                     font=("PingFang SC", 11))
+        # clam 默认给 hover/pressed 套浅色底；深色主题下会整块发白，这里钉死为卡片色
+        s.map("Settings.TCheckbutton",
+              background=[("active", CARD), ("pressed", CARD), ("selected", CARD)],
+              foreground=[("active", TEXT), ("selected", TEXT)])
+        # 其余未单独命名的复选框（记忆面板、MCP 管理窗）也统一用卡片色底，
+        # 否则 clam 默认的浅色底会在深色主题里变成白块
+        s.configure("TCheckbutton", background=CARD, foreground=TEXT,
+                    font=("PingFang SC", 11))
+        s.map("TCheckbutton",
+              background=[("active", CARD), ("pressed", CARD), ("selected", CARD)],
+              foreground=[("active", TEXT), ("selected", TEXT)])
+        # 媒体类型下拉：跟随主题，避免深色主题里的白色输入框
+        s.configure("Media.TCombobox", fieldbackground=ENTRY_BG, background=ENTRY_BG,
+                    foreground=TEXT, arrowcolor=TEXT, bordercolor=ENTRY_BORDER,
+                    lightcolor=ENTRY_BORDER, darkcolor=ENTRY_BORDER, padding=4)
+        s.map("Media.TCombobox",
+              fieldbackground=[("readonly", ENTRY_BG), ("focus", ENTRY_BG)],
+              foreground=[("readonly", TEXT), ("focus", TEXT)],
+              background=[("active", CARD), ("focus", CARD)],
+              bordercolor=[("focus", ENTRY_BORDER)],
+              lightcolor=[("focus", ENTRY_BORDER)],
+              darkcolor=[("focus", ENTRY_BORDER)],
+              arrowcolor=[("focus", TEXT)])
+        self.root.option_add("*TCombobox*Listbox.background", ENTRY_BG)
+        self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", CYAN_DARK)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
 
         # 复选框选中态：clam 默认画 "×"，换成对勾。自定义 image indicator，
         # 全局应用到 TCheckbutton（Settings.* 子类继承）。主题重建时 element 已存在
         # 就复用，避免重复创建报错；图标用品牌青底白勾 + 灰空框，深浅主题都清晰。
+        # 不挂 Checkbutton.focus：Tk 的 ttkCheckbutton 拿到焦点时会用这个元素画一圈
+        # 虚线框（焦点环），深色主题里很扎眼。标签直接挂在 padding 下即可。
+        indicator = "Checkbutton.indicator"
         try:
             on_img, off_img = _check_mark_images(self.root)
             if "LHcheck.ind" not in s.element_names():
@@ -591,13 +630,16 @@ class HarnessGUI:
                     "LHcheck.ind", "image", off_img,
                     ("selected", on_img), ("disabled", off_img),
                     ("selected disabled", on_img), width=16, height=16)
+            indicator = "LHcheck.ind"
+        except Exception:
+            pass  # 图标不可用（PIL 缺失等）时退回 clam 原生指示框
+        try:
             s.layout("TCheckbutton", [
                 ("Checkbutton.padding", {"sticky": "nswe", "children": [
-                    ("LHcheck.ind", {"side": "left", "sticky": ""}),
-                    ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
-                        ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+                    (indicator, {"side": "left", "sticky": ""}),
+                    ("Checkbutton.label", {"side": "left", "sticky": "w"})]})])
         except Exception:
-            pass  # 图标不可用时退回 clam 原生样式，不影响功能
+            pass  # 布局覆盖失败时退回 clam 原生样式，不影响功能
 
         s.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, rowheight=29, borderwidth=0)
@@ -946,6 +988,75 @@ class HarnessGUI:
         except Exception:
             pass
 
+    def _memory_search_pill(self, parent, var, hint, width=300, height=28):
+        """记忆面板的搜索框：圆角胶囊 + 放大镜；聚焦只描一圈青色边，不整块变色。"""
+        cv = tk.Canvas(parent, width=width, height=height, bg=BG,
+                       highlightthickness=0, bd=0)
+        ent = tk.Entry(cv, textvariable=var, bg=ENTRY_BG, fg=MUTED, relief="flat",
+                       bd=0, highlightthickness=0, insertbackground=TEXT,
+                       font=("PingFang SC", 10))
+        st = {"focus": False}
+
+        def _pill(c, x0, y0, x1, y1, r, fill):
+            c.create_arc(x0, y0, x0 + 2*r, y1, start=90, extent=180,
+                         fill=fill, outline="")
+            c.create_arc(x1 - 2*r, y0, x1, y1, start=270, extent=180,
+                         fill=fill, outline="")
+            c.create_rectangle(x0 + r, y0, x1 - r, y1, fill=fill, outline="")
+
+        def draw(*_):
+            w = cv.winfo_width() or width
+            h = height
+            r = 9
+            cv.delete("all")
+            # 静止时淡边框、聚焦时青色边框；内层永远是输入框底色
+            edge = CYAN_DARK if st["focus"] else ENTRY_BORDER
+            _pill(cv, 0, 0, w, h, r, edge)
+            _pill(cv, 1, 1, w - 1, h - 1, r - 1, ENTRY_BG)
+            ent.configure(bg=ENTRY_BG)
+            ent.place(x=11, y=4, width=max(30, w-42), height=h-8)
+            cx = w - 17
+            cv.create_oval(cx-4, h//2-5, cx+4, h//2+3, outline=MUTED, width=1.5)
+            cv.create_line(cx+3, h//2+4, cx+7, h//2+8, fill=MUTED, width=1.5)
+
+        def focus_in(_=None):
+            st["focus"] = True
+            if var.get() == hint:
+                var.set("")
+            ent.configure(fg=TEXT)
+            draw()
+
+        def focus_out(_=None):
+            st["focus"] = False
+            if not var.get().strip():
+                var.set(hint)
+                ent.configure(fg=MUTED)
+            draw()
+
+        def click_outside(e):
+            """单击输入框以外的任何地方都取消焦点（下拉自己的弹出层除外）。"""
+            w = e.widget
+            if w is ent or w is cv:
+                return
+            try:
+                if "combobox" in str(w.winfo_class()).lower():
+                    return
+            except Exception:
+                pass
+            try:
+                cv.winfo_toplevel().focus_set()
+            except Exception:
+                pass
+
+        ent.bind("<FocusIn>", focus_in)
+        ent.bind("<FocusOut>", focus_out)
+        cv.bind("<Configure>", draw)
+        cv.bind("<Button-1>", lambda e: ent.focus_set())
+        cv.winfo_toplevel().bind("<Button-1>", click_outside, add="+")
+        var.set(hint)
+        cv.after(0, draw)
+        return cv, ent
+
     def _open_memory(self):
         """长期记忆面板：多文件 / 条目增删改 / pending 批量批准 / Markdown 原文编辑。"""
         store = self.agent.memory
@@ -1001,12 +1112,33 @@ class HarnessGUI:
         tools = tk.Frame(right, bg=BG)
         tools.pack(fill="x", pady=(0, 6))
         q_var = tk.StringVar(value="")
-        q_ent = ttk.Entry(tools, textvariable=q_var, width=26)
-        q_ent.pack(side="left")
+        q_wrap, q_ent = self._memory_search_pill(tools, q_var, t("memory.search_hint"), width=300)
+        q_wrap.pack(side="left")
+        tk.Label(tools, text=t("memory.source"), bg=BG, fg=MUTED,
+                 font=("PingFang SC", 9)).pack(side="left", padx=(10, 4))
         src_var = tk.StringVar(value="all")
-        src_box = ttk.Combobox(tools, textvariable=src_var, width=8, state="readonly",
-                               values=("all", "agent", "user"))
-        src_box.pack(side="left", padx=(6, 0))
+        # 用按钮 + 原生菜单，而不是 ttk.Combobox：菜单弹出不抢焦点，
+        # 不会出现系统焦点框；点选后立即收焦点回窗口。
+        def _pick_source(v):
+            src_var.set(v)
+            src_btn.set_text(v)
+            render()
+
+        def _popup_source():
+            try:
+                src_menu.tk_popup(src_btn.winfo_rootx(),
+                                  src_btn.winfo_rooty() + src_btn.winfo_height())
+            finally:
+                src_menu.grab_release()
+
+        src_menu = tk.Menu(tools, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                           activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                           bd=0, relief="flat")
+        for _v in ("all", "agent", "user"):
+            src_menu.add_command(label=_v, command=lambda v=_v: _pick_source(v))
+        src_btn = self._btn(tools, "all", _popup_source, parent_bg=BG,
+                            radius=8, padx=10, pady=4)
+        src_btn.pack(side="left")
         self._btn(tools, t("memory.edit_md"),
                   lambda: self._memory_edit_md(win, st["file"], render),
                   parent_bg=BG, radius=8, padx=10, pady=4).pack(side="right")
@@ -1059,6 +1191,8 @@ class HarnessGUI:
                 st["file"] = "main"          # 刚被归档 / 删除的文件
             status.configure(text=_status_text(files, pend))
             st["q"] = q_var.get().strip().lower()
+            if st["q"] == t("memory.search_hint").lower():
+                st["q"] = ""
             st["src"] = src_var.get() or "all"
             try:
                 norm_btn.pack_forget()
@@ -1152,7 +1286,6 @@ class HarnessGUI:
             self._update_memory_badge()
 
         q_ent.bind("<KeyRelease>", lambda e: render())
-        src_box.bind("<<ComboboxSelected>>", lambda e: render())
         render()
         win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy(),
                                                   self._update_memory_badge()))
@@ -1441,16 +1574,28 @@ class HarnessGUI:
         render()
         self._update_memory_badge()
 
-    def _refresh_tasks(self):
-        """从 TaskRunner 读任务列表，渲染卡片（仅任务 tab 可见时调用）。"""
+    def _refresh_tasks(self, force: bool = False):
+        """从 TaskRunner 读任务列表，渲染卡片。
+
+        「任务」页可见时由 _poll 每秒调一次；内容签名没变就直接返回，
+        不重建控件（避免闪烁/滚动位置乱跳），所以用户不用手动刷新。
+        """
         runner = getattr(self.agent, "runner", None)
         if runner is None:
             return
+        runs = runner.list_runs(limit=50)
+        mgr = getattr(self.agent, "mcp", None)
+        mcp_states = mgr.status_all() if mgr is not None else []
+        sig = (tuple((r.get("id"), r.get("status"), r.get("result_preview"),
+                      r.get("finished_at")) for r in runs),
+               tuple((s.get("name"), s.get("state"), s.get("pid"),
+                      s.get("calls"), bool(s.get("last_error"))) for s in mcp_states))
+        if not force and sig == getattr(self, "_tasks_sig", None):
+            return
+        self._tasks_sig = sig
         for w in list(self.task_list.winfo_children()):
             w.destroy()
         # ---- MCP server 进程卡片（和后台任务一样可以随时终止/重启）----
-        mgr = getattr(self.agent, "mcp", None)
-        mcp_states = mgr.status_all() if mgr is not None else []
         if mgr is not None:
             tk.Label(self.task_list, text=t("mcp.section"), bg=BG, fg=HEADING_FG,
                      font=("PingFang SC", 11, "bold")).pack(anchor="w", pady=(0, 4))
@@ -1485,7 +1630,6 @@ class HarnessGUI:
                     self._btn(btns, t("mcp.log"),
                               lambda p=st["log_path"]: _open_path(Path(p)),
                               parent_bg=CARD, radius=8, padx=8).pack(side="left")
-        runs = runner.list_runs(limit=50)
         status_i18n = {"pending": "task.st.pending", "running": "task.st.running",
                        "succeeded": "task.st.ok", "failed": "task.st.fail",
                        "cancelled": "task.st.cancel", "interrupted": "task.st.interrupt"}
@@ -1494,7 +1638,11 @@ class HarnessGUI:
             card.pack(fill="x", pady=(0, 8), padx=2)
             st = r.get("status", "")
             st_txt = t(status_i18n.get(st, st))
-            kind = "JOB" if r.get("kind") == "exec" else "AGENT"
+            if r.get("kind") == "media":
+                sub = (r.get("payload") or {}).get("kind") or ""
+                kind = "MEDIA" + (f" {t('media.kind.' + sub)}" if sub else "")
+            else:
+                kind = "JOB" if r.get("kind") == "exec" else "AGENT"
             head = (f"{r.get('created_at','')}  [{kind}]  [{st_txt}]  "
                     f"{r.get('prompt','')[:60]}")
             ttk.Label(card, text=head, style="Field.TLabel",
@@ -1647,6 +1795,7 @@ class HarnessGUI:
         inp = tk.Frame(tab, bg=CARD)
         inp.pack(side="bottom", fill="x")
         tools = tk.Frame(inp, bg=CARD)
+        self._tools_frame = tools
         tools.pack(side="top", fill="x", padx=(8, 12), pady=(4, 0))
         self._btn(tools, t("upload"), self._upload_files, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
@@ -1656,6 +1805,14 @@ class HarnessGUI:
                   font=("PingFang SC", 9)).pack(side="left", padx=4)
         tk.Label(tools, text=t("media.hint"),
                  bg=CARD, fg=MUTED, font=("PingFang SC", 8)).pack(side="left", padx=8)
+        # 直接生成：跳过语言模型，直接调媒体模型
+        self.media_var = tk.BooleanVar(value=False)
+        self._media_kinds = [(t("media.kind.image"), "image"),
+                             (t("media.kind.video"), "video"),
+                             (t("media.kind.i2v"), "i2v")]
+        ttk.Checkbutton(tools, text=t("media.mode"), variable=self.media_var,
+                        style="Settings.TCheckbutton",
+                        command=self._toggle_media_mode).pack(side="right", padx=(0, 8))
         self.entry = tk.Text(inp, height=3, wrap="word", font=("PingFang SC", 12),
                              bg=CARD, fg=TEXT, insertbackground=HEADING_FG,
                              relief="flat", borderwidth=0, highlightthickness=0,
@@ -1673,6 +1830,25 @@ class HarnessGUI:
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
                                   font=("PingFang SC", 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
+        self.media_row = tk.Frame(inp, bg=CARD)
+        self.media_kind = tk.StringVar(value=self._media_kinds[0][0])
+        kind_box = ttk.Combobox(self.media_row, textvariable=self.media_kind,
+                                values=[k for k, _ in self._media_kinds],
+                                state="readonly", width=8, style="Media.TCombobox")
+        kind_box.pack(side="left", padx=(12, 6), pady=(0, 4))
+        kind_box.bind("<<ComboboxSelected>>", self._on_media_kind_change)
+        tk.Label(self.media_row, text=t("media.steps"), bg=CARD, fg=MUTED,
+                 font=("PingFang SC", 9)).pack(side="left")
+        self.media_steps = ttk.Entry(self.media_row, width=4, style="Settings.TEntry")
+        self.media_steps.insert(0, "4")
+        self.media_steps.pack(side="left", padx=(2, 8), pady=(0, 4))
+        tk.Label(self.media_row, text=t("media.seed"), bg=CARD, fg=MUTED,
+                 font=("PingFang SC", 9)).pack(side="left")
+        self.media_seed = ttk.Entry(self.media_row, width=7, style="Settings.TEntry")
+        self.media_seed.insert(0, "0")
+        self.media_seed.pack(side="left", padx=(2, 8), pady=(0, 4))
+        tk.Label(self.media_row, text=t("media.mode_hint"), bg=CARD, fg=CYAN_DARK,
+                 font=("PingFang SC", 9)).pack(side="left")
         self._entry_focus_out()
 
     def _entry_live_render(self, event=None):
@@ -1816,11 +1992,15 @@ class HarnessGUI:
         model_page = tk.Frame(body, bg=BG)
         perm_page = tk.Frame(body, bg=BG)
         ctx_page = tk.Frame(body, bg=BG)
-        for p in (model_page, perm_page, ctx_page):
+        media_page = tk.Frame(body, bg=BG)
+        task_page = tk.Frame(body, bg=BG)
+        for p in (model_page, perm_page, ctx_page, media_page, task_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)   # 叠放，靠 tkraise 切换
 
         sub_buttons = {}
-        sub_pages = {"model": model_page, "perm": perm_page, "context": ctx_page}
+        sub_pages = {"model": model_page, "perm": perm_page,
+                     "context": ctx_page, "media": media_page,
+                     "task": task_page}
         def show_sub(key):
             sub_pages[key].tkraise()
             for k, b in sub_buttons.items():
@@ -1828,7 +2008,9 @@ class HarnessGUI:
                                    else "Settings.Sub.TButton"))
         for key, label in (("model", t("settings.sub.model")),
                            ("perm", t("settings.sub.perm")),
-                           ("context", t("settings.sub.context"))):
+                           ("context", t("settings.sub.context")),
+                           ("media", t("settings.sub.media")),
+                           ("task", t("settings.sub.task"))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sub(k))
             b.pack(side="left", fill="y", padx=(0, 6))
@@ -1931,8 +2113,18 @@ class HarnessGUI:
 
         secL, fldL, fullL, rL = make_builder(left)
         secR, fldR, fullR, rR = make_builder(right)
+        media_card = tk.Frame(media_page, bg=CARD)
+        media_card.pack(side="top", fill="x")
+        secM, fldM, fullM, rM = make_builder(media_card)
+        # 协议自动识别，不再让用户选；保留隐藏变量供 _save_settings 使用
+        if "MEDIA_PROTOCOL" not in self.setting_vars:
+            self.setting_vars["MEDIA_PROTOCOL"] = tk.StringVar(
+                value=config_store.DEFAULTS["MEDIA_PROTOCOL"])
         secB, fldB, fullB, rB = make_builder(lower_perm)
         secC, fldC, fullC, rC = make_builder(lower_ctx)
+        task_card = tk.Frame(task_page, bg=CARD)
+        task_card.pack(side="top", fill="x")
+        secT, fldT, fullT, rT = make_builder(task_card)
 
         # ---- 左列：本地模型 ----
         secL(t("section.local"))
@@ -1948,6 +2140,32 @@ class HarnessGUI:
         fldR(t("field.base_url"), "DATA_BASE_URL")
         fldR(t("field.model"), "DATA_MODEL")
         fldR(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
+
+        # ---- 媒体生成（直接生成 / 原生工具）----
+        secM(t("section.media"))
+        fldM(t("field.media_base"), "MEDIA_BASE_URL")
+        fldM(t("field.media_model"), "MEDIA_MODEL")
+        fldM(t("field.media_key"), "MEDIA_API_KEY", secret=True)
+        # 视频工作流：URL 可独立填，模型名全部按 ComfyUI 文件名
+        secM(t("section.media_video"))
+        fldM(t("field.media_video_base"), "MEDIA_VIDEO_BASE_URL")
+        fldM(t("field.media_video_model"), "MEDIA_VIDEO_MODEL")
+        fldM(t("field.media_i2v_model"), "MEDIA_I2V_MODEL")
+        fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP")
+        fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE")
+        fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
+                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+              pady="hint_y")
+
+        # ---- 任务与超时（用户可调，单位秒）----
+        secT(t("section.task_limits"))
+        fldT(t("field.job_timeout"), "HARNESS_JOB_TIMEOUT")
+        fldT(t("field.task_wait"), "HARNESS_TASK_WAIT")
+        fldT(t("field.media_image_timeout"), "MEDIA_IMAGE_TIMEOUT")
+        fldT(t("field.media_video_timeout"), "MEDIA_VIDEO_TIMEOUT")
+        fullT(tk.Label(task_card, text=t("task.limits_hint"), bg=CARD, fg=MUTED,
+                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+              pady="hint_y")
 
         # ---- 下层：高级权限（横贯全宽）----
         secB(t("section.advanced"))
@@ -2066,7 +2284,8 @@ class HarnessGUI:
 
         _apply_scale(1.0)
         tab.update_idletasks()
-        needed = max(p.winfo_reqheight() for p in (model_page, perm_page, ctx_page))
+        needed = max(p.winfo_reqheight()
+                     for p in (model_page, perm_page, ctx_page, media_page, task_page))
 
         def _auto_scale(event=None):
             avail = event.height if event is not None else body.winfo_height()
@@ -2080,6 +2299,8 @@ class HarnessGUI:
             _apply_scale(f)
 
         body.bind("<Configure>", _auto_scale, add="+")
+        # 首次显示时页面还没映射，reqheight 可能不准；稍后再强制算一次
+        self.root.after(300, _auto_scale)
 
         # 保存按钮：内容区下方的固定条，切到任何子页都可见可点
         save_bar = tk.Frame(tab, bg=BG)
@@ -3742,6 +3963,9 @@ class HarnessGUI:
         text = self.entry.get("1.0", "end").strip()
         if not text or text == t("entry.placeholder"):
             return
+        if getattr(self, "media_var", None) is not None and self.media_var.get():
+            self._send_media(text)
+            return
         if self.busy:
             # 编排进行中：用户指示不打断，排队注入 inbox，下一轮生效
             runner = getattr(self.agent, "runner", None)
@@ -3761,12 +3985,114 @@ class HarnessGUI:
         self.send_btn.set_enabled(False)
         threading.Thread(target=self._worker, args=(text, images), daemon=True).start()
 
+    def _toggle_media_mode(self):
+        try:
+            if self.media_var.get():
+                self.media_row.pack(side="top", fill="x",
+                                    after=self._tools_frame)
+            else:
+                self.media_row.pack_forget()
+        except Exception:
+            pass
+
+    # 各类型的推荐步数：图 = SDXL Lightning 的 4 步；视频 = Wan 的 12 步
+    MEDIA_DEFAULT_STEPS = {"image": 4, "video": 12, "i2v": 12}
+
+    def _on_media_kind_change(self, event=None):
+        """切换图片/视频时把步数带到该类默认值；用户手填过就保持不动。"""
+        try:
+            kind = dict(self._media_kinds).get(self.media_kind.get(), "image")
+            cur = self.media_steps.get().strip()
+            if cur in ("", "4", "12"):
+                self.media_steps.delete(0, "end")
+                self.media_steps.insert(0, str(self.MEDIA_DEFAULT_STEPS.get(kind, 4)))
+        except Exception:
+            pass
+
+    def _send_media(self, text):
+        """直接生成：提交一个后台媒体任务（任务页可取消），不经过语言模型。"""
+        text = (text or "").strip()
+        if not text:
+            self._toast(t("media.need_prompt"), error=True)
+            return
+        kind = dict(self._media_kinds).get(self.media_kind.get(), "image")
+        try:
+            steps = int(self.media_steps.get().strip() or
+                        self.MEDIA_DEFAULT_STEPS.get(kind, 4))
+        except ValueError:
+            steps = self.MEDIA_DEFAULT_STEPS.get(kind, 4)
+        try:
+            seed = int(self.media_seed.get().strip() or "0") or None
+        except ValueError:
+            seed = None
+        # find_media_paths 图片/视频都会返回；图生视频只认图片
+        image = next((p for p in file_bridge.find_media_paths(self.ws, text)
+                      if p.suffix.lower() in file_bridge.IMAGE_EXT), None)
+        if kind == "i2v" and image is None:
+            self._toast(t("media.need_image"), error=True)
+            return
+        # 生成超时取用户配置（任务页同样可取消）
+        try:
+            vals = config_store.read_values(self.env_path)
+        except Exception:
+            vals = {}
+        tkey = "MEDIA_IMAGE_TIMEOUT" if kind == "image" else "MEDIA_VIDEO_TIMEOUT"
+        try:
+            timeout = int(vals.get(tkey) or 0)
+        except Exception:
+            timeout = 0
+        try:
+            rec = self.agent.submit_media(text, kind=kind, steps=steps, seed=seed,
+                                          image=str(image or ""), timeout=timeout)
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+            return
+        self.entry.delete("1.0", "end")
+        self._append_chat_msg(t("you"), t("media.prefix") + text)
+        note = t("media.submitted", id=rec.get("id", ""))
+        self._append_chat_msg(t("media.notice_role"), note)
+        self._toast(note)
+        if getattr(self, "_current_tab_key", "") == "tasks":
+            self._refresh_tasks()
+
+    def _on_media_event(self, info):
+        """媒体任务收尾回调（任务线程）：只投队列，上屏留在主线程。"""
+        self.q.put(("media_done", info or {}))
+
     def _worker(self, text, images=None):
         def progress(s):
             self.q.put(("log", s))
         try:
             ans = self.agent.chat(text, on_progress=progress, images=images)
             self.q.put(("answer", ans))
+        except Exception as e:
+            self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
+        finally:
+            self.q.put(("done", ""))
+
+    def _on_agent_wake(self, run_id):
+        """TaskRunner 在任务线程回调：只投队列，处理留在主线程。"""
+        self.q.put(("wake", run_id))
+
+    def _start_auto_turn(self):
+        """后台任务完成且当前空闲：自动起一轮汇总，不用用户再发消息。"""
+        if self.busy:
+            return
+        runner = getattr(self.agent, "runner", None)
+        if runner is None or not runner.has_inbox():
+            return
+        self.busy = True
+        self.send_btn.set_enabled(False)
+        self._toast(t("task.auto_wake"))
+        threading.Thread(target=self._auto_worker, daemon=True).start()
+
+    def _auto_worker(self):
+        def progress(s):
+            self.q.put(("log", s))
+        try:
+            ans = self.agent.resume_from_inbox(on_progress=progress)
+            if ans:
+                self.q.put(("answer", ans))
         except Exception as e:
             self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
         finally:
@@ -3779,6 +4105,13 @@ class HarnessGUI:
             self._check_system_theme()
         if not self.busy and self._poll_tick % 20 == 0:
             self._refresh_sessions()
+        # 「任务」页自动轮询（约 1s 一次，内容没变不重建）——不需要手动点刷新
+        if self._poll_tick % 10 == 0 and \
+                getattr(self, "_current_tab_key", "") == "tasks":
+            try:
+                self._refresh_tasks()
+            except Exception:
+                pass
         try:
             while True:
                 kind, payload = self.q.get_nowait()
@@ -3786,12 +4119,28 @@ class HarnessGUI:
                     pass
                 elif kind == "answer":
                     self._append_chat_msg("agent", payload)
+                elif kind == "media_done":
+                    info = payload or {}
+                    active = self.agent.sessions.active_id() or ""
+                    if (info.get("session") or "") in ("", active):
+                        role = "agent" if info.get("ok") else t("media.notice_role")
+                        self._append_chat_msg(role, info.get("text", ""))
+                    else:
+                        self._toast(t("media.done_other"))
+                    if getattr(self, "_current_tab_key", "") == "tasks":
+                        self._refresh_tasks()
                 elif kind == "confirm_exec":
                     ck, cdetail, cev = payload
                     self._show_exec_confirm(ck, cdetail, cev)
                 elif kind == "choice":
                     cq, copts, cev = payload
                     self._show_choice(cq, copts, cev)
+                elif kind == "wake":
+                    # 后台任务完成：空闲就立刻汇总；忙就记下来，本轮结束时再起
+                    if self.busy:
+                        self._wake_pending = True
+                    else:
+                        self._start_auto_turn()
                 elif kind == "done":
                     self.busy = False
                     self.send_btn.set_enabled(True)
@@ -3802,6 +4151,9 @@ class HarnessGUI:
                         self._after_mcp_change()   # 回复期间改过 MCP 勾选 → 现在重建工具
                     if getattr(self, "_current_tab_key", "") == "tasks":
                         self._refresh_tasks()
+                    if getattr(self, "_wake_pending", False):
+                        self._wake_pending = False
+                        self._start_auto_turn()
         except queue.Empty:
             pass
         self.root.after(100, self._poll)

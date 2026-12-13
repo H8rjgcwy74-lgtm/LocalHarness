@@ -46,10 +46,26 @@ DEFAULTS = {
     "HARNESS_HISTORY_TOOLS": "1",       # 1 = 注册 search_history / read_history（只读、默认只限当前会话）
     # 长期记忆写入门槛：always = 主 agent 弹确认后直接落盘；pending = 一律进待批准队列
     "HARNESS_MEMORY_CONFIRM": "always",
+    # 任务与超时（用户可调；秒）
+    "HARNESS_JOB_TIMEOUT": "600",       # run_bash/run_python/spawn_job 的单次上限（也是默认值）
+    "HARNESS_TASK_WAIT": "3600",        # 同一回合最多等后台结果多久，超出后由自动唤醒续跑
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
+    # 媒体生成（直接生成 / 原生工具）：用户自己填接口地址与模型
+    "MEDIA_PROTOCOL": "auto",                         # auto | comfyui | openai
+    "MEDIA_BASE_URL": "http://127.0.0.1:8188",
+    "MEDIA_MODEL": "sdxl_lightning_4step.safetensors",  # ComfyUI checkpoint / OpenAI 模型名
+    "MEDIA_API_KEY": "local",
+    # 视频工作流（ComfyUI）：URL 留空表示沿用 MEDIA_BASE_URL，模型名都按 ComfyUI 里的文件名填
+    "MEDIA_VIDEO_BASE_URL": "http://127.0.0.1:8188",
+    "MEDIA_VIDEO_MODEL": "wan2.1_t2v_1.3B_bf16.safetensors",
+    "MEDIA_I2V_MODEL": "wan2.1_vace_1.3B_fp16.safetensors",
+    "MEDIA_VIDEO_CLIP": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "MEDIA_VIDEO_VAE": "wan_2.1_vae.safetensors",
+    "MEDIA_IMAGE_TIMEOUT": "600",       # 图片生成超时（秒）
+    "MEDIA_VIDEO_TIMEOUT": "3600",      # 视频生成超时（秒）
 }
-SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY"}
+SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY"}
 CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
 
 

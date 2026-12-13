@@ -41,6 +41,7 @@ class TaskRunner:
         self._cancel: dict[str, threading.Event] = {}
         self._procs: dict[str, Any] = {}          # exec 任务的 Popen 句柄，供精确 kill
         self._exec_executor: Callable[..., str] | None = None  # exec（纯进程）执行器
+        self._media_executor: Callable[..., str] | None = None  # 媒体生成执行器
         # outstanding：已 submit 但结果尚未投递到 inbox 的任务数。
         # 用于编排循环的停止判断，消除「状态已 finish 但 inbox 还没 put」的竞态窗口。
         self._outstanding = 0
@@ -101,10 +102,11 @@ class TaskRunner:
     def submit(self, prompt: str, *, mode: str = "parallel",
                session_id: str = "", depends_on: str | None = None,
                kind: str = "agent", payload: dict | None = None) -> dict:
-        """创建后台任务。mode: parallel | serial；kind: agent(子代理) | exec(纯命令)。
-        payload: exec 任务的执行参数（command/language/timeout），不写进 prompt 展示。
-        返回任务元数据。"""
-        kind = "exec" if kind == "exec" else "agent"
+        """创建后台任务。mode: parallel | serial；
+        kind: agent(子代理) | exec(纯命令) | media(媒体生成)。
+        payload: 执行参数（exec: command/language/timeout；media: kind/steps/seed/...），
+        不写进 prompt 展示。返回任务元数据。"""
+        kind = kind if kind in ("exec", "media") else "agent"
         run_id = "r_" + uuid.uuid4().hex[:12]
         rec = {
             "id": run_id,
@@ -120,12 +122,14 @@ class TaskRunner:
             "result_preview": "",
             "error": "",
         }
-        if kind == "exec" and payload:
+        if kind in ("exec", "media") and payload:
             rec["payload"] = dict(payload)
         with self._lock:
             self._runs[run_id] = rec
             self._cancel[run_id] = threading.Event()
-            self._outstanding += 1
+            # media 是纯后台生成：不参与「同回合等待」的计数，用户可继续聊天
+            if kind != "media":
+                self._outstanding += 1
             self._persist(run_id)
         self._audit("task.start", run_id, {"mode": rec["mode"], "kind": kind,
                                            "prompt": prompt[:400]}, session_id)
@@ -159,6 +163,22 @@ class TaskRunner:
                         return
                     # exec 执行器签名 fn(prompt, run_id, cancel_event, payload)
                     result = executor(prompt, run_id, ev, payload or {})
+                elif kind == "media":
+                    executor = self._media_executor
+                    if executor is None:
+                        self._finish(run_id, "[MEDIA_ERROR] no media executor configured",
+                                     ok=False, kind=kind)
+                        return
+                    # media 执行器签名 fn(prompt, run_id, cancel_event, payload)
+                    result = executor(prompt, run_id, ev, payload or {})
+                    # 取消优先；否则 MEDIA_ERR| / MEDIA_EXC| 表示失败（保留结构化原因给回调翻译）
+                    if ev is not None and ev.is_set():
+                        self._finish(run_id, result, ok=False,
+                                     cancelled=True, kind=kind)
+                        return
+                    if str(result).startswith(("MEDIA_ERR|", "MEDIA_EXC|")):
+                        self._finish(run_id, result, ok=False, kind=kind)
+                        return
                 else:
                     executor = getattr(self, "_executor", None)
                     if executor is None:
@@ -181,6 +201,10 @@ class TaskRunner:
     def set_exec_executor(self, fn: Callable[..., str]):
         """注入 exec 纯进程执行器 fn(prompt, run_id, cancel_event, payload) -> result_text。"""
         self._exec_executor = fn
+
+    def set_media_executor(self, fn: Callable[..., str]):
+        """注入媒体生成执行器 fn(prompt, run_id, cancel_event, payload) -> result_text。"""
+        self._media_executor = fn
 
     def register_proc(self, run_id: str, proc: Any):
         """exec 执行器启动子进程后登记句柄，供 cancel() 精确杀进程。"""
@@ -215,11 +239,14 @@ class TaskRunner:
             except Exception:
                 pass
         # 投递到 inbox（含取消标记与 kind，让主 agent 选合适的包装）
+        # media 结果不进 inbox：由 GUI 直接上屏，避免再触发一轮模型汇总。
         # 先投递再减 outstanding：编排循环看到 outstanding=0 时，结果一定已在 inbox 里
-        self._inbox.put((run_id, str(result), ok and not cancelled, kind))
+        if kind != "media":
+            self._inbox.put((run_id, str(result), ok and not cancelled, kind))
         with self._lock:
             self._procs.pop(run_id, None)   # 清理可能残留的进程句柄
-            self._outstanding = max(0, self._outstanding - 1)
+            if kind != "media":
+                self._outstanding = max(0, self._outstanding - 1)
 
     def cancel(self, run_id: str) -> bool:
         ev = self._cancel.get(run_id)
@@ -298,7 +325,7 @@ class TaskRunner:
             if run_id in self._cancel:
                 self._cancel[run_id].set()   # 先取消运行中任务
             rec = self._runs.get(run_id, {})
-            if rec.get("status") in ("pending", "running"):
+            if rec.get("status") in ("pending", "running") and rec.get("kind") != "media":
                 self._outstanding = max(0, self._outstanding - 1)
             self._runs.pop(run_id, None)
             self._cancel.pop(run_id, None)
