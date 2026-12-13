@@ -211,7 +211,7 @@
 
 ### 高级权限（默认关闭）
 
-五个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
+六个开关（五个权限 + 一个只读降噪），保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
 
 - **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权）、**程序自身的源码/资源目录始终只读**（防 agent 改写自己的代码留下持久后门；源码模式与打包模式、macOS/Windows/Linux 一致生效，workspace 子树不受此限），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。**Windows 上没有 bash，注册的是 `run_cmd`（直接用系统自带的 cmd.exe，不需要装 Git Bash / WSL）**，语法按 cmd 写。

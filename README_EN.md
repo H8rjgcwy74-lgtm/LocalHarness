@@ -211,7 +211,7 @@ Settings:
 
 ### Advanced permissions (off by default)
 
-Five switches, effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
+Six switches — five permission switches plus the read-only auto-approval — effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
 
 - **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too. Exceptions: `skills/` and `references/` stay read-only (so the agent cannot write `.trusted` and escalate itself), the **program's own source/resource directory stays read-only** (so the agent cannot rewrite its own code to leave a persistent backdoor; applies to source and bundled installs on macOS/Windows/Linux, while the workspace subtree is exempt), plus the hard forbidden list below.
 - **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide. **On Windows there is no bash: the shell tool is `run_cmd`, using the built-in cmd.exe, so no Git Bash / WSL is required** — write cmd syntax.
