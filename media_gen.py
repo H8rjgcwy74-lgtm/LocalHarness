@@ -203,6 +203,60 @@ def _comfy_t2i(base, model, prompt, *, width, height, steps, seed, out_dir,
     return _run_graph(base, graph, out_dir, timeout, on_progress, cancel)
 
 
+CHROMA_CLIP = "t5xxl_fp8_e4m3fn_scaled.safetensors"
+CHROMA_VAE = "ae.safetensors"
+
+
+def _is_chroma(model: str) -> bool:
+    return "chroma" in str(model or "").lower()
+
+
+def _comfy_chroma(base, model, prompt, *, width, height, steps, seed, out_dir,
+                  on_progress, cancel=None, timeout=900, image=None,
+                  denoise: float = 1.0) -> Path:
+    """Chroma1-HD：UNET + T5 + Flux VAE；image 非空时走图生图。"""
+    graph = {
+        "1": {"class_type": "UNETLoader",
+              "inputs": {"unet_name": model, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": CHROMA_CLIP, "type": "chroma",
+                         "device": "default"}},
+        "3": {"class_type": "VAELoader",
+              "inputs": {"vae_name": CHROMA_VAE}},
+        "13": {"class_type": "T5TokenizerOptions",
+               "inputs": {"clip": ["2", 0], "min_padding": 1, "min_length": 0}},
+        "4": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": prompt, "clip": ["13", 0]}},
+        "5": {"class_type": "CLIPTextEncode",
+              "inputs": {"text": NEG_T2I, "clip": ["13", 0]}},
+        "6": {"class_type": "ModelSamplingAuraFlow",
+              "inputs": {"model": ["1", 0], "shift": 1.0}},
+        "7": {"class_type": "KSampler",
+              "inputs": {"seed": seed, "steps": steps, "cfg": 3.5,
+                         "sampler_name": "euler", "scheduler": "beta",
+                         "denoise": denoise, "model": ["6", 0],
+                         "positive": ["4", 0], "negative": ["5", 0],
+                         "latent_image": None}},
+        "8": {"class_type": "VAEDecode",
+              "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage",
+              "inputs": {"filename_prefix": "generated/chroma", "images": ["8", 0]}},
+    }
+    if image is not None:
+        name = _upload_comfy(base, Path(image))
+        graph["10"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        graph["11"] = {"class_type": "VAEEncode",
+                       "inputs": {"pixels": ["10", 0], "vae": ["3", 0]}}
+        graph["7"]["inputs"]["latent_image"] = ["11", 0]
+        graph["7"]["inputs"]["denoise"] = denoise
+    else:
+        graph["12"] = {"class_type": "EmptySD3LatentImage",
+                       "inputs": {"width": width, "height": height,
+                                  "batch_size": 1}}
+        graph["7"]["inputs"]["latent_image"] = ["12", 0]
+    return _run_graph(base, graph, out_dir, timeout, on_progress, cancel)
+
+
 def _comfy_t2v(base, prompt, *, model, clip, vae, width, height, length,
                steps, seed, out_dir, on_progress, cancel=None, timeout=3600) -> Path:
     graph = {
@@ -348,10 +402,16 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         seed = int(time.time()) % 2_000_000_000
     if timeout is None:
         timeout = 3600 if kind in ("video", "i2v") else 600
-    if kind == "image":
+    chroma = _is_chroma(model)
+    if chroma:
+        # Chroma 9B 未蒸馏，1024² 在 24G Mac 上要十几分钟，别被默认 600s 误杀
+        timeout = max(float(timeout or 0), 1800.0)
+    if kind in ("image", "i2i"):
         width = width or 1024
         height = height or 1024
-        steps = steps or 4
+        steps = steps or (26 if chroma else 4)
+        if chroma and steps < 10:
+            steps = 26          # Chroma 是未蒸馏模型，4 步会糊
     else:
         width = width or 832
         height = height or 480
@@ -364,10 +424,25 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         on_progress(f"提交 {kind} 任务：{prompt[:60]}")
     if protocol == "comfyui":
         if kind == "image":
+            if chroma:
+                return _comfy_chroma(base, model, prompt, width=width,
+                                     height=height, steps=steps, seed=seed,
+                                     out_dir=out_dir, on_progress=on_progress,
+                                     cancel=cancel, timeout=timeout)
             return _comfy_t2i(base, model, prompt, width=width, height=height,
                               steps=steps, seed=seed, out_dir=out_dir,
                               on_progress=on_progress, cancel=cancel,
                               timeout=timeout)
+        if kind == "i2i":
+            if image is None or not Path(image).is_file():
+                raise MediaError("media.err.image_required")
+            if not chroma:
+                raise MediaError("media.err.chroma_required")
+            return _comfy_chroma(base, model, prompt, width=width,
+                                 height=height, steps=steps, seed=seed,
+                                 out_dir=out_dir, on_progress=on_progress,
+                                 cancel=cancel, timeout=timeout,
+                                 image=Path(image), denoise=0.6)
         clip = video_clip or DEFAULT_VIDEO_CLIP
         vae = video_vae or DEFAULT_VIDEO_VAE
         if kind == "video":
@@ -391,6 +466,8 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         raise MediaError("media.err.unknown_kind", kind=kind)
     if protocol == "openai":
         if kind != "image":
+            if kind == "i2i":
+                raise MediaError("media.err.chroma_required")
             raise MediaError("media.err.openai_video")
         return _openai_image(base, api_key, model, prompt, width=width,
                              height=height, out_dir=out_dir, on_progress=on_progress)

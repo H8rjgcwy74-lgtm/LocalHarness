@@ -138,12 +138,20 @@ The protocol is auto-detected: anything answering `/system_stats` is treated as 
 
 Start ComfyUI first (it listens on `127.0.0.1:8188` by default), then enable the toggle. If it is unreachable the chat says "Cannot reach <address>: <reason>".
 
+**Optional: Chroma1-HD (uncensored, text→image + image→image)**
+
+- `models/diffusion_models/Chroma1-HD-fp8mixed.safetensors` (~9.2 GB)
+- `models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors` (~5.2 GB)
+- `models/vae/ae.safetensors` (~0.3 GB)
+
+About 14.4 GB total, no extra plugins. Set Settings → Media → Model to the Chroma file; image mode switches to the Chroma workflow and image→image uses it too. On a 24 GB Mac expect ~4–5 min at 512² and ~15–20 min at 1024²; Chroma always gets at least a 1800 s timeout.
+
 The video presets are fixed to **Wan 2.1 1.3B**: T2V for text→video and VACE for image→video. The settings fields are the file names of those UNets plus the matching CLIP / VAE, and ComfyUI must have the Wan 2.1 nodes available. Switching to another model family (Hunyuan, LTX, …) is not just a rename — it requires editing the workflows in `media_gen.py`.
 
 **The three inputs**:
 
-- **Kind**: image / video / image→video. Image→video needs a picture in the message — an upload or a workspace path both work; only the first image is used (video paths are never taken as the reference).
-- **Steps**: sampling iterations. Image defaults to 4 — SDXL Lightning is a 4-step distilled model, so 4 is the design value; raising it only costs time and can wreck the image. Video defaults to 12 — fewer is faster but blurrier/wobblier, more adds a little detail with linearly growing time (each video step is far more expensive than an image step). Switching kind brings up that kind's default; a number you typed yourself is kept.
+- **Kind**: image / image→image / video / image→video. Image→image and image→video both need a picture in the message (upload or workspace path; only the first image is used).
+- **Steps**: sampling iterations. Image defaults to 4 — SDXL Lightning is a 4-step distilled model, so 4 is the design value. If the model name contains Chroma, it runs 26 steps automatically (anything below 10 is raised to 26); image→image defaults to 26. Video defaults to 12 — fewer is faster but blurrier/wobblier, more adds a little detail with linearly growing time (each video step is far more expensive than an image step). Switching kind brings up that kind's default; a number you typed yourself is kept.
 - **Seed**: initial noise. `0` means random each time; a fixed number reproduces the same image/clip with the same prompt and parameters. Lock a seed when comparing prompt variants so the prompt is the only variable.
 
 **Outputs and sessions**:
@@ -156,6 +164,7 @@ The video presets are fixed to **Wan 2.1 1.3B**: T2V for text→video and VACE f
 
 **Limitations**:
 
+- Image→image requires Chroma: set Settings → Media → Model to `Chroma1-HD-fp8mixed.safetensors`; an SDXL checkpoint is text→image only.
 - Video kinds are ComfyUI-only; the OpenAI-compatible protocol supports text→image only and ignores steps/seed.
 - Video is fixed at 832×480, 33 frames (16 fps, ~2 s); size and duration are not exposed in the UI yet.
 - Video model names are configurable, but the workflow structure is fixed (Wan T2V / VACE); a different model family needs edits in `media_gen.py`.

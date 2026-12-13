@@ -342,15 +342,17 @@ TEXT: dict[str, dict[str, str]] = {
                           "en": "Model (ComfyUI file name / OpenAI model)"},
     "field.media_key": {"zh": "API key", "en": "API key"},
     "media.cfg_hint": {"zh": "协议自动识别（能应答 /system_stats 的按 ComfyUI，否则按 OpenAI 兼容接口）。"
-                             "模型名都按 ComfyUI models 目录里的文件名填。",
+                             "模型名都按 ComfyUI models 目录里的文件名填；模型名含 Chroma 时自动走 Chroma 工作流，并启用图生图。",
                        "en": "The protocol is detected automatically (ComfyUI if /system_stats "
                              "answers, otherwise OpenAI-compatible). Model names must match the "
-                             "files under ComfyUI's models folders."},
+                             "files under ComfyUI's models folders. A model containing Chroma uses "
+                             "the Chroma workflow and enables image→image."},
     "media.mode": {"zh": "直接生成媒体", "en": "Direct media"},
     "media.mode_hint": {"zh": "语言模型被跳过", "en": "Language model skipped"},
     "media.kind.image": {"zh": "图片", "en": "Image"},
     "media.kind.video": {"zh": "视频", "en": "Video"},
     "media.kind.i2v": {"zh": "图生视频", "en": "Image→video"},
+    "media.kind.i2i": {"zh": "图生图", "en": "Image→image"},
     "media.steps": {"zh": "步数", "en": "Steps"},
     "media.seed": {"zh": "Seed", "en": "Seed"},
     "media.done": {"zh": "已生成", "en": "Generated"},
@@ -382,8 +384,10 @@ TEXT: dict[str, dict[str, str]] = {
                               "en": "Cannot reach {base}: {detail}"},
     "media.err.frames": {"zh": "视频帧数必须是 4n+1（例如 33 / 81）",
                          "en": "Video frames must be 4n+1 (e.g. 33 / 81)"},
-    "media.err.image_required": {"zh": "图生视频需要一张参考图",
-                                 "en": "Image→video needs a reference image"},
+    "media.err.image_required": {"zh": "图生视频 / 图生图需要一张参考图",
+                                 "en": "Image→video / image→image needs a reference image"},
+    "media.err.chroma_required": {"zh": "图生图需要 Chroma 模型：把「设置 → 媒体 → 模型」填成 Chroma1-HD-fp8mixed.safetensors",
+                                  "en": "Image→image requires Chroma: set Settings → Media → Model to Chroma1-HD-fp8mixed.safetensors"},
     "media.err.unknown_kind": {"zh": "未知生成类型：{kind}", "en": "Unknown media kind: {kind}"},
     "media.err.openai_video": {"zh": "OpenAI 兼容协议目前只支持文生图；视频请用 ComfyUI 工作流",
                                "en": "OpenAI-compatible endpoints support text→image only; use a ComfyUI workflow for video"},

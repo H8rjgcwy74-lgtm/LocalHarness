@@ -1809,6 +1809,7 @@ class HarnessGUI:
         # 直接生成：跳过语言模型，直接调媒体模型
         self.media_var = tk.BooleanVar(value=False)
         self._media_kinds = [(t("media.kind.image"), "image"),
+                             (t("media.kind.i2i"), "i2i"),
                              (t("media.kind.video"), "video"),
                              (t("media.kind.i2v"), "i2v")]
         ttk.Checkbutton(tools, text=t("media.mode"), variable=self.media_var,
@@ -4222,14 +4223,14 @@ class HarnessGUI:
             pass
 
     # 各类型的推荐步数：图 = SDXL Lightning 的 4 步；视频 = Wan 的 12 步
-    MEDIA_DEFAULT_STEPS = {"image": 4, "video": 12, "i2v": 12}
+    MEDIA_DEFAULT_STEPS = {"image": 4, "i2i": 26, "video": 12, "i2v": 12}
 
     def _on_media_kind_change(self, event=None):
         """切换图片/视频时把步数带到该类默认值；用户手填过就保持不动。"""
         try:
             kind = self.media_kind.get() or "image"
             cur = self.media_steps.get().strip()
-            if cur in ("", "4", "12"):
+            if cur in ("", "4", "12", "26"):
                 self.media_steps.delete(0, "end")
                 self.media_steps.insert(0, str(self.MEDIA_DEFAULT_STEPS.get(kind, 4)))
         except Exception:
@@ -4254,7 +4255,7 @@ class HarnessGUI:
         # find_media_paths 图片/视频都会返回；图生视频只认图片
         image = next((p for p in file_bridge.find_media_paths(self.ws, text)
                       if p.suffix.lower() in file_bridge.IMAGE_EXT), None)
-        if kind == "i2v" and image is None:
+        if kind in ("i2v", "i2i") and image is None:
             self._toast(t("media.need_image"), error=True)
             return
         # 生成超时取用户配置（任务页同样可取消）
@@ -4262,7 +4263,9 @@ class HarnessGUI:
             vals = config_store.read_values(self.env_path)
         except Exception:
             vals = {}
-        tkey = "MEDIA_IMAGE_TIMEOUT" if kind == "image" else "MEDIA_VIDEO_TIMEOUT"
+        if kind in ("image", "i2i") and "chroma" in str(vals.get("MEDIA_MODEL") or "").lower() and steps < 10:
+            steps = 26
+        tkey = "MEDIA_IMAGE_TIMEOUT" if kind in ("image", "i2i") else "MEDIA_VIDEO_TIMEOUT"
         try:
             timeout = int(vals.get(tkey) or 0)
         except Exception:
