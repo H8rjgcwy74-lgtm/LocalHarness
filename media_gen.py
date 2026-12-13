@@ -23,8 +23,13 @@ NEG_VIDEO = (
 )
 
 # 默认模型名（都可被配置覆盖）
-DEFAULT_T2V_MODEL = "wan2.1_t2v_1.3B_bf16.safetensors"
-DEFAULT_I2V_MODEL = "wan2.1_vace_1.3B_fp16.safetensors"
+DEFAULT_T2V_MODEL = "Wan2.1-T2V-1.3B"
+DEFAULT_I2V_MODEL = "Wan2.1-VACE-1.3B"
+# 官方模型名 → ComfyUI 里的单文件权重名（用户也可以直接填文件名）
+_VIDEO_MODEL_FILES = {
+    "Wan2.1-T2V-1.3B": "wan2.1_t2v_1.3B_bf16.safetensors",
+    "Wan2.1-VACE-1.3B": "wan2.1_vace_1.3B_fp16.safetensors",
+}
 DEFAULT_VIDEO_CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 DEFAULT_VIDEO_VAE = "wan_2.1_vae.safetensors"
 
@@ -581,7 +586,8 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         vae = video_vae or DEFAULT_VIDEO_VAE
         if kind == "video":
             return _comfy_t2v(base, prompt,
-                              model=video_model or DEFAULT_T2V_MODEL,
+                              model=_VIDEO_MODEL_FILES.get(video_model or DEFAULT_T2V_MODEL,
+                                                             video_model or DEFAULT_T2V_MODEL),
                               clip=clip, vae=vae,
                               width=width, height=height, length=length,
                               steps=steps, seed=seed, out_dir=out_dir,
@@ -591,7 +597,8 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
             if image is None or not Path(image).is_file():
                 raise MediaError("media.err.image_required")
             return _comfy_i2v(base, Path(image), prompt,
-                              model=i2v_model or DEFAULT_I2V_MODEL,
+                              model=_VIDEO_MODEL_FILES.get(i2v_model or DEFAULT_I2V_MODEL,
+                                                             i2v_model or DEFAULT_I2V_MODEL),
                               clip=clip, vae=vae,
                               width=width, height=height, length=length,
                               steps=steps, seed=seed, out_dir=out_dir,

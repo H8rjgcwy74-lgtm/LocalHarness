@@ -128,17 +128,17 @@
 
 **本机 ComfyUI 的默认模型**（放到 ComfyUI 的 models 下；文件名可在设置里改）：
 
-| 用途 | 目录 | 默认文件名 | 大小 |
+| 用途 | 目录 | 默认模型 / 文件 | 大小 |
 |---|---|---|---|
 | 文生图 | `checkpoints/` | `sdxl_lightning_4step.safetensors` | 约 6.5 GB |
-| 文生视频 | `diffusion_models/` | `wan2.1_t2v_1.3B_bf16.safetensors` | 约 2.7 GB |
-| 图生视频 | `diffusion_models/` | `wan2.1_vace_1.3B_fp16.safetensors` | 约 4.0 GB |
+| 文生视频 | `diffusion_models/` | `Wan2.1-T2V-1.3B`（文件 `wan2.1_t2v_1.3B_bf16.safetensors`） | 约 2.7 GB |
+| 图生视频 | `diffusion_models/` | `Wan2.1-VACE-1.3B`（文件 `wan2.1_vace_1.3B_fp16.safetensors`） | 约 4.0 GB |
 | 文本编码器（视频用） | `text_encoders/` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | 约 6.3 GB |
 | VAE（视频用） | `vae/` | `wan_2.1_vae.safetensors` | 约 247 MB |
 
 先启动 ComfyUI（默认监听 `127.0.0.1:8188`），回到对话页勾选开关即可。连不上会在对话里报「连不上 <地址>：<原因>」。
 
-**可选：Chroma1-HD（无审查，文生图 + 图生图）**
+**可选：Chroma1-HD（文生图 + 图生图，非默认预设）**
 
 - `models/diffusion_models/Chroma1-HD-fp8mixed.safetensors`（约 9.2 GB）
 - `models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors`（约 5.2 GB）
@@ -146,7 +146,7 @@
 
 合计约 14.4 GB，不需要额外插件。把「设置 → 媒体 → 模型」改成 Chroma 文件名后，图片类型自动走 Chroma 工作流，图生图也用它。Chroma 在 24G Mac 上 512² 约 4–5 分钟、1024² 约 15–20 分钟，代码会给它至少 1800 秒的超时。
 
-视频侧的预设固定为 **Wan 2.1 1.3B** 两套工作流：文生视频用 T2V、图生视频用 VACE。设置里填的是这两个 UNet 及配套 CLIP / VAE 的文件名，ComfyUI 里也要有 Wan 2.1 的节点环境。换成其它模型族（Hunyuan、LTX 等）不是改文件名就行，需要改 `media_gen.py` 里的工作流。
+视频侧的预设是官方 **Wan 2.1 1.3B** 两套工作流：模型名 `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B`，程序会自动映射到对应的 ComfyUI 单文件权重；就是官方权重，不是特殊微调版本。设置里填的是这两个 UNet 及配套 CLIP / VAE 的文件名，ComfyUI 里也要有 Wan 2.1 的节点环境。换成其它模型族（Hunyuan、LTX 等）不是改文件名就行，需要改 `media_gen.py` 里的工作流。
 
 **三个输入件**：
 

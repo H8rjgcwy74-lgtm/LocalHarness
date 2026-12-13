@@ -128,17 +128,17 @@ The protocol is auto-detected: anything answering `/system_stats` is treated as 
 
 **Default models for a local ComfyUI** (drop them into ComfyUI's models folders; names are editable in Settings):
 
-| Use | Folder | Default file name | Size |
+| Use | Folder | Default model / file | Size |
 |---|---|---|---|
 | Text→image | `checkpoints/` | `sdxl_lightning_4step.safetensors` | ~6.5 GB |
-| Text→video | `diffusion_models/` | `wan2.1_t2v_1.3B_bf16.safetensors` | ~2.7 GB |
-| Image→video | `diffusion_models/` | `wan2.1_vace_1.3B_fp16.safetensors` | ~4.0 GB |
+| Text→video | `diffusion_models/` | `Wan2.1-T2V-1.3B` (file `wan2.1_t2v_1.3B_bf16.safetensors`) | ~2.7 GB |
+| Image→video | `diffusion_models/` | `Wan2.1-VACE-1.3B` (file `wan2.1_vace_1.3B_fp16.safetensors`) | ~4.0 GB |
 | Text encoder (video) | `text_encoders/` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | ~6.3 GB |
 | VAE (video) | `vae/` | `wan_2.1_vae.safetensors` | ~247 MB |
 
 Start ComfyUI first (it listens on `127.0.0.1:8188` by default), then enable the toggle. If it is unreachable the chat says "Cannot reach <address>: <reason>".
 
-**Optional: Chroma1-HD (uncensored, text→image + image→image)**
+**Optional: Chroma1-HD (text→image + image→image, not a default preset)**
 
 - `models/diffusion_models/Chroma1-HD-fp8mixed.safetensors` (~9.2 GB)
 - `models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors` (~5.2 GB)
@@ -146,7 +146,7 @@ Start ComfyUI first (it listens on `127.0.0.1:8188` by default), then enable the
 
 About 14.4 GB total, no extra plugins. Set Settings → Media → Model to the Chroma file; image mode switches to the Chroma workflow and image→image uses it too. On a 24 GB Mac expect ~4–5 min at 512² and ~15–20 min at 1024²; Chroma always gets at least a 1800 s timeout.
 
-The video presets are fixed to **Wan 2.1 1.3B**: T2V for text→video and VACE for image→video. The settings fields are the file names of those UNets plus the matching CLIP / VAE, and ComfyUI must have the Wan 2.1 nodes available. Switching to another model family (Hunyuan, LTX, …) is not just a rename — it requires editing the workflows in `media_gen.py`.
+The video presets are the official **Wan 2.1 1.3B** workflows: model names `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B`, mapped automatically to the corresponding ComfyUI single-file weights. They are the official weights, not a special fine-tune. The settings fields are the file names of those UNets plus the matching CLIP / VAE, and ComfyUI must have the Wan 2.1 nodes available. Switching to another model family (Hunyuan, LTX, …) is not just a rename — it requires editing the workflows in `media_gen.py`.
 
 **The three inputs**:
 

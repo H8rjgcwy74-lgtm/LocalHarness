@@ -59,8 +59,8 @@ DEFAULTS = {
     "MEDIA_API_KEY": "local",
     # 视频工作流（ComfyUI）：URL 留空表示沿用 MEDIA_BASE_URL，模型名都按 ComfyUI 里的文件名填
     "MEDIA_VIDEO_BASE_URL": "http://127.0.0.1:8188",
-    "MEDIA_VIDEO_MODEL": "wan2.1_t2v_1.3B_bf16.safetensors",
-    "MEDIA_I2V_MODEL": "wan2.1_vace_1.3B_fp16.safetensors",
+    "MEDIA_VIDEO_MODEL": "Wan2.1-T2V-1.3B",                 # 官方名；保存时映射到 ComfyUI 文件名
+    "MEDIA_I2V_MODEL": "Wan2.1-VACE-1.3B",                # 官方名；保存时映射到 ComfyUI 文件名
     "MEDIA_VIDEO_CLIP": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
     "MEDIA_VIDEO_VAE": "wan_2.1_vae.safetensors",
     # OpenAI 兼容协议的可选路径（服务商不一致时可改 .env）
