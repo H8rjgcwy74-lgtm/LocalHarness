@@ -26,6 +26,7 @@ from harness_core import (
 )
 import config_store
 import skill_manager
+import tts
 import file_bridge
 import md_render
 
@@ -1121,7 +1122,7 @@ class HarnessGUI:
         # 不会出现系统焦点框；点选后立即收焦点回窗口。
         def _pick_source(v):
             src_var.set(v)
-            src_btn.set_text(v)
+            src_btn.set_text(v + "  ▾")
             render()
 
         def _popup_source():
@@ -1136,7 +1137,7 @@ class HarnessGUI:
                            bd=0, relief="flat")
         for _v in ("all", "agent", "user"):
             src_menu.add_command(label=_v, command=lambda v=_v: _pick_source(v))
-        src_btn = self._btn(tools, "all", _popup_source, parent_bg=BG,
+        src_btn = self._btn(tools, "all  ▾", _popup_source, parent_bg=BG,
                             radius=8, padx=10, pady=4)
         src_btn.pack(side="left")
         self._btn(tools, t("memory.edit_md"),
@@ -1830,13 +1831,39 @@ class HarnessGUI:
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
                                   font=("PingFang SC", 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
+        # 朗读：合成/播放期间显示，可随时打断
+        self.tts_stop_btn = self._btn(inp, t("tts.stop"), self._stop_tts,
+                                      parent_bg=CARD, radius=12, padx=12, pady=8,
+                                      font=("PingFang SC", 11))
+        self._tts_proc = None
+        self._tts_gen = 0
         self.media_row = tk.Frame(inp, bg=CARD)
-        self.media_kind = tk.StringVar(value=self._media_kinds[0][0])
-        kind_box = ttk.Combobox(self.media_row, textvariable=self.media_kind,
-                                values=[k for k, _ in self._media_kinds],
-                                state="readonly", width=8, style="Media.TCombobox")
-        kind_box.pack(side="left", padx=(12, 6), pady=(0, 4))
-        kind_box.bind("<<ComboboxSelected>>", self._on_media_kind_change)
+        self.media_kind = tk.StringVar(value="image")
+        _mk_labels = [l for l, _ in self._media_kinds]
+        _mk_codes = [c for _, c in self._media_kinds]
+
+        def _pick_mk(i):
+            self.media_kind.set(_mk_codes[i])
+            mk_btn.set_text(_mk_labels[i] + "  ▾")
+            self._on_media_kind_change()
+
+        mk_menu = tk.Menu(self.media_row, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                          activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                          bd=0, relief="flat")
+        for _i, _l in enumerate(_mk_labels):
+            mk_menu.add_command(label=_l, command=lambda i=_i: _pick_mk(i))
+
+        def _popup_mk():
+            try:
+                mk_menu.tk_popup(mk_btn.winfo_rootx(),
+                                 mk_btn.winfo_rooty() + mk_btn.winfo_height())
+            finally:
+                mk_menu.grab_release()
+
+        mk_btn = self._btn(self.media_row, _mk_labels[0] + "  ▾", _popup_mk,
+                           parent_bg=CARD, radius=8, padx=8, pady=3,
+                           font=("PingFang SC", 9))
+        mk_btn.pack(side="left", padx=(12, 6), pady=(0, 4))
         tk.Label(self.media_row, text=t("media.steps"), bg=CARD, fg=MUTED,
                  font=("PingFang SC", 9)).pack(side="left")
         self.media_steps = ttk.Entry(self.media_row, width=4, style="Settings.TEntry")
@@ -1994,13 +2021,14 @@ class HarnessGUI:
         ctx_page = tk.Frame(body, bg=BG)
         media_page = tk.Frame(body, bg=BG)
         task_page = tk.Frame(body, bg=BG)
-        for p in (model_page, perm_page, ctx_page, media_page, task_page):
+        tts_page = tk.Frame(body, bg=BG)
+        for p in (model_page, perm_page, ctx_page, media_page, task_page, tts_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)   # 叠放，靠 tkraise 切换
 
         sub_buttons = {}
         sub_pages = {"model": model_page, "perm": perm_page,
                      "context": ctx_page, "media": media_page,
-                     "task": task_page}
+                     "task": task_page, "tts": tts_page}
         def show_sub(key):
             sub_pages[key].tkraise()
             for k, b in sub_buttons.items():
@@ -2010,7 +2038,8 @@ class HarnessGUI:
                            ("perm", t("settings.sub.perm")),
                            ("context", t("settings.sub.context")),
                            ("media", t("settings.sub.media")),
-                           ("task", t("settings.sub.task"))):
+                           ("task", t("settings.sub.task")),
+                           ("tts", t("settings.sub.tts"))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sub(k))
             b.pack(side="left", fill="y", padx=(0, 6))
@@ -2125,6 +2154,40 @@ class HarnessGUI:
         task_card = tk.Frame(task_page, bg=CARD)
         task_card.pack(side="top", fill="x")
         secT, fldT, fullT, rT = make_builder(task_card)
+        tts_canvas = tk.Canvas(tts_page, bg=BG, highlightthickness=0, bd=0)
+        tts_sb = tk.Scrollbar(tts_page, orient="vertical", command=tts_canvas.yview,
+                              width=10, bg=BG, troughcolor=BG, relief="flat",
+                              bd=0, highlightthickness=0)
+        tts_canvas.configure(yscrollcommand=tts_sb.set)
+        tts_canvas.pack(side="left", fill="both", expand=True)
+        tts_sb.pack(side="right", fill="y")
+        tts_card = tk.Frame(tts_canvas, bg=CARD)
+        tts_win = tts_canvas.create_window((0, 0), window=tts_card, anchor="nw")
+        def _tts_scroll_update(*_):
+            try:
+                bbox = tts_canvas.bbox("all")
+                need = bool(bbox and bbox[3] > tts_canvas.winfo_height() + 1)
+                if need and not tts_sb.winfo_manager():
+                    tts_sb.pack(side="right", fill="y")
+                elif not need and tts_sb.winfo_manager():
+                    tts_sb.pack_forget()
+            except Exception:
+                pass
+
+        def _tts_card_cfg(e=None):
+            tts_canvas.configure(scrollregion=tts_canvas.bbox("all"))
+            _tts_scroll_update()
+
+        def _tts_canvas_cfg(e):
+            tts_canvas.itemconfigure(tts_win, width=e.width)
+            _tts_scroll_update()
+
+        tts_card.bind("<Configure>", _tts_card_cfg)
+        tts_canvas.bind("<Configure>", _tts_canvas_cfg)
+        for _w in (tts_canvas, tts_card):
+            _w.bind("<MouseWheel>", lambda e: tts_canvas.yview_scroll(
+                -1 if e.delta > 0 else 1, "units"))
+        secV, fldV, fullV, rV = make_builder(tts_card)
 
         # ---- 左列：本地模型 ----
         secL(t("section.local"))
@@ -2166,6 +2229,158 @@ class HarnessGUI:
         fullT(tk.Label(task_card, text=t("task.limits_hint"), bg=CARD, fg=MUTED,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
               pady="hint_y")
+
+        # ---- 语音朗读（多引擎：speech / openai / say）----
+        secV(t("section.tts"))
+        tts_engine = tk.StringVar(value=config_store.DEFAULTS["TTS_ENGINE"])
+        self.setting_vars["TTS_ENGINE"] = tts_engine
+        _codes = ("off", "speech", "openai", "say")
+        _labels = [t(f"tts.engine.{c}") for c in _codes]
+        _labels_disp = [x + "  ▾" for x in _labels]
+        _r = rV[0]
+        _lab = ttk.Label(tts_card, text=t("field.tts_engine"),
+                         style="Settings.Field.TLabel")
+        _lab.grid(row=_r, column=0, sticky="w",
+                  padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
+        try:
+            _i0 = _codes.index(str(tts_engine.get()))
+        except ValueError:
+            _i0 = 0
+
+        def _pick_engine(i):
+            tts_engine.set(_codes[i])
+            eng_btn.set_text(_labels_disp[i])
+
+        eng_menu = tk.Menu(tts_card, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                           activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                           bd=0, relief="flat")
+        for _i, _l in enumerate(_labels):
+            eng_menu.add_command(label=_l, command=lambda i=_i: _pick_engine(i))
+
+        def _popup_eng():
+            try:
+                eng_menu.tk_popup(eng_btn.winfo_rootx(),
+                                  eng_btn.winfo_rooty() + eng_btn.winfo_height())
+            finally:
+                eng_menu.grab_release()
+
+        eng_btn = self._btn(tts_card, _labels_disp[_i0], _popup_eng, parent_bg=CARD,
+                            radius=8, padx=10, pady=4, font=("PingFang SC", 10))
+        eng_btn.grid(row=_r, column=1, sticky="w",
+                     padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
+                     pady=_px(M["field_y"], 1))
+        rV[0] += 1
+        secV(t("section.tts_common"))
+        fldV(t("field.tts_max_chars"), "TTS_MAX_CHARS")
+        tts_auto = tk.StringVar(value=config_store.DEFAULTS["TTS_AUTO_READ"])
+        self.setting_vars["TTS_AUTO_READ"] = tts_auto
+        fullV(ttk.Checkbutton(tts_card, text=t("tts.auto_read"), variable=tts_auto,
+                              onvalue="1", offvalue="0",
+                              style="Settings.TCheckbutton"))
+
+        # 只显示当前引擎的参数；off 时只保留通用项
+        prov_holder = tk.Frame(tts_card, bg=CARD)
+        prov_holder.grid(row=rV[0], column=0, columnspan=2, sticky="ew")
+        prov_holder.pack_propagate(False)
+        prov_holder.configure(height=1)
+        rV[0] += 1
+
+        speech_frame = tk.Frame(prov_holder, bg=CARD)
+        secVS, fldVS, fullVS, rVS = make_builder(speech_frame)
+        secVS(t("section.tts_speech"))
+        sp_engine = tk.StringVar(value=config_store.DEFAULTS["TTS_SPEECH_ENGINE"])
+        self.setting_vars["TTS_SPEECH_ENGINE"] = sp_engine
+        _sp_opts = ("cosyvoice", "qwen3", "kokoro", "f5", "higgs",
+                    "voxcpm2", "indextts2", "magpie", "moss-nano")
+        _sr = rVS[0]
+        ttk.Label(speech_frame, text=t("field.tts_speech_engine"),
+                  style="Settings.Field.TLabel").grid(
+            row=_sr, column=0, sticky="w",
+            padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
+
+        def _pick_sp(v):
+            sp_engine.set(v)
+            sp_btn.set_text(v + "  ▾")
+
+        sp_menu = tk.Menu(speech_frame, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                          activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                          bd=0, relief="flat")
+        for _v in _sp_opts:
+            sp_menu.add_command(label=_v, command=lambda v=_v: _pick_sp(v))
+
+        def _popup_sp():
+            try:
+                sp_menu.tk_popup(sp_btn.winfo_rootx(),
+                                 sp_btn.winfo_rooty() + sp_btn.winfo_height())
+            finally:
+                sp_menu.grab_release()
+
+        sp_btn = self._btn(speech_frame, str(sp_engine.get() or "cosyvoice") + "  ▾",
+                           _popup_sp, parent_bg=CARD, radius=8, padx=10, pady=4,
+                           font=("PingFang SC", 10))
+        sp_btn.grid(row=_sr, column=1, sticky="w",
+                    padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
+                    pady=_px(M["field_y"], 1))
+        def _sp_code(*_):
+            sp_btn.set_text(str(sp_engine.get() or "cosyvoice") + "  ▾")
+
+        sp_engine.trace_add("write", _sp_code)
+        rVS[0] += 1
+        # CLI / 模型目录 / tokenizer / 额外参数不进界面：自动探测，必要时可写 .env
+        for _k in ("TTS_CLI", "TTS_BUNDLE_DIR", "TTS_TOKENIZER", "TTS_SPEECH_ARGS"):
+            self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
+        fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL")
+        fldVS(t("field.tts_ref"), "TTS_REF_AUDIO")
+        fldVS(t("field.tts_ref_text"), "TTS_REF_TEXT")
+        fldVS(t("field.tts_language"), "TTS_LANGUAGE")
+
+        openai_frame = tk.Frame(prov_holder, bg=CARD)
+        secVO, fldVO, fullVO, rVO = make_builder(openai_frame)
+        secVO(t("section.tts_openai"))
+        fldVO(t("field.tts_base"), "TTS_BASE_URL")
+        fldVO(t("field.tts_model"), "TTS_MODEL")
+        fldVO(t("field.tts_voice"), "TTS_VOICE")
+        fldVO(t("field.tts_key"), "TTS_API_KEY", secret=True)
+
+        say_frame = tk.Frame(prov_holder, bg=CARD)
+        secVY, fldVY, fullVY, rVY = make_builder(say_frame)
+        secVY(t("section.tts_say"))
+        fldVY(t("field.tts_say_voice"), "TTS_SAY_VOICE")
+
+        def _tts_sync(*_):
+            for f in (speech_frame, openai_frame, say_frame):
+                f.pack_forget()
+            chosen = {"speech": speech_frame, "openai": openai_frame,
+                      "say": say_frame}.get(str(tts_engine.get() or "off"))
+            if chosen is not None:
+                chosen.pack(fill="x")
+                prov_holder.update_idletasks()
+                # 显式给高度，避免 pack_forget 后残留上一块的旧高度
+                prov_holder.configure(height=max(1, chosen.winfo_reqheight()))
+            else:
+                prov_holder.configure(height=1)
+            tts_card.update_idletasks()
+            try:
+                tts_canvas.configure(scrollregion=tts_canvas.bbox("all"))
+                _tts_scroll_update()
+            except Exception:
+                pass
+            self._tts_active_frame = chosen
+
+        def _on_code(*_):
+            raw = str(tts_engine.get())
+            if raw == "cosyvoice":     # 旧配置：cosyvoice -> speech
+                tts_engine.set("speech")
+                return
+            try:
+                i = _codes.index(raw)
+            except ValueError:
+                i = 0
+            eng_btn.set_text(_labels_disp[i])
+            _tts_sync()
+
+        tts_engine.trace_add("write", _on_code)
+        _tts_sync()
 
         # ---- 下层：高级权限（横贯全宽）----
         secB(t("section.advanced"))
@@ -2284,8 +2499,10 @@ class HarnessGUI:
 
         _apply_scale(1.0)
         tab.update_idletasks()
+        _tts_sync()
         needed = max(p.winfo_reqheight()
-                     for p in (model_page, perm_page, ctx_page, media_page, task_page))
+                     for p in (model_page, perm_page, ctx_page, media_page,
+                               task_page))
 
         def _auto_scale(event=None):
             avail = event.height if event is not None else body.winfo_height()
@@ -3256,6 +3473,15 @@ class HarnessGUI:
         base_font = "you" if is_you else ("agent" if is_agent else "system")
         self._insert_md(str(text), bubble, base_font)
         self.chat.insert("end", "\n", ())
+        if is_agent:
+            # 每条助手回复后面挂一个「朗读」链接；点击即本地合成并播放
+            self._chat_seq = getattr(self, "_chat_seq", 0) + 1
+            tag = f"ttslink_{self._chat_seq}"
+            self.chat.insert("end", "  " + t("tts.link") + "\n", (tag,))
+            self.chat.tag_configure(tag, foreground=CYAN_DARK,
+                                    font=("PingFang SC", 9, "bold"))
+            self.chat.tag_bind(tag, "<Button-1>",
+                               lambda e, s=str(text): self._speak_async(s))
         # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
         self._render_image_previews(str(text))
         self.chat.see("end")
@@ -4001,7 +4227,7 @@ class HarnessGUI:
     def _on_media_kind_change(self, event=None):
         """切换图片/视频时把步数带到该类默认值；用户手填过就保持不动。"""
         try:
-            kind = dict(self._media_kinds).get(self.media_kind.get(), "image")
+            kind = self.media_kind.get() or "image"
             cur = self.media_steps.get().strip()
             if cur in ("", "4", "12"):
                 self.media_steps.delete(0, "end")
@@ -4015,7 +4241,7 @@ class HarnessGUI:
         if not text:
             self._toast(t("media.need_prompt"), error=True)
             return
-        kind = dict(self._media_kinds).get(self.media_kind.get(), "image")
+        kind = self.media_kind.get() or "image"
         try:
             steps = int(self.media_steps.get().strip() or
                         self.MEDIA_DEFAULT_STEPS.get(kind, 4))
@@ -4058,6 +4284,63 @@ class HarnessGUI:
     def _on_media_event(self, info):
         """媒体任务收尾回调（任务线程）：只投队列，上屏留在主线程。"""
         self.q.put(("media_done", info or {}))
+
+    def _speak_async(self, text):
+        """点击「朗读」/ 自动朗读：后台合成，主线程播放；可随时停止。"""
+        try:
+            vals = config_store.read_values(self.env_path)
+        except Exception:
+            vals = {}
+        eng_now = str(vals.get("TTS_ENGINE") or "off").lower()
+        if eng_now == "cosyvoice":     # 旧配置兼容
+            eng_now = "speech"
+        if eng_now not in ("speech", "openai", "say"):
+            self._toast(t("tts.disabled"), error=True)
+            return
+        if not tts.clean_text(text, 10):
+            return
+        self._stop_tts(quiet=True)
+        self._tts_gen = getattr(self, "_tts_gen", 0) + 1
+        gen = self._tts_gen
+        cache = self.ws.parent / "tts_cache"
+        self._toast(t("tts.speaking"))
+        try:
+            self.tts_stop_btn.set_enabled(True)
+            self.tts_stop_btn.pack(side="right", padx=(0, 8), pady=8)
+        except Exception:
+            pass
+
+        def worker():
+            try:
+                path = tts.synthesize(text, vals, cache)
+                if gen != self._tts_gen:
+                    return
+                proc = tts.play_wav(path)
+                self._tts_proc = proc
+                self.q.put(("tts_state", ("playing", gen)))
+                proc.wait()
+                self.q.put(("tts_state", ("done", gen)))
+            except Exception as e:
+                self.q.put(("tts_error", (str(e), gen)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_tts(self, quiet=False):
+        """打断当前合成/播放；quiet=True 用于开始新一段前静默切换。"""
+        self._tts_gen = getattr(self, "_tts_gen", 0) + 1
+        proc = getattr(self, "_tts_proc", None)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            self._tts_proc = None
+        try:
+            self.tts_stop_btn.pack_forget()
+        except Exception:
+            pass
+        if not quiet:
+            self._toast(t("tts.stop"))
 
     def _worker(self, text, images=None):
         def progress(s):
@@ -4119,6 +4402,32 @@ class HarnessGUI:
                     pass
                 elif kind == "answer":
                     self._append_chat_msg("agent", payload)
+                    try:
+                        vals = config_store.read_values(self.env_path)
+                        if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
+                                and not payload.startswith(t("media.done"))):
+                            self._speak_async(payload)
+                    except Exception:
+                        pass
+                elif kind == "tts_state":
+                    state, gen = payload
+                    if gen == getattr(self, "_tts_gen", 0):
+                        if state == "playing":
+                            self._toast(t("tts.playing"))
+                        else:
+                            self._tts_proc = None
+                            try:
+                                self.tts_stop_btn.pack_forget()
+                            except Exception:
+                                pass
+                elif kind == "tts_error":
+                    msg, gen = payload
+                    if gen == getattr(self, "_tts_gen", 0):
+                        try:
+                            self.tts_stop_btn.pack_forget()
+                        except Exception:
+                            pass
+                        self._toast(f"{t('tts.failed')}: {str(msg)[:160]}", error=True)
                 elif kind == "media_done":
                     info = payload or {}
                     active = self.agent.sessions.active_id() or ""

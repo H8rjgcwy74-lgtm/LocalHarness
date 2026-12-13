@@ -64,8 +64,26 @@ DEFAULTS = {
     "MEDIA_VIDEO_VAE": "wan_2.1_vae.safetensors",
     "MEDIA_IMAGE_TIMEOUT": "600",       # 图片生成超时（秒）
     "MEDIA_VIDEO_TIMEOUT": "3600",      # 视频生成超时（秒）
+    # 语音合成（朗读）：外部 speech-swift CLI + CosyVoice3 MLX 模型，纯本地
+    "TTS_ENGINE": "off",                # off | speech | openai | say
+    "TTS_CLI": "speech",                # speech 引擎：speech-swift CLI（PATH 或绝对路径）
+    "TTS_SPEECH_ENGINE": "cosyvoice",   # speech-swift 内部引擎：cosyvoice/qwen3/kokoro/...
+    "TTS_SPEECH_MODEL": "",             # speech 引擎的模型（可选，qwen3 用 --model）
+    "TTS_SPEECH_ARGS": "",              # speech 引擎的额外参数（原样传给 speech）
+    "TTS_BUNDLE_DIR": "",               # CosyVoice3 目录（仅 cosyvoice 引擎）
+    "TTS_TOKENIZER": "",                # speech 引擎：speech_tokenizer.safetensors（可选）
+    "TTS_REF_AUDIO": "",                # speech 引擎：参考音色 wav；留空自动生成默认音色
+    "TTS_REF_TEXT": "",                 # speech 引擎：参考音色对应的文字
+    "TTS_LANGUAGE": "chinese",          # speech 引擎：合成语言
+    "TTS_BASE_URL": "http://127.0.0.1:8880/v1",  # openai 引擎：OpenAI 兼容 TTS 地址
+    "TTS_MODEL": "tts-1",               # openai 引擎：模型名
+    "TTS_VOICE": "alloy",               # openai 引擎：声音
+    "TTS_API_KEY": "local",             # openai 引擎：API key（本地服务可随便填）
+    "TTS_SAY_VOICE": "Tingting",        # say 引擎：系统嗓音名
+    "TTS_AUTO_READ": "0",               # 1 = 自动朗读新回复
+    "TTS_MAX_CHARS": "1500",            # 单次朗读的最大字符数
 }
-SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY"}
+SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY", "TTS_API_KEY"}
 CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
 
 

@@ -170,6 +170,36 @@
 - **同回合等待上限**（`HARNESS_TASK_WAIT`，默认 3600）：agent 一轮里最多等后台结果多久；超时先收尾，剩余结果由自动唤醒在下一轮补送。
 - **图片生成超时**（`MEDIA_IMAGE_TIMEOUT`，默认 600）与**视频生成超时**（`MEDIA_VIDEO_TIMEOUT`，默认 3600）：媒体任务的运行上限，超时任务标为失败并把原因上屏。
 
+### 语音朗读（「设置 → 语音」）
+
+把回复读出来。引擎由你选，保存后立即生效：
+
+- **speech**：speech-swift CLI，本地合成；内部引擎可选（`cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` 等），选 `cosyvoice` 时用 CosyVoice3 做零样本克隆（需 `brew install speech` 和 8bit/16bit 模型目录；4bit 不被接受）；
+- **openai**：任意 OpenAI 兼容的 `/v1/audio/speech` 服务（本地 Kokoro/Piper，或你自建的 TTS），自己填 Base URL、模型、声音和 key；
+- **say**：macOS 内置 `say`，零依赖、最快；
+- **off**：关闭。
+
+
+> speech CLI、CosyVoice3 模型目录、speech_tokenizer 和额外参数都在后台自动探测/默认处理，不占界面；需要强制指定时，可在 `.env` 里设 `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS`。
+
+设置页只显示当前引擎的参数，`off` 时只保留通用的字数/自动朗读项。用法：每条助手回复下面有「朗读」，点一下合成并播放；可勾「自动朗读新回复」。合成/播放期间输入框右侧出现「停止朗读」，随时可打断。音频按内容缓存在 `data/tts_cache/`；代码块、链接地址、产物路径会自动略过，只读正文。
+
+各设置项：
+
+| 条目 | 作用 | 说明 |
+|---|---|---|
+| 引擎 | 选择 TTS 后端 | `off` / `speech` / `openai` / `say`，对应 `TTS_ENGINE` |
+| speech-swift 引擎 | speech CLI 的内部引擎 | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等 |
+| 模型（可选） | speech 引擎的模型 | `qwen3` 用 `--model` 传变体名；其它引擎可留空 |
+| 参考音色 wav | 克隆用的参考声音 | 仅 cosyvoice 需要；可留空，会自动用系统 `say` 生成默认音色 |
+| 参考音色对应的文字 | 参考音频逐字稿 | 填了 wav 就必须填，内容要和录音一致 |
+| 语言 | 合成语言 | `chinese` / `english` / …；也决定默认音色用哪个系统嗓音 |
+| Base URL | openai 引擎的接口地址 | 填到 `/v1` 为止，例如 `http://127.0.0.1:8880/v1` |
+| 模型名 / 声音 / API key | openai 引擎参数 | 按你的 TTS 服务填写；本地服务 key 可随便填 `local` |
+| 系统嗓音 | say 引擎的声音 | `say -v '?'` 里列出的名字，如 `Tingting`、`Samantha` |
+| 单次朗读最大字数 | 截断长度 | 默认 1500，只统计可朗读正文 |
+| 自动朗读新回复 | 自动播放 | 打开后每条新回复自动读；默认关 |
+
 ### 高级权限（默认关闭）
 
 五个开关，保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：

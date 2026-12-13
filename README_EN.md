@@ -170,6 +170,36 @@ All four values are user-editable and apply immediately (seconds, 1–86400):
 - **Same-turn wait budget** (`HARNESS_TASK_WAIT`, default 3600): how long one agent turn waits for background results; on expiry the turn wraps up and leftovers arrive via auto-wake.
 - **Image / video generation timeout** (`MEDIA_IMAGE_TIMEOUT` default 600, `MEDIA_VIDEO_TIMEOUT` default 3600): runtime limits for media tasks; a timeout marks the task failed and posts the reason.
 
+### Speech ("Settings → Voice")
+
+Read replies aloud. You pick the engine; changes apply immediately:
+
+- **speech**: the speech-swift CLI, on-device; its internal engine is selectable (`cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs`, ...). With `cosyvoice` it does zero-shot cloning via CosyVoice3 (requires `brew install speech` and an 8-bit/16-bit bundle; 4-bit is not accepted);
+- **openai**: any OpenAI-compatible `/v1/audio/speech` service (local Kokoro/Piper, or your own TTS), with your own Base URL, model, voice and key;
+- **say**: macOS built-in `say`, zero dependencies and fastest;
+- **off**: disabled.
+
+
+> The speech CLI, CosyVoice3 bundle, speech_tokenizer and extra arguments are auto-detected/defaulted in the background and do not take UI space. To force them, set `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` in `.env`.
+
+The settings page only shows the parameters of the selected engine; with `off` only the common options remain. Usage: each assistant message has a **Read aloud** link; optionally enable **Auto-read new replies**. While synthesizing/playing a **Stop** button appears next to Send. Audio is cached by content under `data/tts_cache/`; code blocks, URLs and artifact paths are skipped when reading.
+
+Settings:
+
+| Field | Purpose | Notes |
+|---|---|---|
+| Engine | Choose the TTS backend | `off` / `speech` / `openai` / `say` (`TTS_ENGINE`) |
+| speech-swift engine | Engine inside the speech CLI | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2`, etc. |
+| Model (optional) | Model for the speech engine | `qwen3` takes the variant via `--model`; others may stay empty |
+| Reference wav | Voice to clone | cosyvoice only; may be empty to auto-generate a default with `say` |
+| Reference transcript | Exact words in the reference | Required whenever a reference wav is set |
+| Language | Synthesis language | `chinese` / `english` / …; also selects the system voice for the default reference |
+| Base URL | Endpoint for openai | Up to `/v1`, e.g. `http://127.0.0.1:8880/v1` |
+| Model / Voice / API key | openai parameters | As required by your TTS service; a local service can use `local` |
+| System voice | Voice for say | A name from `say -v '?'`, e.g. `Tingting`, `Samantha` |
+| Max characters per read | Truncation | Default 1500; only speakable body text counts |
+| Auto-read new replies | Automatic playback | Read every new reply when on; off by default |
+
 ### Advanced permissions (off by default)
 
 Five switches, effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
