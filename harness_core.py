@@ -654,6 +654,55 @@ def _env_seconds(name: str, default: int) -> int:
     return max(1, min(86400, _env_int(name, default)))
 
 
+_READONLY_CMDS = {"pwd", "ls", "cat", "head", "tail", "wc", "stat",
+                  "file", "du", "grep"}
+_SHELL_META = set(";|&><`$(){}[]*?~!\n\r")
+
+
+def _auto_readonly_on() -> bool:
+    try:
+        return config_store.enabled(config_store.read_values(),
+                                    "HARNESS_AUTO_APPROVE_READONLY")
+    except Exception:
+        return False
+
+
+def _safe_readonly_argv(command: str, ws: Path) -> list[str] | None:
+    """只读白名单：解析 argv、拒绝元字符、路径必须落在 workspace 内。
+
+    只用于 POSIX bash；Windows cmd 的解析差异太大，不自动放行。
+    """
+    if IS_WINDOWS:
+        return None
+    text = str(command or "")
+    if not text.strip() or any(ch in _SHELL_META for ch in text):
+        return None
+    import shlex
+    try:
+        argv = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    if not argv or argv[0] not in _READONLY_CMDS:
+        return None
+    root = Path(ws).resolve()
+    for arg in argv[1:]:
+        if arg.startswith("-"):
+            continue
+        if arg.startswith("~"):
+            return None
+        if arg.startswith(".env"):      # 纵深防御：`.env` 本身也要拒
+            return None
+        p = Path(arg)
+        if p.is_absolute() or "/" in arg or arg in (".", ".."):
+            try:
+                rp = (p if p.is_absolute() else root / arg).resolve()
+            except Exception:
+                return None
+            if rp != root and root not in rp.parents:
+                return None
+    return argv
+
+
 def load_doc_limits() -> DocLimits:
     """从环境变量读取文档限制；无效值回退默认。"""
     return DocLimits(
@@ -2075,15 +2124,23 @@ def build_tools(ws: Path, bridge: CloudBridge,
             _src = _source_tamper_hit(command)
             if _src:
                 return _source_block(_src, kind)
-            if not _ask_confirm(kind, command):
+            auto_argv = None
+            if kind == "bash" and _auto_readonly_on():
+                auto_argv = _safe_readonly_argv(command, ws)
+            if auto_argv is None and not _ask_confirm(kind, command):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             import subprocess
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
-                # 用当前用户权限、用户主目录作为工作目录；禁区路径由提示词约束 + 审计
-                r = subprocess.run(argv, shell=use_shell, cwd=str(Path.home()),
-                                   capture_output=True, text=True, timeout=tmo,
-                                   errors="replace")
+                # 普通命令：用户主目录执行；自动放行的只读命令：workspace 内、不经 shell
+                if auto_argv is not None:
+                    r = subprocess.run(auto_argv, shell=False, cwd=str(ws),
+                                       capture_output=True, text=True, timeout=tmo,
+                                       errors="replace")
+                else:
+                    r = subprocess.run(argv, shell=use_shell, cwd=str(Path.home()),
+                                       capture_output=True, text=True, timeout=tmo,
+                                       errors="replace")
                 out = (r.stdout or "")[:20000] + (("\n[stderr] " + (r.stderr or "")[:5000])
                                                   if r.stderr else "")
                 emit(f"[{kind}] rc={r.returncode} cmd={command[:120]}\n")
@@ -2091,7 +2148,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     try:
                         audit.log("exec.cmd" if kind == "cmd" else "exec.bash",
                                   actor="agent",
-                                  data={"returncode": r.returncode, **digest(command)})
+                                  data={"returncode": r.returncode,
+                                        "auto": auto_argv is not None,
+                                        **digest(command)})
                     except Exception:
                         pass
                 return {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
@@ -3373,6 +3432,9 @@ class Agent:
                 i2v_model=vals.get("MEDIA_I2V_MODEL") or "",
                 video_clip=vals.get("MEDIA_VIDEO_CLIP") or "",
                 video_vae=vals.get("MEDIA_VIDEO_VAE") or "",
+                openai_edit_path=vals.get("MEDIA_OPENAI_EDIT_PATH") or "/images/edits",
+                openai_video_path=vals.get("MEDIA_OPENAI_VIDEO_PATH") or "/videos/generations",
+                openai_status_path=vals.get("MEDIA_OPENAI_STATUS_PATH") or "/videos",
                 kind=kind, prompt=prompt, image=image,
                 steps=int(payload.get("steps") or 0),
                 seed=payload.get("seed"),

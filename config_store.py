@@ -38,6 +38,7 @@ DEFAULTS = {
     "HARNESS_ALLOW_SKILL_WRITE": "0",  # 1 = 注册 create_skill（只能新建、禁覆盖、禁 .trusted，每条需 GUI 确认）
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
+    "HARNESS_AUTO_APPROVE_READONLY": "0",  # 1 = 自动放行只读 bash（ls/cat/grep 等，仅 workspace）
     # 上下文压缩（发送侧折叠旧消息；会话记录与 self.history 永不改动）+ 历史回查（只读）
     "HARNESS_CONTEXT_WINDOW": "16384",  # 模型上下文窗口（token，按估算）
     "HARNESS_CTX_COMPACT": "auto",      # auto = 超阈值自动折叠；off = 关闭
@@ -62,6 +63,10 @@ DEFAULTS = {
     "MEDIA_I2V_MODEL": "wan2.1_vace_1.3B_fp16.safetensors",
     "MEDIA_VIDEO_CLIP": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
     "MEDIA_VIDEO_VAE": "wan_2.1_vae.safetensors",
+    # OpenAI 兼容协议的可选路径（服务商不一致时可改 .env）
+    "MEDIA_OPENAI_EDIT_PATH": "/images/edits",
+    "MEDIA_OPENAI_VIDEO_PATH": "/videos/generations",
+    "MEDIA_OPENAI_STATUS_PATH": "/videos",
     "MEDIA_IMAGE_TIMEOUT": "600",       # 图片生成超时（秒）
     "MEDIA_VIDEO_TIMEOUT": "3600",      # 视频生成超时（秒）
     # 语音合成（朗读）：外部 speech-swift CLI + CosyVoice3 MLX 模型，纯本地

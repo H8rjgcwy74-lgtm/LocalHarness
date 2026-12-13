@@ -338,36 +338,167 @@ def _comfy_i2v(base, image: Path, prompt, *, model, clip, vae, width, height,
     return _run_graph(base, graph, out_dir, timeout, on_progress, cancel)
 
 
-def _openai_image(base, key, model, prompt, *, width, height, out_dir,
-                  on_progress) -> Path:
-    body = {
-        "model": model,
-        "prompt": prompt,
-        "size": f"{width}x{height}",
-        "n": 1,
-        "response_format": "b64_json",
-    }
-    h = {"Content-Type": "application/json"}
+def _openai_headers(key: str) -> dict:
+    h = {"User-Agent": "localharness-media"}
     if key:
         h["Authorization"] = f"Bearer {key}"
+    return h
+
+
+def _extract_media(obj: dict) -> tuple[str, str]:
+    """从各种 OpenAI 兼容返回里找 b64 或 URL。"""
+    if not isinstance(obj, dict):
+        return "", ""
+    item = obj
+    data = obj.get("data")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        item = data[0]
+    for k in ("b64_json", "b64", "base64"):
+        if item.get(k):
+            return str(item[k]), ""
+    for k in ("url", "video_url", "output_url", "content_url"):
+        if item.get(k):
+            return "", str(item[k])
+    out = item.get("output")
+    if isinstance(out, dict):
+        for k in ("url", "video_url", "content_url"):
+            if out.get(k):
+                return "", str(out[k])
+    return "", ""
+
+
+def _save_media(obj: dict, out_dir: Path, prefix: str, ext: str) -> Path:
+    b64, url = _extract_media(obj)
+    if b64:
+        data = base64.b64decode(b64)
+    elif url:
+        data = _req(url, timeout=300)
+        suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
+        if suffix in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"):
+            ext = suffix
+    else:
+        raise MediaError("media.err.no_data")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"{prefix}_{int(time.time())}_{uuid.uuid4().hex[:6]}{ext}"
+    dest.write_bytes(data)
+    return dest
+
+
+def _multipart(fields: dict, file_field: str, file_path: Path) -> tuple[bytes, str]:
+    boundary = uuid.uuid4().hex
+    parts = []
+    for k, v in fields.items():
+        parts.append((f"--{boundary}\r\n"
+                      f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+                      f"{v}\r\n").encode())
+    parts.append((f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="{file_field}"; '
+                  f'filename="{file_path.name}"\r\n'
+                  "Content-Type: application/octet-stream\r\n\r\n").encode())
+    parts.append(file_path.read_bytes())
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _openai_image(base, key, model, prompt, *, width, height, out_dir,
+                  on_progress) -> Path:
+    body = {"model": model, "prompt": prompt, "size": f"{width}x{height}",
+            "n": 1, "response_format": "b64_json"}
+    h = _openai_headers(key)
+    h["Content-Type"] = "application/json"
     raw = _req(base.rstrip("/") + "/images/generations", body, headers=h,
                timeout=300)
     obj = json.loads(raw.decode() or "{}")
-    items = obj.get("data") or []
-    if not items:
-        raise MediaError("media.err.empty", detail=str(obj)[:200])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"media_{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
-    item = items[0]
-    if item.get("b64_json"):
-        dest.write_bytes(base64.b64decode(item["b64_json"]))
-    elif item.get("url"):
-        dest.write_bytes(_req(item["url"], timeout=300))
-    else:
-        raise MediaError("media.err.no_data")
+    dest = _save_media(obj, out_dir, "media", ".png")
     if on_progress:
         on_progress(f"已保存 {dest.name}")
     return dest
+
+
+def _openai_edit(base, key, model, prompt, *, image: Path, width, height,
+                 out_dir, on_progress, path="/images/edits") -> Path:
+    fields = {"model": model, "prompt": prompt,
+              "size": f"{width}x{height}", "n": 1,
+              "response_format": "b64_json"}
+    body, ctype = _multipart(fields, "image", image)
+    h = _openai_headers(key)
+    h["Content-Type"] = ctype
+    raw = _req(base.rstrip("/") + path, raw=body, headers=h, timeout=300)
+    obj = json.loads(raw.decode() or "{}")
+    dest = _save_media(obj, out_dir, "edit", ".png")
+    if on_progress:
+        on_progress(f"已保存 {dest.name}")
+    return dest
+
+
+def _openai_video(base, key, model, prompt, *, image: Path | None,
+                  width, height, length, out_dir, on_progress,
+                  timeout: float = 1800, path="/videos/generations",
+                  status_path="/videos") -> Path:
+    base = base.rstrip("/")
+    seconds = max(1, round((length or 33) / 16))
+    body = {"model": model, "prompt": prompt, "size": f"{width}x{height}",
+            "seconds": seconds, "n": 1}
+    h = _openai_headers(key)
+    if image is not None:
+        data_url = "data:image/png;base64," + base64.b64encode(
+            Path(image).read_bytes()).decode()
+        payload = dict(body, image=data_url, input_reference=data_url)
+        h_json = dict(h, **{"Content-Type": "application/json"})
+        try:
+            raw = _req(base + path, payload, headers=h_json, timeout=300)
+        except urllib.error.HTTPError:
+            fields = {**body, "model": model}
+            mp, ctype = _multipart(fields, "input_reference", Path(image))
+            h_mp = dict(h, **{"Content-Type": ctype})
+            raw = _req(base + path, raw=mp, headers=h_mp, timeout=300)
+    else:
+        h_json = dict(h, **{"Content-Type": "application/json"})
+        raw = _req(base + path, body, headers=h_json, timeout=300)
+    obj = json.loads(raw.decode() or "{}")
+    b64, url = _extract_media(obj)
+    if b64 or url:
+        dest = _save_media(obj, out_dir, "video", ".mp4")
+        if on_progress:
+            on_progress(f"已保存 {dest.name}")
+        return dest
+    job = obj.get("id") or obj.get("task_id")
+    data_obj = obj.get("data")
+    if not job and isinstance(data_obj, dict):
+        job = data_obj.get("id") or data_obj.get("task_id")
+    if not job:
+        raise MediaError("media.err.generic",
+                         detail=json.dumps(obj, ensure_ascii=False)[:400])
+
+    t0 = time.time()
+    last = 0
+    while time.time() - t0 < timeout:
+        time.sleep(2)
+        cur = _get_json(f"{base}{status_path}/{job}")
+        inner = cur.get("data") if isinstance(cur.get("data"), dict) else cur
+        status = str(inner.get("status") or cur.get("status") or "").lower()
+        b64, url = _extract_media(cur)
+        if b64 or url:
+            dest = _save_media(cur, out_dir, "video", ".mp4")
+            if on_progress:
+                on_progress(f"已保存 {dest.name}")
+            return dest
+        if status in ("failed", "error", "cancelled", "canceled"):
+            raise MediaError("media.err.generic",
+                             detail=json.dumps(cur, ensure_ascii=False)[:400])
+        if status in ("completed", "succeeded", "success", "done"):
+            try:
+                data = _req(f"{base}{status_path}/{job}/content", timeout=300)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                dest = out_dir / f"video_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4"
+                dest.write_bytes(data)
+                return dest
+            except Exception:
+                raise MediaError("media.err.completed")
+        if on_progress and time.time() - last > 10:
+            on_progress(f"生成中… {int(time.time() - t0)}s")
+            last = time.time()
+    raise MediaError("media.err.timeout", seconds=int(timeout))
 
 
 def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
@@ -376,6 +507,9 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              out_dir: Path, on_progress: Callable[[str], None] | None = None,
              video_base: str = "", video_model: str = "", i2v_model: str = "",
              video_clip: str = "", video_vae: str = "",
+             openai_edit_path: str = "/images/edits",
+             openai_video_path: str = "/videos/generations",
+             openai_status_path: str = "/videos",
              cancel=None, timeout: float | None = None) -> Path:
     """统一入口。kind ∈ image / video / i2v；返回产出的文件路径（在 out_dir 下）。
 
@@ -465,10 +599,25 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
                               timeout=timeout)
         raise MediaError("media.err.unknown_kind", kind=kind)
     if protocol == "openai":
-        if kind != "image":
-            if kind == "i2i":
-                raise MediaError("media.err.chroma_required")
-            raise MediaError("media.err.openai_video")
-        return _openai_image(base, api_key, model, prompt, width=width,
-                             height=height, out_dir=out_dir, on_progress=on_progress)
+        if kind == "image":
+            return _openai_image(base, api_key, model, prompt, width=width,
+                                 height=height, out_dir=out_dir,
+                                 on_progress=on_progress)
+        if kind == "i2i":
+            if image is None or not Path(image).is_file():
+                raise MediaError("media.err.image_required")
+            return _openai_edit(base, api_key, model, prompt, image=Path(image),
+                                width=width, height=height, out_dir=out_dir,
+                                on_progress=on_progress,
+                                path=openai_edit_path or "/images/edits")
+        if kind in ("video", "i2v"):
+            if kind == "i2v" and (image is None or not Path(image).is_file()):
+                raise MediaError("media.err.image_required")
+            return _openai_video(base, api_key, model, prompt, image=image,
+                                 width=width, height=height, length=length,
+                                 out_dir=out_dir, on_progress=on_progress,
+                                 timeout=timeout,
+                                 path=openai_video_path or "/videos/generations",
+                                 status_path=openai_status_path or "/videos")
+        raise MediaError("media.err.unknown_kind", kind=kind)
     raise MediaError("media.err.unknown_protocol", protocol=protocol)

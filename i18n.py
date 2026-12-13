@@ -68,6 +68,10 @@ TEXT: dict[str, dict[str, str]] = {
                     "en": "Received, will apply at the next step"},
 
     # ---- MCP（BETA，默认关）----
+    "perm.auto_readonly": {"zh": "自动放行只读命令（ls / cat / grep 等，仅 workspace）",
+                           "en": "Auto-approve read-only commands (ls / cat / grep, workspace only)"},
+    "perm.auto_readonly_hint": {"zh": "仅 POSIX；拒绝管道、重定向、通配符、~ 和 workspace 外路径；其余命令仍需确认。",
+                                "en": "POSIX only; pipes, redirects, globs, ~ and paths outside the workspace are refused; everything else still asks."},
     "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（只注册你勾选的工具，每次调用都需你确认）",
                        "en": "Allow the agent to call MCP tools (only tools you tick are registered; every call needs your confirmation)"},
     "mcp.manage": {"zh": "管理 MCP 工具…", "en": "Manage MCP tools…"},

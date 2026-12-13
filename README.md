@@ -118,7 +118,7 @@
 
 **配置**（「设置 → 媒体」两段，都可自己填，不写死你的服务）：
 
-分工：**上面**管图片和通用接口（本地 ComfyUI 文生图 / OpenAI 兼容）；**下面**只管视频与图生视频，必须走 ComfyUI 工作流，URL 和模型都可独立填。
+分工：**上面**管图片和通用接口（本地 ComfyUI / OpenAI 兼容）；**下面**管 ComfyUI 的视频工作流（文生视频 / 图生视频）。用 OpenAI 兼容视频服务时，在下面填独立的 Video Base URL 即可，URL 和模型都可分开。
 
 - **媒体**：Base URL、模型（ComfyUI checkpoint 文件名 / OpenAI 模型名）、API key
 - **视频工作流（仅 ComfyUI）**：视频 Base URL（独立填写，默认 `http://127.0.0.1:8188`）、文生视频模型、图生视频模型（VACE）、文本编码器、VAE——全部按 ComfyUI `models/` 下的文件名填
@@ -164,8 +164,8 @@
 
 **限制**：
 
-- 图生图需要 Chroma 模型：把「设置 → 媒体 → 模型」填成 `Chroma1-HD-fp8mixed.safetensors`；SDXL checkpoint 只能文生图。
-- 文生视频 / 图生视频只走 ComfyUI 工作流；OpenAI 兼容协议目前只支持文生图，且步数 / Seed 会被忽略。
+- ComfyUI 下，图生图需要 Chroma 模型：把「设置 → 媒体 → 模型」填成 `Chroma1-HD-fp8mixed.safetensors`；SDXL checkpoint 只能文生图。OpenAI 兼容协议没有这个限制。
+- OpenAI 兼容协议四种类型都支持：文生图 `/images/generations`、图生图 `/images/edits`、文生视频 `/videos/generations`、图生视频（带 `image` / `input_reference`）。视频也支持任务式接口（提交后轮询 `/videos/{id}`，完成再取 content），路径可在 `.env` 用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖；OpenAI 侧步数 / Seed 会被忽略。
 - 视频固定 832×480、33 帧（16fps，约 2 秒），尺寸与时长暂未开放到界面。
 - 视频模型名可在设置里改，但工作流节点结构是固定的（Wan T2V / VACE），换 ComfyUI 里别的模型族需要改 `media_gen.py`。
 - 目前只有对话页开关能直接调媒体，agent 还不能自己发起生成。
@@ -215,6 +215,7 @@
 
 - **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权）、**程序自身的源码/资源目录始终只读**（防 agent 改写自己的代码留下持久后门；源码模式与打包模式、macOS/Windows/Linux 一致生效，workspace 子树不受此限），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。**Windows 上没有 bash，注册的是 `run_cmd`（直接用系统自带的 cmd.exe，不需要装 Git Bash / WSL）**，语法按 cmd 写。
+- **自动放行只读命令**（`HARNESS_AUTO_APPROVE_READONLY=1`，默认关）：开启 Bash 后，`pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` 不再弹确认。只支持 POSIX；命令里出现管道、重定向、通配符、`~`、命令替换等一律拒绝；路径必须解析到 workspace 内，`.env` 也拒；执行不经 shell、工作目录固定为 workspace。关键词/源码闸门照常生效，审计 `exec.bash` 带 `auto=true`。它只是降噪，不是沙箱——`cat` 仍可能读到 workspace 里的敏感文件。
 - **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是 community（不可信）身份，需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
 - **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
 - **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`，BETA）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。

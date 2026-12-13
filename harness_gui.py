@@ -2150,6 +2150,11 @@ class HarnessGUI:
         if "MEDIA_PROTOCOL" not in self.setting_vars:
             self.setting_vars["MEDIA_PROTOCOL"] = tk.StringVar(
                 value=config_store.DEFAULTS["MEDIA_PROTOCOL"])
+        # OpenAI 兼容路径：默认值即可，服务商不一致时在 .env 覆盖
+        for _k in ("MEDIA_OPENAI_EDIT_PATH", "MEDIA_OPENAI_VIDEO_PATH",
+                   "MEDIA_OPENAI_STATUS_PATH"):
+            self.setting_vars[_k] = tk.StringVar(
+                value=config_store.DEFAULTS[_k])
         secB, fldB, fullB, rB = make_builder(lower_perm)
         secC, fldC, fullC, rC = make_builder(lower_ctx)
         task_card = tk.Frame(task_page, bg=CARD)
@@ -2422,6 +2427,20 @@ class HarnessGUI:
                         onvalue="1", offvalue="0").pack(side="left")
         self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
                   parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        # 只读命令自动放行（默认关）：减少确认噪音，但仍限 workspace、拒绝元字符
+        auto_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(auto_row, rB[0])
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_AUTO_APPROVE_READONLY",
+            config_store.DEFAULTS["HARNESS_AUTO_APPROVE_READONLY"]))
+        self.setting_vars["HARNESS_AUTO_APPROVE_READONLY"] = var
+        ttk.Checkbutton(auto_row, style="Settings.TCheckbutton",
+                        text=t("perm.auto_readonly"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
+        fullB(tk.Label(lower_perm, text=t("perm.auto_readonly_hint"), bg=CARD,
+                       fg=MUTED, font=("PingFang SC", 9), justify="left",
+                       wraplength=900), pady="hint_y")
         # 拦截关键词单独一行
         kw_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(kw_row, rB[0])
