@@ -520,6 +520,8 @@ TEXT: dict[str, dict[str, str]] = {
     # ---- toast / 提示 ----
     "toast.uploaded": {"zh": "已上传 {n} 个文件到当前会话的 uploads/",
                        "en": "Uploaded {n} file(s) to this session's uploads/"},
+    "toast.paste_file": {"zh": "长文本已保存为文件",
+                         "en": "Long text saved as a file"},
     "toast.no_files": {"zh": "没有可上传的文件", "en": "No files to upload"},
     "toast.upload_fail": {"zh": "上传失败：{e}", "en": "Upload failed: {e}"},
     "toast.saved": {"zh": "已另存", "en": "Saved"},

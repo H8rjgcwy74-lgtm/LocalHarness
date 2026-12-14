@@ -2009,6 +2009,7 @@ class HarnessGUI:
         self.entry.bind("<Return>", self._on_return)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
+        self.entry.bind("<<Paste>>", self._entry_paste_long)
         # 输入/粘贴后实时渲染 markdown 链接（始终渲染，不恢复原文）
         self.entry.bind("<KeyRelease>", self._entry_live_render)
         # 链接整块删除：光标在链接块内/紧邻边界时，一次删掉整个 [name](url)
@@ -2951,6 +2952,10 @@ class HarnessGUI:
     def _maybe_auto_compress(self) -> bool:
         """只在“用户刚发消息 / 后台任务回来”时调用；回合中间绝不触发。"""
         if self._ui_no_session or self.busy or self._compressing:
+            return False
+        if str(getattr(self, "setting_vars", {}).get(
+                "HARNESS_CTX_COMPACT", "auto")).strip().lower() in (
+                "off", "0", "false", "no"):
             return False
         st = self.agent.context_usage()
         pct = int(st.get("pct", 0) or 0)
@@ -5158,6 +5163,61 @@ class HarnessGUI:
         if self.entry.get("1.0", "end").strip() == t("entry.placeholder"):
             self.entry.delete("1.0", "end")
             self.entry.configure(fg=TEXT)
+
+    def _entry_paste_long(self, event=None):
+        """一次粘贴超过 200 字：写成当前会话 uploads/ 下的 txt，输入框只留链接。"""
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            return None
+        if not isinstance(text, str) or len(text) <= 200:
+            return None
+        if self._ui_no_session:
+            return None
+        try:
+            import datetime
+            import session_files
+            sid = self.agent.active_session_id()
+            if not sid:
+                return None
+            rel_dir = session_files.uploads_rel(sid)
+            dest_dir = (self.ws / "workspace" / rel_dir).resolve()
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            p = dest_dir / f"paste_{stamp}.txt"
+            i = 2
+            while p.exists():
+                p = dest_dir / f"paste_{stamp}_{i}.txt"
+                i += 1
+            p.write_text(text, encoding="utf-8")
+            rel = str(p.relative_to(self.ws.resolve()))
+            try:
+                self.agent.audit.log("file.upload", actor="user",
+                                     data={"name": p.name, "path": rel,
+                                           "bytes": len(text.encode("utf-8")),
+                                           "source": "paste"})
+            except Exception:
+                pass
+        except Exception as e:
+            self._toast(t("toast.upload_fail",
+                          e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
+            return None
+
+        # 替换选区/占位符，然后在光标处插入文件链接。
+        try:
+            if self.entry.get("1.0", "end").strip() == t("entry.placeholder"):
+                self.entry.delete("1.0", "end")
+            sel = self.entry.tag_ranges("sel")
+            if sel:
+                self.entry.delete(sel[0], sel[-1])
+                self.entry.mark_set("insert", sel[0])
+            self.entry.insert("insert", f"[{p.name}]({rel})")
+            self.entry.configure(fg=TEXT)
+            self._entry_render_links()
+            self._toast(t("toast.paste_file"))
+        except Exception:
+            return None
+        return "break"
 
     def _entry_focus_out(self, event=None):
         # 失焦时取消文字选中，避免回到输入框还残留一块高亮

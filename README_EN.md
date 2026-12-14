@@ -82,6 +82,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 
 - Pick or create a session, then type; Enter sends, Shift+Enter inserts a newline. Stop interrupts generation immediately.
 - Upload/drop files above the input box. With "Generate media directly" ticked, the text skips the language model and is submitted to the configured media backend as a background task.
+- Pasting more than 200 characters at once saves them to `uploads/paste_*.txt` in the current session; the input box keeps only a file link.
 - Five tabs: Chat / Tasks / Skills / Settings / Logs.
 - Context compacts automatically at 80%; you can also click "Compress context". Send, compress and upload are disabled with no session.
 - Long sessions render only the latest page, with "Load earlier" at the top. Tool blocks expand on click and release their content when collapsed again.
@@ -214,7 +215,7 @@ The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash
 | Audit | `history.search` / `history.read` / `history.blocked` record only seq range, counts, lengths and hashes — **never the text** |
 | Switchable | `HARNESS_HISTORY_TOOLS=0` registers neither tool |
 
-Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after folding** (not the raw history size), e.g. "Context 18% · 2.9k/16k · 30 folded"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
+Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after the summary replaces old messages** (not the raw history size), e.g. "Context 18% · 2.9k/16k"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
 
 **Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory (no tracked files live under `data/`), so any future `data/` subdirectory is covered automatically; the rule has no leading slash, so it also applies when `LOCAL_HARNESS_HOME` points the data directory somewhere else inside the repo.
 

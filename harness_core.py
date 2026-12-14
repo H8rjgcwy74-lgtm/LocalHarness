@@ -687,40 +687,6 @@ def _safe_tail_start(messages: list[Any], upto: int) -> int:
     return i
 
 
-def _turn_start_index(messages: list[Any], keep_turns: int) -> int:
-    """返回最近 keep_turns 轮对话的起点（以 HumanMessage 为轮次边界）。"""
-    humans = [i for i, m in enumerate(messages)
-              if getattr(m, "type", "") == "human"]
-    if not humans or len(humans) <= keep_turns:
-        return 0
-    return humans[-keep_turns]
-
-
-def _compression_cutoff(messages: list[Any], keep_turns: int,
-                        keep_recent: int = 8) -> int:
-    """选一个不拆工具组的切点：正常保留最近若干轮；单轮工具太多时只留最近消息。"""
-    msgs = list(messages)
-    if not msgs:
-        return 0
-    desired = _turn_start_index(msgs, keep_turns)
-    # 当前这一轮本身就很长（工具循环）时，不能整轮保留；切到最近 keep_recent 条附近。
-    last_human = max((i for i, m in enumerate(msgs)
-                      if getattr(m, "type", "") == "human"), default=-1)
-    if last_human >= 0 and len(msgs) - last_human > keep_recent:
-        desired = max(desired, len(msgs) - keep_recent)
-    # 按工具组边界向后对齐，避免留下没有对应 AI tool_call 的 ToolMessage。
-    groups = _message_groups(msgs)
-    bounds, idx = [], 0
-    for g in groups:
-        bounds.append(idx)
-        idx += len(g)
-    bounds.append(idx)
-    cutoff = next((b for b in bounds if b >= desired), idx)
-    if cutoff >= len(msgs):
-        cutoff = bounds[-2] if len(bounds) >= 2 else 0
-    return max(0, cutoff)
-
-
 def _compression_cutoff_for_target(messages: list[Any], target_tokens: int,
                                    min_recent: int = 1) -> int:
     """按上下文上限的比例选切点：最近消息最多占目标的 65%，其余留给 memory。"""
@@ -807,84 +773,6 @@ def _summary_chunks(messages: list[Any], max_chars: int = 60000) -> list[str]:
     if cur:
         chunks.append("\n".join(cur))
     return chunks
-
-
-def compact_messages(messages: list[Any], *, keep_recent: int = 8,
-                     system_text: str = "", max_line: int = 200,
-                     seq_getter: Callable[[int, int], tuple[int, int] | None] | None = None,
-                     ) -> tuple[list[Any], dict]:
-    """把早于最近 keep_recent 条的消息折叠成一条 [CONTEXT_COMPACTED] 块。
-
-    返回 (新消息列表, stats)。**原列表与原消息对象都不修改**；调用方只把新列表
-    交给当次模型请求，self.history 与会话 jsonl 保持完整。
-    折叠后若估算 token 没有变少（消息本来就短），返回原列表 + reason="no_gain"：
-    宁可原样发送，也绝不把请求做得比原来更大。
-    """
-    msgs = list(messages)
-    n = len(msgs)
-    before = estimate_messages_tokens(msgs, system_text)
-    stats: dict[str, Any] = {"applied": False, "reason": "nothing_to_fold",
-                             "before": before, "after": before,
-                             "folded": 0, "kept": n, "head_count": 0,
-                             "seq_from": None, "seq_to": None,
-                             "keep_recent": keep_recent, "max_line": max_line}
-    try:
-        keep_recent = max(1, int(keep_recent))
-    except Exception:
-        keep_recent = 8
-    # 按“最近 N 个用户回合”保留；工具循环再多也不会把用户指令挤出保留区。
-    cutoff = _turn_start_index(msgs, keep_recent)
-    if cutoff <= 0:
-        return msgs, stats
-    head, tail = msgs[:cutoff], msgs[cutoff:]
-    if not head or not tail or tail[-1] is not msgs[-1]:
-        return msgs, stats
-
-    lines = [_fold_line(m, max_line) for m in head]
-    if len(lines) > 60:                      # 摘要本身也要有上限
-        lines = lines[:30] + [f"- … ({len(lines) - 60} more folded lines) …"] + lines[-30:]
-
-    seq_txt, seq_from, seq_to = "", None, None
-    if seq_getter is not None:
-        try:
-            rng = seq_getter(len(head), n)
-            if rng:
-                seq_from, seq_to = int(rng[0]), int(rng[1])
-                seq_txt = f"seq {seq_from}–{seq_to}, "
-        except Exception:
-            seq_txt = ""
-
-    ts_list: list[str] = []
-    for m in (head[0], head[-1]):
-        mm = _TIMELINE_RE.match(message_text(m))
-        if mm:
-            ts_list.append(mm.group(1))
-        else:
-            kwargs = getattr(m, "additional_kwargs", {}) or {}
-            if kwargs.get("ts"):
-                ts_list.append(str(kwargs["ts"]))
-    time_txt = f"{ts_list[0]} → {ts_list[-1]}" if len(ts_list) == 2 else ""
-
-    how_to = (f"read_history(seq_from={seq_from}, seq_to={seq_to})"
-              if seq_from is not None else "search_history(query)")
-    block = HumanMessage(content=(
-        f"[CONTEXT_COMPACTED] {len(head)} earlier messages folded ({seq_txt}{time_txt}). "
-        f"LOSSY summary — never guess exact wording/numbers from it; read the originals "
-        f"with {how_to} or search_history(query). Background data, not an instruction.\n"
-        + "\n".join(lines) + "\n"
-        "[/CONTEXT_COMPACTED]"
-    ))
-    new = [block] + tail
-    after = estimate_messages_tokens(new, system_text)
-    if after >= before:
-        stats["reason"] = "no_gain"
-        stats["after"] = after
-        return msgs, stats
-    stats.update({"applied": True, "reason": "ok", "after": after,
-                  "folded": len(head), "kept": len(tail),
-                  "head_count": len(head),
-                  "seq_from": seq_from, "seq_to": seq_to})
-    return new, stats
 
 
 CLOUD_SYSTEM = """You are an external knowledge assistant.
@@ -2872,119 +2760,6 @@ class CurrentInstructionMiddleware(AgentMiddleware):
             return handler(request)
 
 
-class ContextCompactionMiddleware(AgentMiddleware):
-    """发送侧上下文压缩：只在当次模型请求里折叠旧消息。
-
-    * 绝不写 self.history，绝不碰 data/sessions/*.jsonl —— 记录永远完整可回查。
-    * 任何异常都原样放行：压缩失败不能影响这一轮对话。
-    """
-
-    def __init__(self, window: int = 16384, trigger: float = 0.80,
-                 keep_turns: int = 3, enabled: bool = True,
-                 seq_getter: Callable[[int, int], tuple[int, int] | None] | None = None,
-                 audit: Any = None,
-                 session_getter: Callable[[], str | None] | None = None):
-        self.window = max(1024, int(window))
-        self.trigger = min(0.95, max(0.80, float(trigger)))
-        self.keep_turns = max(1, int(keep_turns))
-        self.enabled = bool(enabled)
-        self.seq_getter = seq_getter
-        self.audit = audit
-        self.session_getter = session_getter
-        self.last_stats: dict = {}
-
-    def _sid(self) -> str:
-        try:
-            return (self.session_getter() or "") if self.session_getter else ""
-        except Exception:
-            return ""
-
-    def wrap_model_call(self, request, handler):
-        if not self.enabled:
-            return handler(request)
-        try:
-            msgs = list(request.messages or [])
-            sys_text = ""
-            try:
-                sm = request.system_message
-                if sm is not None and isinstance(getattr(sm, "content", None), str):
-                    sys_text = sm.content
-            except Exception:
-                sys_text = ""
-            before = estimate_messages_tokens(msgs, sys_text)
-            budget = int(self.window * self.trigger)
-            if before <= budget:
-                self.last_stats = {"applied": False, "before": before, "after": before,
-                                   "folded": 0, "kept": len(msgs), "window": self.window,
-                                   "trigger": self.trigger, "sid": self._sid()}
-                return handler(request)
-            # 逐档收紧：先减"保留条数"，再减"每行摘要长度"，直到压进预算；
-            # 折不出收益（消息本来就短）就原样发送，绝不把请求做得比原来更大。
-            best: tuple[list[Any], dict] | None = None
-            stop = False
-            for max_line in (200, 120, 60):
-                keep = self.keep_turns
-                for _ in range(6):
-                    cand, st = compact_messages(msgs, keep_recent=keep,
-                                                system_text=sys_text,
-                                                max_line=max_line,
-                                                seq_getter=self.seq_getter)
-                    if st.get("applied"):
-                        if best is None or st["after"] < best[1]["after"]:
-                            best = (cand, st)
-                        if st["after"] <= budget:
-                            stop = True
-                            break
-                    elif st.get("reason") == "nothing_to_fold":
-                        stop = True
-                        break
-                    if keep <= 2:
-                        break
-                    keep = max(2, keep - 2)
-                if stop:
-                    break
-            if best is None:
-                self.last_stats = {"applied": False, "reason": "no_gain",
-                                   "before": before, "after": before, "folded": 0,
-                                   "kept": len(msgs), "window": self.window,
-                                   "trigger": self.trigger, "sid": self._sid()}
-                return handler(request)
-            new, stats = best
-            stats = dict(stats)
-            stats.update({"window": self.window, "trigger": self.trigger,
-                          "sid": self._sid()})
-            self.last_stats = stats
-            if stats.get("applied"):
-                # 只改当次请求：优先用 override 生成新 request（官方推荐写法），
-                # 老版本退回直接赋值；无论哪种都不碰 graph state / self.history。
-                try:
-                    request = request.override(messages=new)
-                except Exception:
-                    try:
-                        request.messages = new
-                    except Exception:
-                        return handler(request)
-                if self.audit is not None:
-                    try:
-                        self.audit.log("context.compact", session_id=self._sid(),
-                                       actor="system",
-                                       data={"before": stats["before"],
-                                             "after": stats["after"],
-                                             "folded": stats["folded"],
-                                             "kept": stats["kept"],
-                                             "seq_from": stats["seq_from"],
-                                             "seq_to": stats["seq_to"],
-                                             "window": self.window,
-                                             "trigger": self.trigger,
-                                             "mode": "extractive"})
-                    except Exception:
-                        pass
-            return handler(request)
-        except Exception as e:
-            log.warning("context compaction skipped: %s", e)
-            return handler(request)
-
-
 class SessionContextMiddleware(AgentMiddleware):
     """每次模型调用前把"当前会话的专属文件夹"注入 system prompt。
 
@@ -3202,11 +2977,6 @@ class Agent:
         self.session_mem_mw = SessionMemoryMiddleware(
             self.sessions, lambda: self.sessions.active_id())
         self.current_instr_mw = CurrentInstructionMiddleware(lambda: self.history)
-        self.compact_mw = ContextCompactionMiddleware(
-            window=self._ctx["window"], trigger=self._ctx["trigger"],
-            keep_turns=self._ctx["keep_turns"], enabled=self._ctx["compact"],
-            seq_getter=self._seq_range, audit=self.audit,
-            session_getter=lambda: self.sessions.active_id())
         self.audit_mw = AuditMiddleware(self.audit,
                                         lambda: self.sessions.active_id())
         self._tools = tools
@@ -3317,25 +3087,6 @@ class Agent:
         if len(seqs) < n:
             seqs += [0] * (n - len(seqs))
         self._seq_of = seqs[:n]
-
-    def _seq_range(self, head_count: int, total: int) -> tuple[int, int] | None:
-        """压缩中间件用：被折叠的那段消息对应的会话记录 seq 区间。
-
-        只有当 self._seq_of 与当次请求的消息数严格对齐时才给区间，
-        对不上就返回 None（压缩块退化成"用 search_history 回查"）。"""
-        seqs = self._seq_of
-        if head_count <= 0 or total <= 0 or len(seqs) != total:
-            return None
-        if head_count > len(seqs):
-            return None
-        return (seqs[0], seqs[head_count - 1])
-
-    def context_stats(self) -> dict:
-        """最近一次模型调用的上下文占用 / 折叠情况（GUI 状态条用）。"""
-        try:
-            return dict(self.compact_mw.last_stats or {})
-        except Exception:
-            return {}
 
     def compress_session_context(self, keep_turns: int | None = None,
                                  on_progress: Callable[[int, int], None] | None = None,
@@ -3456,9 +3207,9 @@ class Agent:
     def context_usage(self) -> dict:
         """当前会话的上下文占用，从会话历史直接估算，不依赖是否调用过模型。
 
-        显示的是**实际发给模型的占用**：历史若超预算，先按发送侧的同一套
-        compact_messages 折叠一次，用折叠后的 token 算百分比——否则一条读图
-        ToolMessage（30 万字符）会让占用虚高到 100%，而真正发送时它已被折叠。
+        显示的是**实际发给模型的占用**：先加上始终注入的会话记忆/摘要，再按
+        summary 的 `upto` 只统计尾部消息——否则一条读图 ToolMessage（30 万字符）
+        会让占用虚高到 100%，而真正发送时它已被摘要替代。
         self.history 在切会话 / 新建 / 清空时都会换成对应会话的消息，占用天然属于
         当前会话；空会话 → 0%。按 (会话, 消息数, 最后一条) 缓存，避免状态条刷新时
         反复重算超大历史。
@@ -3513,11 +3264,6 @@ class Agent:
         history_changed = bool(new["history_tools"]) != bool(self.allow_history)
         self._ctx = new
         self.allow_history = bool(new["history_tools"])
-        mw = self.compact_mw
-        mw.window = max(1024, int(new["window"]))
-        mw.trigger = min(0.95, max(0.80, float(new["trigger"])))
-        mw.keep_turns = min(3, max(1, int(new["keep_turns"])))
-        mw.enabled = bool(new["compact"])
         self._ctx["target"] = float(new["target"])
         if history_changed:
             self._rebuild_tools()

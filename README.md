@@ -82,6 +82,7 @@
 
 - 侧栏选择或新建会话后开始输入；Enter 发送，Shift+Enter 换行。生成中可点「停止」立即中断。
 - 输入框上方可上传/拖入文件；勾选「直接生成媒体」会跳过语言模型，把内容作为后台任务提交给已配置的媒体后端。
+- 一次粘贴超过 200 字时，会自动保存为当前会话 `uploads/paste_*.txt`，输入框只保留文件链接。
 - 五个页签：对话 / 任务 / 技能 / 设置 / 日志。
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
@@ -214,7 +215,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | 审计 | `history.search` / `history.read` / `history.blocked` 只记 seq 区间、条数、长度与哈希，**不记正文** |
 | 可关闭 | `HARNESS_HISTORY_TOOLS=0` 完全不注册这两个工具 |
 
-设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条按**当前会话**的历史估算占用，显示的是**折叠后实际会发送的 token**（不是历史原始大小），形如「上下文 18% · 2.9k/16k · 已折叠 30 条」；百分比 ≥90% 变警示色。空会话显示 0%。切换 / 新建 / 清空会话后自动刷新。
+设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条按**当前会话**估算占用，显示的是**摘要替代旧消息后实际会发送的 token**（不是历史原始大小），形如「上下文 18% · 2.9k/16k」；百分比 ≥90% 变警示色。空会话显示 0%。切换 / 新建 / 清空会话后自动刷新。
 
 **记忆 / 会话 / 审计永不入 git**：`.gitignore` 忽略整个 `data/`（仓库里没有任何被跟踪的 `data/` 文件），以后新增 `data/` 子目录自动受保护；规则不含前导斜杠，用 `LOCAL_HARNESS_HOME` 把数据目录指到仓库内别处时同样生效。
 
