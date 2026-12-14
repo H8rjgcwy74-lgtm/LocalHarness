@@ -87,6 +87,10 @@ def _check_mark_images(root):
     return pair
 
 
+CHAT_PAGE_SIZE = 30       # 首屏/每次“加载更早”渲染的消息数
+CHAT_RENDER_BATCH = 8     # 每次 after 回调最多渲染几条，避免一次性卡住
+
+
 def _short(sid: str | None) -> str:
     return (sid or "")[-8:]
 
@@ -547,6 +551,15 @@ class HarnessGUI:
         self._tool_result_pending: dict[str, str] = {}
         self._tool_group: dict | None = None
         self._chat_tables: list = []
+        self._chat_msgs: list = []
+        self._chat_start = 0
+        self._chat_render_gen = 0
+        self._chat_render_job = None
+        self._chat_render_index = 0
+        self._chat_render_anchor = None
+        self._chat_render_pending: dict[str, str] = {}
+        self._chat_loading = False
+        self._chat_follow = True
         self._compressing = False
         self._auto_ctx_key = None
         self._ctx_status_tag = None
@@ -590,6 +603,8 @@ class HarnessGUI:
         self._build_ui()
         # 点搜索框外取消其焦点（只注册一次）
         root.bind_all("<Button-1>", self._on_global_click, add="+")
+        # 滚轮按指针位置路由：点过侧栏、焦点不在对话区时也能滚对话
+        root.bind_all("<MouseWheel>", self._on_global_wheel, add="+")
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
@@ -620,6 +635,16 @@ class HarnessGUI:
         self.sidebar = side
         self._build_sidebar(side)
         self._build_area(area)
+        # 焦点控件（会话树/技能树/日志/输入框等）先于 class 绑定截获滚轮：
+        # 指针在对话区时滚对话，否则交给原本的 class 绑定。
+        for _name in ("session_list", "skill_tree", "task_list",
+                      "audit_view", "session_search", "entry"):
+            _w = getattr(self, _name, None)
+            if _w is not None:
+                try:
+                    _w.bind("<MouseWheel>", self._on_focus_wheel, add="+")
+                except Exception:
+                    pass
 
         self._refresh_sessions()
         if self._ui_no_session:
@@ -1859,6 +1884,17 @@ class HarnessGUI:
                             inactiveselectbackground=SELECT_BG)
         # 点对话区时若焦点在输入框，自动取消其焦点（局部绑定，不干扰其它按钮）
         self.chat.bind("<Button-1>", self._on_chat_click, add="+")
+        # 直接接住对话区滚轮并 break，避免和全局路由重复滚动
+        for _w in (self.chat, getattr(self.chat, "frame", None)):
+            if _w is not None:
+                _w.bind("<MouseWheel>", self._on_chat_wheel, add="+")
+        try:
+            self.chat.vbar.bind("<ButtonRelease-1>",
+                                lambda e: setattr(self, "_chat_follow",
+                                                  self._chat_at_bottom()),
+                                add="+")
+        except Exception:
+            pass
         # 右侧消息导航：滑过原生滚动条弹出历史指令浮层（不额外占位，避免与滑块重合）
         self._nav_items = []          # [(mark_name, summary_text)]，按发送顺序
         self._nav_popup = None
@@ -2907,7 +2943,7 @@ class HarnessGUI:
                 pass
             self.chat.insert("end", line + "\n",
                              (tag, "ctxstatus", "bubble_sys", "system"))
-            self.chat.see("end")
+            self._chat_see_end()
             self.chat.configure(state="disabled")
         except Exception:
             pass
@@ -2999,6 +3035,74 @@ class HarnessGUI:
                 self.root.focus_set()
         except Exception:
             pass
+
+    def _chat_wheel_scroll(self, event):
+        try:
+            delta = int(getattr(event, "delta", 0) or 0)
+        except Exception:
+            delta = 0
+        if delta:
+            self.chat.yview_scroll(-1 if delta > 0 else 1, "units")
+            # 用户主动往上翻后，流式输出不再把视口拽回底部；
+            # 往下滚到接近底部时才重新跟随。
+            if delta > 0:
+                self._chat_follow = False
+            else:
+                self._chat_follow = self._chat_at_bottom()
+
+    def _on_chat_wheel(self, event):
+        """对话区自身收到滚轮：滚动并阻止 class 绑定重复处理。"""
+        self._chat_wheel_scroll(event)
+        return "break"
+
+    def _inside_chat(self, w):
+        chat = getattr(self, "chat", None)
+        targets = (chat, getattr(self, "chat_wrap", None),
+                   getattr(chat, "frame", None) if chat is not None else None)
+        node = w
+        while node is not None and node is not self.root:
+            if node in targets:
+                return True
+            node = getattr(node, "master", None)
+        return False
+
+    def _wheel_over_chat(self, event=None):
+        """用对话区矩形判断指针位置，避免每次滚轮都做 winfo_containing。"""
+        x = y = 0
+        if event is not None:
+            x = int(getattr(event, "x_root", 0) or 0)
+            y = int(getattr(event, "y_root", 0) or 0)
+        if not x and not y:
+            try:
+                x, y = self.root.winfo_pointerxy()
+            except Exception:
+                return False
+        chat = getattr(self, "chat", None)
+        if chat is None:
+            return False
+        try:
+            cx, cy = chat.winfo_rootx(), chat.winfo_rooty()
+            cw, ch = chat.winfo_width(), chat.winfo_height()
+        except Exception:
+            return False
+        return cx <= x < cx + cw and cy <= y < cy + ch
+
+    def _on_focus_wheel(self, event):
+        """焦点控件（Treeview/Text 等）先于 class 绑定截获滚轮。
+
+        macOS 上滚轮有时发给焦点控件；class 绑定一旦处理，bind_all 就轮不到。
+        指针在对话区时在这里直接滚对话并 break，避免侧栏抢走滚轮。
+        """
+        if self._wheel_over_chat(event):
+            self._chat_wheel_scroll(event)
+            return "break"
+        return None
+
+    def _on_global_wheel(self, event):
+        """按指针位置路由滚轮，解决点过侧栏后焦点不在对话区的问题。"""
+        if self._on_focus_wheel(event) == "break":
+            return "break"
+        return None
 
     def _draw_search_pill(self, width: int):
         """Canvas 画圆角胶囊搜索框：柔和底 + 内嵌 Entry + 右侧放大镜。"""
@@ -3202,6 +3306,10 @@ class HarnessGUI:
 
     def _show_welcome_home(self):
         """启动时没有打开会话：只显示欢迎页，不渲染任何历史。"""
+        self._chat_cancel_render()
+        self._chat_msgs = []
+        self._chat_start = 0
+        self._chat_render_anchor = None
         self._ensure_chat_visible()
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
@@ -3227,10 +3335,56 @@ class HarnessGUI:
             except Exception:
                 pass
 
-    def _reload_chat(self):
+    def _chat_cancel_render(self):
+        """取消正在进行的窗口化渲染。"""
+        self._chat_render_gen = getattr(self, "_chat_render_gen", 0) + 1
+        job = getattr(self, "_chat_render_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._chat_render_job = None
+        self._chat_loading = False
+
+    def _chat_at_bottom(self, tol: float = 0.02) -> bool:
+        try:
+            _first, last = self.chat.yview()
+            return last >= 1.0 - tol
+        except Exception:
+            return True
+
+    def _chat_see_end(self):
+        """只有用户仍在底部时才跟随；用户往上翻时不抢滚动位置。"""
+        if getattr(self, "_chat_loading", False):
+            return
+        if not getattr(self, "_chat_follow", True):
+            return
+        try:
+            self.chat.see("end")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _align_turn_start(msgs, start):
+        """把窗口起点退到最近的用户消息，避免从工具调用中间开始。"""
+        n = len(msgs)
+        try:
+            start = max(0, min(int(start), n))
+        except Exception:
+            start = 0
+        while start > 0 and getattr(msgs[start], "type", "") != "human":
+            start -= 1
+        return start
+
+    def _reload_chat(self, start=None, anchor_idx=None):
+        """只渲染最近一页历史；更早的内容通过顶部入口按需加载。"""
+        self._chat_cancel_render()
         msgs = list(getattr(self.agent, "history", []))
         self._clear_chat_chips()
+        self._chat_msgs = msgs
         if not msgs:
+            self._chat_start = 0
             self._ensure_chat_visible()
             self.chat.configure(state="normal")
             self.chat.delete("1.0", "end")
@@ -3249,36 +3403,118 @@ class HarnessGUI:
         self._tool_result_pending = {}
         self._tool_group = None
         self._chat_tables = []
-        pending_calls: dict[str, str] = {}
-        for m in msgs:
-            ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
-            role = {"human": t("you"), "ai": t("agent"), "tool": "tool",
-                    "system": "system"}.get(getattr(m, "type", ""), getattr(m, "type", "?"))
-            raw_type = getattr(m, "type", "")
-            text = _content_text(m)
-            if raw_type == "tool":
-                cid = str(getattr(m, "tool_call_id", "") or "")
-                if cid and cid in pending_calls:
-                    self._update_tool_block(pending_calls[cid], text)
-                else:
-                    self._append_tool_block(
-                        str(getattr(m, "name", "") or "tool"), {}, text,
-                        call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
-                continue
-            calls = getattr(m, "tool_calls", None) or []
-            if text.strip():
-                self._append_chat_msg(role, text[:4000], ts)
-            for call in calls:
-                if not isinstance(call, dict):
-                    continue
-                cid = str(call.get("id") or "")
-                key = self._append_tool_block(
-                    str(call.get("name") or "?"), call.get("args") or {},
-                    call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
-                if cid:
-                    pending_calls[cid] = key
-        self.chat.see("end")
+        if start is None:
+            start = max(0, len(msgs) - CHAT_PAGE_SIZE)
+        start = self._align_turn_start(msgs, start)
+        self._chat_start = start
+        if start > 0:
+            self.chat.insert("end", f"↑ 加载更早（还有 {start} 条）\n",
+                             ("loadearlier", "bubble_sys", "msg_gap"))
+            self.chat.tag_configure("loadearlier", foreground=CYAN_DARK,
+                                    font=("PingFang SC", 11, "bold"))
+            self.chat.tag_bind("loadearlier", "<Button-1>",
+                               lambda e: self._load_earlier())
+            self.chat.tag_bind("loadearlier", "<Enter>",
+                               lambda e: self.chat.configure(cursor="hand2"))
+            self.chat.tag_bind("loadearlier", "<Leave>",
+                               lambda e: self.chat.configure(cursor=""))
+        try:
+            self.chat.mark_set("chat_anchor", "end")
+            self.chat.mark_gravity("chat_anchor", "left")
+        except Exception:
+            pass
+        self._chat_render_anchor = (anchor_idx if anchor_idx is not None and
+                                    start <= anchor_idx < len(msgs) else None)
+        self._chat_render_pending = {}
+        self._chat_render_index = start
+        self._chat_loading = True
+        gen = self._chat_render_gen
         self.chat.configure(state="disabled")
+        self._chat_render_job = self.root.after(
+            1, lambda g=gen: self._render_chat_batch(g))
+
+    def _load_earlier(self):
+        if getattr(self, "_chat_loading", False):
+            return
+        cur = int(getattr(self, "_chat_start", 0) or 0)
+        if cur <= 0:
+            return
+        self._reload_chat(start=max(0, cur - CHAT_PAGE_SIZE), anchor_idx=cur)
+
+    def _render_chat_batch(self, gen):
+        if gen != self._chat_render_gen or not self._chat_loading:
+            return
+        msgs = self._chat_msgs
+        end = len(msgs)
+        n = 0
+        try:
+            while self._chat_render_index < end and n < CHAT_RENDER_BATCH:
+                i = self._chat_render_index
+                if i == self._chat_render_anchor:
+                    try:
+                        self.chat.configure(state="normal")
+                        self.chat.mark_set("chat_anchor", "end")
+                    except Exception:
+                        pass
+                self._render_history_message(msgs[i], self._chat_render_pending)
+                self._chat_render_index = i + 1
+                n += 1
+        except Exception:
+            self._chat_loading = False
+            self._chat_render_job = None
+            try:
+                self.chat.configure(state="disabled")
+            except Exception:
+                pass
+            return
+        if self._chat_render_index < end:
+            self._chat_render_job = self.root.after(
+                1, lambda g=gen: self._render_chat_batch(g))
+            return
+        # 渲染完成：有锚点就停在锚点，否则贴底。
+        self._chat_loading = False
+        self._chat_render_job = None
+        try:
+            if self._chat_render_anchor is not None:
+                self.chat.yview("chat_anchor")
+                self.chat.mark_unset("chat_anchor")
+                self._chat_follow = False
+            else:
+                self.chat.see("end")
+                self._chat_follow = True
+        except Exception:
+            pass
+        self._chat_render_anchor = None
+        self.chat.configure(state="disabled")
+
+    def _render_history_message(self, m, pending_calls: dict[str, str]):
+        ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
+        role = {"human": t("you"), "ai": t("agent"), "tool": "tool",
+                "system": "system"}.get(getattr(m, "type", ""),
+                                        getattr(m, "type", "?"))
+        raw_type = getattr(m, "type", "")
+        text = _content_text(m)
+        if raw_type == "tool":
+            cid = str(getattr(m, "tool_call_id", "") or "")
+            if cid and cid in pending_calls:
+                self._update_tool_block(pending_calls[cid], text)
+            else:
+                self._append_tool_block(
+                    str(getattr(m, "name", "") or "tool"), {}, text,
+                    call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
+            return
+        calls = getattr(m, "tool_calls", None) or []
+        if text.strip():
+            self._append_chat_msg(role, text[:4000], ts, lazy_media=True)
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            cid = str(call.get("id") or "")
+            key = self._append_tool_block(
+                str(call.get("name") or "?"), call.get("args") or {},
+                call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
+            if cid:
+                pending_calls[cid] = key
 
     def _append_text(self, widget, text):
         widget.configure(state="normal")
@@ -3332,11 +3568,37 @@ class HarnessGUI:
         else:
             self._toast(f"文件不存在：{url}", error=True)
 
-    def _insert_table(self, rows: list[list[str]]):
-        """把 GFM 表格渲染成嵌入 Text 的网格，而不是原样铺管道符。"""
+    def _expand_lazy_table(self, tag: str, rows: list[list[str]]):
+        ranges = self.chat.tag_ranges(tag)
+        if not ranges:
+            return
+        at = ranges[0]
+        self.chat.configure(state="normal")
+        self.chat.delete(ranges[0], ranges[-1])
+        self._insert_table(rows, at=at)
+        self.chat.configure(state="disabled")
+
+    def _insert_table(self, rows: list[list[str]], lazy: bool = False, at=None):
+        """把 GFM 表格渲染成嵌入 Text 的网格；历史里先放占位符，点击再创建。"""
         if not rows:
             return
         ncols = max(len(r) for r in rows)
+        if lazy:
+            self._table_ph_seq = getattr(self, "_table_ph_seq", 0) + 1
+            tag = f"tableph_{self._table_ph_seq}"
+            self.chat.insert(at or "end",
+                             f"▦ 表格（{len(rows)} 行 × {ncols} 列，点击展开）\n",
+                             (tag, "bubble_sys", "md_tool"))
+            self.chat.tag_configure(tag, foreground=MUTED,
+                                    font=("PingFang SC", 10, "bold"))
+            self.chat.tag_bind(tag, "<Button-1>",
+                               lambda e, tg=tag, rs=rows:
+                               self._expand_lazy_table(tg, rs))
+            self.chat.tag_bind(tag, "<Enter>",
+                               lambda e: self.chat.configure(cursor="hand2"))
+            self.chat.tag_bind(tag, "<Leave>",
+                               lambda e: self.chat.configure(cursor=""))
+            return
         wrap = max(80, int(820 / max(1, ncols)) - 24)
         frame = tk.Frame(self.chat, bg=LINE, bd=0, highlightthickness=0)
         for r, row in enumerate(rows):
@@ -3352,11 +3614,16 @@ class HarnessGUI:
                     wraplength=wrap)
                 lbl.grid(row=r, column=c, sticky="nsew",
                          padx=(1 if c else 0), pady=(1 if r else 0))
-        self.chat.window_create("end", window=frame, padx=16, pady=4)
-        self.chat.insert("end", "\n")
+        if at is None:
+            self.chat.window_create("end", window=frame, padx=16, pady=4)
+            self.chat.insert("end", "\n")
+        else:
+            self.chat.window_create(at, window=frame, padx=16, pady=4)
+            self.chat.insert(f"{at}+1c", "\n")
         self._chat_tables.append(frame)
 
-    def _insert_md(self, text: str, bubble_tag: str, base_font_tag: str, bg_tag: str = ""):
+    def _insert_md(self, text: str, bubble_tag: str, base_font_tag: str,
+                   bg_tag: str = "", lazy_media: bool = False):
         """把 markdown 片段渲染进 chat，应用文字级底色与内联样式。"""
         # 兼容历史消息：把 `workspace/xxx` 行内代码转成可点击文件名链接
         text = re.sub(
@@ -3392,7 +3659,7 @@ class HarnessGUI:
             text = text.replace(f"\x00CODE{i}\x00", snip)
         for seg, style in md_render.parse(text):
             if isinstance(style, tuple) and style and style[0] == "table":
-                self._insert_table(style[1])
+                self._insert_table(style[1], lazy=lazy_media)
                 continue
             if not seg:
                 continue
@@ -3756,12 +4023,46 @@ class HarnessGUI:
         except (tk.TclError, ValueError):
             pass
 
-    def _render_image_previews(self, text: str):
-        """在对话里内联显示媒体：图片缩略图 / 视频标签，点击打开。"""
+    def _expand_lazy_image(self, tag: str, p: Path):
+        ranges = self.chat.tag_ranges(tag)
+        if not ranges:
+            return
+        at = ranges[0]
+        photo = self._thumb(p)
+        self.chat.configure(state="normal")
+        self.chat.delete(ranges[0], ranges[-1])
+        if photo is None:
+            self.chat.insert(at, f"[无法预览 {p.name}]", "system")
+        else:
+            self.chat.image_create(at, image=photo, padx=14, pady=4)
+        self.chat.configure(state="disabled")
+
+    def _render_image_previews(self, text: str, lazy: bool = False):
+        """在对话里内联显示媒体；历史里先放占位符，点击才解码缩略图。"""
         for p in file_bridge.find_media_paths(self.ws, text):
-            tag = f"img_{abs(hash(str(p)))}"
+            self._media_ph_seq = getattr(self, "_media_ph_seq", 0) + 1
+            tag = f"img_{self._media_ph_seq}"
+            is_video = p.suffix.lower() in file_bridge.VIDEO_EXT
             self.chat.insert("end", "\n", "system")
-            if p.suffix.lower() in file_bridge.VIDEO_EXT:
+            if lazy:
+                label = (t("video.chip", name=p.name) if is_video
+                         else f"🖼 {p.name}（点击加载）")
+                self.chat.insert("end", "  " + label + "  ", tag)
+                self.chat.insert("end", "\n")
+                self.chat.tag_configure(tag, foreground=CHIP_FG,
+                                        background=CHIP_BG,
+                                        font=("PingFang SC", 10, "bold"))
+                if is_video:
+                    self.chat.tag_bind(tag, "<Button-1>",
+                                       lambda e, path=p: _open_path(path))
+                else:
+                    self.chat.tag_bind(tag, "<Button-1>",
+                                       lambda e, tg=tag, path=p:
+                                       self._expand_lazy_image(tg, path))
+                self.chat.tag_bind(tag, "<Button-3>",
+                                   lambda e, path=p: self._save_media(path))
+                continue
+            if is_video:
                 # 视频无法用 PIL 抽帧，显示可点击的文件标签
                 self.chat.insert("end", "  " + t("video.chip", name=p.name) + "  ", tag)
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
@@ -3779,7 +4080,7 @@ class HarnessGUI:
             self.chat.tag_bind(tag, "<Button-3>",
                                lambda e, path=p: self._save_media(path))
 
-    def _append_chat_msg(self, role, text, ts=""):
+    def _append_chat_msg(self, role, text, ts="", lazy_media=False):
         self._ensure_chat_visible()
         # 新的用户/助手正文意味着上一轮的工具组结束；下一批工具重新开组。
         if role in (t("you"), t("agent")):
@@ -3807,7 +4108,7 @@ class HarnessGUI:
             # 工具调用：一行极淡摘要，绝不铺开原始 JSON，也不额外加空行
             summary = _tool_summary(str(text))
             self.chat.insert("end", "  " + summary + "\n", ("bubble_tool", "md_tool", "msg_gap"))
-            self.chat.see("end")
+            self._chat_see_end()
             self.chat.configure(state="disabled")
             return
 
@@ -3825,7 +4126,7 @@ class HarnessGUI:
         self.chat.insert("end", label + "\n", (label_tag, bubble, "msg_gap"))
         # 正文：markdown 渲染（纯文本，无背景色块）
         base_font = "you" if is_you else ("agent" if is_agent else "system")
-        self._insert_md(str(text), bubble, base_font)
+        self._insert_md(str(text), bubble, base_font, lazy_media=lazy_media)
         self.chat.insert("end", "\n", ())
         if is_agent:
             # 每条助手回复后面挂一个「朗读」链接；点击即本地合成并播放
@@ -3837,8 +4138,8 @@ class HarnessGUI:
             self.chat.tag_bind(tag, "<Button-1>",
                                lambda e, s=str(text): self._speak_async(s))
         # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
-        self._render_image_previews(str(text))
-        self.chat.see("end")
+        self._render_image_previews(str(text), lazy=lazy_media)
+        self._chat_see_end()
         self.chat.configure(state="disabled")
 
     def _append_stream_text(self, text: str):
@@ -3855,7 +4156,7 @@ class HarnessGUI:
                              (tag, "meta_agent", "bubble_agent", "msg_gap"))
         self.chat.configure(state="normal")
         self.chat.insert("end", text, (self._stream_tag, "bubble_agent", "agent"))
-        self.chat.see("end")
+        self._chat_see_end()
         self.chat.configure(state="disabled")
 
     def _flush_stream_pending(self):
@@ -3885,6 +4186,7 @@ class HarnessGUI:
         self._tool_seq += 1
         n = self._tool_seq
         hdr, det = f"toolgrp_hdr_{n}", f"toolgrp_det_{n}"
+        pos = f"toolgrp_pos_{n}"
         self._ensure_chat_visible()
         self._stream_tag = None
         self.chat.configure(state="normal")
@@ -3895,8 +4197,14 @@ class HarnessGUI:
             pass
         self.chat.insert("end", f"▸ ⚙ {t('tool.group', n=0)}\n",
                          (hdr, "bubble_tool", "md_tool", "msg_gap"))
+        try:
+            self.chat.mark_set(pos, "end")
+            self.chat.mark_gravity(pos, "right")
+        except Exception:
+            pass
         self.chat.tag_configure(det, elide=True)
-        info = {"hdr": hdr, "det": det, "open": False, "count": 0, "last": ""}
+        info = {"hdr": hdr, "det": det, "pos": pos, "open": False,
+                "count": 0, "last": ""}
         self._tool_group = info
         self.chat.tag_bind(hdr, "<Button-1>",
                            lambda e, g=info: self._toggle_tool_group(g))
@@ -3922,7 +4230,70 @@ class HarnessGUI:
             self.chat.delete(start, ranges[-1])
             self.chat.insert(start, text,
                              (info["hdr"], "bubble_tool", "md_tool", "msg_gap"))
+            if not info.get("open"):
+                # 收起时子块不存在，插入点紧跟在组标题之后。
+                try:
+                    self.chat.mark_set(info["pos"], f"{start}+{len(text)}c")
+                    self.chat.mark_gravity(info["pos"], "right")
+                except Exception:
+                    pass
         self.chat.configure(state="disabled")
+
+    def _insert_tool_child_header(self, key: str, child: dict, group: dict):
+        """把某个子工具标题插入到组标题之后；组收起时完全不创建。"""
+        if child.get("hdr_inserted"):
+            return
+        pos = group.get("pos", "end")
+        text = self._tool_header_text(child)
+        tags = (child["hdr"], "bubble_tool", "md_tool", "msg_gap",
+                group["det"], "tool_child")
+        try:
+            at = self.chat.index(pos)
+        except Exception:
+            at = "end"
+        self.chat.insert(at, text, tags)
+        child["hdr_inserted"] = True
+        try:
+            self.chat.mark_set(pos, f"{at}+{len(text)}c")
+            self.chat.mark_gravity(pos, "right")
+        except Exception:
+            pass
+        self.chat.tag_bind(child["hdr"], "<Button-1>",
+                           lambda e, k=key: self._toggle_tool_block(k))
+        self.chat.tag_bind(child["hdr"], "<Enter>",
+                           lambda e: self.chat.configure(cursor="hand2"))
+        self.chat.tag_bind(child["hdr"], "<Leave>",
+                           lambda e: self.chat.configure(cursor=""))
+
+    def _materialize_group(self, group):
+        ranges = self.chat.tag_ranges(group["hdr"])
+        if ranges:
+            try:
+                self.chat.mark_set(group["pos"], ranges[-1])
+                self.chat.mark_gravity(group["pos"], "right")
+            except Exception:
+                pass
+        for ckey, child in list(self._tool_blocks.items()):
+            if child.get("group_det") == group["det"]:
+                self._insert_tool_child_header(ckey, child, group)
+
+    def _dematerialize_group(self, group):
+        for ckey, child in list(self._tool_blocks.items()):
+            if child.get("group_det") != group["det"]:
+                continue
+            child["open"] = False
+            self._delete_tool_detail(child)
+            ranges = self.chat.tag_ranges(child["hdr"])
+            if ranges:
+                self.chat.delete(ranges[0], ranges[-1])
+            child["hdr_inserted"] = False
+        ranges = self.chat.tag_ranges(group["hdr"])
+        if ranges:
+            try:
+                self.chat.mark_set(group["pos"], ranges[-1])
+                self.chat.mark_gravity(group["pos"], "right")
+            except Exception:
+                pass
 
     def _toggle_tool_group(self, info=None):
         info = info or self._tool_group
@@ -3930,6 +4301,11 @@ class HarnessGUI:
             return
         info["open"] = not info["open"]
         self.chat.configure(state="normal")
+        if info["open"]:
+            self._materialize_group(info)
+        else:
+            # 收起整组：删除所有子标题和展开详情，只保留组标题。
+            self._dematerialize_group(info)
         self.chat.tag_configure(info["det"], elide=not info["open"])
         ranges = self.chat.tag_ranges(info["hdr"])
         if ranges:
@@ -3957,42 +4333,28 @@ class HarnessGUI:
         self._flush_stream_pending()
         self._ensure_tool_group()
         group = self._tool_group
-        group_tags = (group["det"], "tool_child") if group else ()
         self._tool_seq += 1
         n = self._tool_seq
         hdr, det = f"toolhdr_{n}", f"tooldetail_{n}"
-        preview = _tool_call_preview(args)
         if result is not None:
             status = _tool_status(result)
         else:
             status = "等待结果" if live else "未记录结果"
-        text = f"▸ ⚙ {name}({preview}) · {status}\n"
-        self._ensure_chat_visible()
-        self._stream_tag = None
-        self.chat.configure(state="normal")
-        try:
-            if self.chat.get("end-2c", "end-1c") != "\n":
-                self.chat.insert("end", "\n")
-        except Exception:
-            pass
-        self.chat.insert("end", text,
-                         (hdr, "bubble_tool", "md_tool", "msg_gap") + group_tags)
-        self.chat.insert("end", _tool_detail_text(args, result) + "\n",
-                         (det, "bubble_tool", "tool_detail") + group_tags)
-        self.chat.tag_configure(det, elide=True)
-        self.chat.tag_bind(hdr, "<Button-1>",
-                           lambda e, k=key: self._toggle_tool_block(k))
-        self.chat.tag_bind(hdr, "<Enter>",
-                           lambda e: self.chat.configure(cursor="hand2"))
-        self.chat.tag_bind(hdr, "<Leave>",
-                           lambda e: self.chat.configure(cursor=""))
-        self.chat.see("end")
-        self.chat.configure(state="disabled")
-        self._tool_blocks[key] = {
+        info = {
             "hdr": hdr, "det": det, "open": False, "live": live,
             "group_det": group["det"] if group else "",
             "name": name, "args": args, "result": result,
+            "status": status, "hdr_inserted": False,
         }
+        self._tool_blocks[key] = info
+        self._ensure_chat_visible()
+        self._stream_tag = None
+        # 组收起时只保留组标题，子工具标题也延迟到展开时再创建。
+        if group and group.get("open"):
+            self.chat.configure(state="normal")
+            self._insert_tool_child_header(key, info, group)
+            self.chat.configure(state="disabled")
+        self._chat_see_end()
         if group:
             group["count"] += 1
             group["last"] = name
@@ -4002,36 +4364,51 @@ class HarnessGUI:
     def _tool_header_text(self, info: dict) -> str:
         arrow = "▾" if info["open"] else "▸"
         preview = _tool_call_preview(info.get("args") or {})
-        if info.get("result") is not None:
-            status = _tool_status(info["result"])
-        else:
-            status = "等待结果" if info.get("live", True) else "未记录结果"
+        status = info.get("status")
+        if status is None:
+            if info.get("result") is not None:
+                status = _tool_status(info["result"])
+            else:
+                status = "等待结果" if info.get("live", True) else "未记录结果"
+            info["status"] = status
         return f"{arrow} ⚙ {info['name']}({preview}) · {status}\n"
+
+    def _delete_tool_detail(self, info: dict):
+        ranges = self.chat.tag_ranges(info["det"])
+        if ranges:
+            self.chat.delete(ranges[0], ranges[-1])
+
+    def _insert_tool_detail(self, info: dict):
+        if self.chat.tag_ranges(info["det"]):
+            return
+        hdr_ranges = self.chat.tag_ranges(info["hdr"])
+        if not hdr_ranges:
+            return
+        detail = _tool_detail_text(info.get("args") or {},
+                                   info.get("result")) + "\n"
+        tags = (info["det"], "bubble_tool", "tool_detail")
+        if info.get("group_det"):
+            tags += (info["group_det"], "tool_child")
+        self.chat.insert(hdr_ranges[-1], detail, tags)
 
     def _update_tool_block(self, key: str, result: str):
         info = self._tool_blocks.get(key)
         if not info:
             return
         info["result"] = result
+        info["status"] = _tool_status(result)
         self.chat.configure(state="normal")
         self._refresh_tool_header(key)
-        # 换掉详情
-        det_ranges = self.chat.tag_ranges(info["det"])
-        detail = _tool_detail_text(info.get("args") or {}, result) + "\n"
-        if det_ranges:
-            start = det_ranges[0]
-            self.chat.delete(start, det_ranges[-1])
-            tags = (info["det"], "bubble_tool", "tool_detail")
-            if info.get("group_det"):
-                tags += (info["group_det"], "tool_child")
-            self.chat.insert(start, detail, tags)
-        self.chat.tag_configure(info["det"], elide=not info["open"])
-        self.chat.see("end")
+        # 只有详情已经展开时才重绘；折叠状态不插入任何内容。
+        if self.chat.tag_ranges(info["det"]):
+            self._delete_tool_detail(info)
+            self._insert_tool_detail(info)
+        self._chat_see_end()
         self.chat.configure(state="disabled")
 
     def _refresh_tool_header(self, key: str):
         info = self._tool_blocks.get(key)
-        if not info:
+        if not info or not info.get("hdr_inserted", True):
             return
         self.chat.configure(state="normal")
         hdr_ranges = self.chat.tag_ranges(info["hdr"])
@@ -4049,7 +4426,10 @@ class HarnessGUI:
             return
         info["open"] = not info["open"]
         self.chat.configure(state="normal")
-        self.chat.tag_configure(info["det"], elide=not info["open"])
+        if info["open"]:
+            self._insert_tool_detail(info)
+        else:
+            self._delete_tool_detail(info)
         hdr_ranges = self.chat.tag_ranges(info["hdr"])
         if hdr_ranges:
             start = hdr_ranges[0]
@@ -4827,6 +5207,7 @@ class HarnessGUI:
             self.entry.delete("1.0", "end")
             return
         self.entry.delete("1.0", "end")
+        self._chat_follow = True
         self._append_chat_msg(t("you"), text)
         # 从消息里提取图片/视频路径：多模态模型直接看，纯文本模型自动降级为路径文字
         images = file_bridge.find_media_paths(self.ws, text)
