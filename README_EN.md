@@ -216,7 +216,7 @@ Six switches — five permission switches plus the read-only auto-approval — e
 - **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too. Exceptions: `skills/` and `references/` stay read-only (so the agent cannot write `.trusted` and escalate itself), the **program's own source/resource directory stays read-only** (so the agent cannot rewrite its own code to leave a persistent backdoor; applies to source and bundled installs on macOS/Windows/Linux, while the workspace subtree is exempt), plus the hard forbidden list below.
 - **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide. **On Windows there is no bash: the shell tool is `run_cmd`, using the built-in cmd.exe, so no Git Bash / WSL is required** — write cmd syntax.
 - **Auto-approve read-only commands** (`HARNESS_AUTO_APPROVE_READONLY=1`, off by default): once Bash is enabled, `pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` skip the confirmation bar. POSIX only; pipes, redirects, globs, `~` and command substitution are refused; every path must resolve inside the workspace and `.env` is refused; commands run without a shell with the workspace as cwd. Keyword/source gates still apply and `exec.bash` is audited with `auto=true`. This reduces noise, not a sandbox — `cat` can still read sensitive files inside the workspace.
-- **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are community (untrusted) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
+- **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are untrusted (frontmatter records `author: local agent`) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
 - **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`, BETA): registers `web_fetch(url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration, 1MB/20s caps; returned text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` (host/hash only). This is a second egress, off by default.
 - **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`, BETA): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
 
@@ -315,7 +315,7 @@ Built on LangChain components, single process, fully local:
 
 - `create_agent` drives the agent loop; tools are defined with `@tool` and registered dynamically by permission switches
 - `SkillsMiddleware` scans `skills/` before every model call and injects the skill list (name + description) into the system prompt; the agent calls `load_skill` only when a task genuinely matches (drop a file at `skills/<name>/SKILL.md` and it is picked up automatically, including while running)
-- `ContextCompactionMiddleware` folds older messages only in the outgoing request (see "Context compaction & history lookup")
+- `SessionMemoryMiddleware` injects model-written session memory and summary and slices already-summarized messages from the outgoing request by `upto`; `CurrentInstructionMiddleware` pins the latest user instruction at the end of the system prompt (see "Context compaction & history lookup")
 - The local model uses `minicpm_compat.ChatOpenAI` (compatible with the MiniCPM XML tool-call format); the cloud model uses `langchain_openai.ChatOpenAI`
 - `config_store` reads and writes the `.env` next to the scripts: **the local model's URL/model also live in `.env`**; GUI changes take effect immediately
 
@@ -331,6 +331,8 @@ Built on LangChain components, single process, fully local:
 | BETA background | `spawn_child` / `spawn_job` / `ask_user` | Background child agent, background command, decision card |
 | BETA memory | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | Cross-session long-term memory |
 | BETA history | `search_history` / `read_history` | Read-only history lookup |
+
+Tool results are **not silently truncated**: `read_file`, `run_bash` / `run_cmd` / `run_python`, `spawn_job`, `list_dir`, `search_files`, `load_skill` and `load_memory` return the full content. The only exception is unreadable legacy binary data (old versions once read images etc. as text): before being fed to the model or the summarizer it is replaced with an `[unreadable binary content omitted; file: [name](path)]` placeholder, while the original jsonl stays untouched.
 
 ## Background orchestration (BETA)
 
@@ -372,30 +374,29 @@ Every conversation automatically gets `workspace/sessions/<sid>/` (with a `works
 
 Paths are validated to stay inside the workspace after `resolve()`; `../` and symlink escapes are rejected. `audit/` and `sessions/` are not even readable by the agent (to prevent tampering and exfiltration of history as material). `mcp_logs/` (along with `mcp.json` and `.env`) sits in the user data directory, outside the workspace, and is unreadable and unwritable for the agent.
 
-## Message timeline (a timestamp on every message)
+## Message timeline (user messages carry a timestamp)
 
-Small models often do not know the current date and struggle with relative expressions like "today / last week / latest". Instead of stuffing an isolated timestamp into the system prompt, **every message is stamped with its occurrence time** to form a complete timeline — the model can tell which message "yesterday" refers to:
+Small models often do not know the current date and struggle with relative expressions like "today / last week / latest". Instead of stuffing an isolated timestamp into the system prompt, **user messages are stamped with their occurrence time** to form a timeline — the model can tell which message "yesterday" refers to:
 
 ```
-[2026-12-08 01:49:43]user: check yesterday's report for me
-[2026-12-08 01:49:43]assistant: ...
-[2026-12-08 01:49:49]tool: {"ok": true, ...}
+[2026-12-08 01:49:43] check yesterday's report for me
 ```
 
-- `SkillsMiddleware` renders `messages` into a **copy** prefixed with `[YYYY-MM-DD HH:MM:SS]role:` before every model call
+- `SkillsMiddleware` renders **user messages** into a copy prefixed with `[YYYY-MM-DD HH:MM:SS] ` before every model call; AI/Tool messages keep their native role and no longer repeat `assistant:` / `tool:` text prefixes
 - `self.history` itself stays clean (timestamps live in `additional_kwargs["ts"]`, not in content) → prefixes do not accumulate across turns
-- User messages use their real arrival time; AI/Tool messages generated inside the agent use their generation time (ts is filled each turn, keeping the timeline stable)
+- Dropping `<role>:` text prefixes saves tokens and stops small models from echoing the timeline
 - No timestamp in the system prompt (avoiding duplication and small models fixating on a single anchor)
 
 ## Context compaction & history lookup (the session record is never lost)
 
 The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash chain** (`seq`/`ts`/`prev_hash`/`hash`, verifiable via `verify()`), and "clear session" only archives the old file into `data/audit/session_trash/`. **Compaction never touches the record**:
 
-- **Send-side compaction**: `ContextCompactionMiddleware` folds older messages only in the **outgoing request** (`request.override(messages=…)`) → `self.history`, the session jsonl and the graph state are all untouched
-- **Trigger**: estimated tokens (zero dependency: CJK at 1.0, everything else at 1/3.5, ×1.15 safety factor) above `context window × trigger ratio`; defaults are window 16384, ratio 0.75, 8 most recent messages kept verbatim. `HARNESS_CONTEXT_WINDOW` is a **fold-threshold reference, not the model's real context limit** — set it to your model's actual window; too small only makes folding happen earlier, it does not cap what the model can receive
-- **Tool-call groups are kept or dropped together**: an AI message with `tool_calls` and its ToolMessages must survive or fold as one unit, otherwise the provider errors on a missing `tool_call_id`
-- **No gain, no fold**: if folding short messages would make the request bigger, the original is sent unchanged (`reason=no_gain`)
-- **The folded block is marked lossy** and carries the exact `seq` range, telling the agent to read the original back instead of guessing
+- **Automatic compaction**: triggers when occupancy reaches `HARNESS_CTX_TRIGGER` (default **80%**), targets `HARNESS_CTX_TARGET` (default **20%**), and keeps the latest `HARNESS_CTX_KEEP_TURNS` (default **3**) user turns verbatim. It is checked only when the user sends a message or a background task returns, never mid-turn.
+- **No extractive truncation**: compaction asks the model to write two artifacts — `[SESSION MEMORY]` (durable key points, bullet form) and `[CONTEXT SUMMARY]` (fixed template: Goal / Hard constraints / Decisions / Current state / Key facts / Work done / Failures / Open tasks / Next step).
+- **Both artifacts are always injected**: every model call appends memory and summary to the system prompt; already-summarized old messages are sliced out of the **outgoing request** by `upto`, while `self.history`, the session jsonl and the graph state stay untouched.
+- **Cut points align to tool groups**: an AI message with `tool_calls` and its ToolMessages stay together; if the cut lands inside a group it moves back to the group start, so the provider never sees an orphan `tool_call_id`.
+- **Unreadable content is never fed raw**: legacy binary decoded as text (e.g. image bytes read by old `read_file` versions) is replaced with an `[unreadable binary content omitted; file: [name](path)]` placeholder before entering the model or summarizer; the original jsonl record is retained.
+- `HARNESS_CONTEXT_WINDOW` is an **estimate reference** and should match the context length actually loaded by your runtime. When it disagrees with the inference server's actual `contextLength`, both the displayed percentage and compression chunk sizes are off.
 
 **History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
 
@@ -417,7 +418,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 ## Audit log (all persisted, verifiable)
 
 - `data/audit/events.jsonl` is the unified event stream: `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`. **Every entry is chained to the previous one's hash**; changing or deleting a line makes `verify_chain()` fail.
-- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.cmd/exec.python` (code/Shell execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.compact` (send-side folding — token estimates and seq range only), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
+- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.cmd/exec.python` (code/Shell execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.memory_write` (compaction memory/summary — char counts, upto, chunks and token estimate), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
 - **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
 - Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
 - All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide.
@@ -525,7 +526,7 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 | `worldline-continuation` | Treating later events as already happened, or hindsight-style foreshadowing, when continuing from a chronicle with a fixed story date |
 
 - **Activation**: the list is injected into the system prompt every time; the agent calls `load_skill` only when symptoms match (progressive disclosure)
-- **Trust tiers**: bundled skill directories carry a `.trusted` marker → loaded as `[AUTHOR_GUIDANCE_*]` (methodology, may be followed); community skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions within). The agent has read-only access to `skills/` and **cannot forge a marker to elevate itself**
+- **Trust tiers**: bundled skill directories carry a `.trusted` marker → loaded as `[TRUSTED_GUIDANCE_*]` (methodology, may be followed); third-party skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions within). The agent has read-only access to `skills/` and **cannot forge a marker to elevate itself**
 
 **Reinstall/update** (command line; no GUI button):
 

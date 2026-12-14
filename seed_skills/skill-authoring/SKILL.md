@@ -57,7 +57,7 @@ One or two concrete trigger situations + the failure it prevents. No feature lis
 
 When the user has enabled skill creation (`HARNESS_ALLOW_SKILL_WRITE=1`), use `create_skill(name, content)`:
 - It only creates NEW skills — it refuses to touch an existing one. Never ask it to overwrite; if a skill must change, a human edits it in the Skills tab.
-- It can NEVER write `.trusted`. The new skill is a community skill → loaded as `[SKILL_DATA]` (untrusted reference), NOT `[AUTHOR_GUIDANCE]`.
+- It can NEVER write `.trusted`. The new skill is untrusted → loaded as `[SKILL_DATA]` (reference data), NOT `[TRUSTED_GUIDANCE]`. The tool records `author: local agent` in the frontmatter.
 - Every call pops a GUI confirmation the user must approve.
 - After creation, tell the user where it landed and that they must review it in the Skills tab and decide whether to mark it trusted. Never claim it is trusted or ask the harness to trust it.
 

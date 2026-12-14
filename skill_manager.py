@@ -173,7 +173,7 @@ def reinstall_seed(ws: Path, audit: Any = None) -> dict:
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(src, dst)
-            (dst / ".trusted").write_text("author-supplied\n", encoding="utf-8")
+            (dst / ".trusted").write_text("trusted\n", encoding="utf-8")
         except Exception:
             continue
         names.append(name)

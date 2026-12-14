@@ -471,8 +471,7 @@ class MemoryStore:
             return {"ok": False, "error": f"no such memory file: {name}"}
         text = self._read_text(name)
         self._bump_loads(name)
-        return {"ok": True, "file": name, "content": text[:20000],
-                "truncated": len(text) > 20000}
+        return {"ok": True, "file": name, "content": text, "chars": len(text)}
 
     def search(self, query: str, limit: int = SEARCH_LIMIT) -> dict:
         q = str(query or "").strip()

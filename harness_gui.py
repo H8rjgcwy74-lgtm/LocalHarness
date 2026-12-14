@@ -12,6 +12,7 @@ import sys
 import re
 import json
 import math
+import html
 import tempfile
 import argparse
 import threading
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from harness_core import (
     init_workspace, default_workspace, Agent, build_cloud_llm, runtime_config, SUBDIRS,
+    ChatCancelled, strip_timeline_prefix,
 )
 import config_store
 import skill_manager
@@ -123,6 +125,102 @@ def _tool_summary(text: str, limit: int = 90) -> str:
     # 其它：压成单行
     s = " ".join(s.split())
     return s if len(s) <= limit else s[:limit] + "…"
+
+
+def _tool_call_preview(args, limit: int = 160) -> str:
+    """把工具参数压成一行，显示调用了什么、带关键参数，不铺开大段正文。"""
+    if not isinstance(args, dict):
+        return str(args)[:limit]
+    parts = []
+    for key, value in args.items():
+        if key in ("content", "code", "spec", "old", "new"):
+            n = len(value) if isinstance(value, str) else len(str(value))
+            parts.append(f"{key}=<{n} chars>")
+        elif isinstance(value, (dict, list)):
+            s = json.dumps(value, ensure_ascii=False)
+            parts.append(f"{key}={s[:50]}")
+        else:
+            s = " ".join(str(value).split())
+            parts.append(f"{key}={s[:70]}")
+    return ", ".join(parts)[:limit]
+
+
+def _table_cell_text(cell: str) -> str:
+    """表格单元格：去掉行内 markdown 标记，保留可读文字。"""
+    s = str(cell or "")
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = s.replace("**", "").replace("__", "").replace("~~", "")
+    s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", s)
+    s = s.replace("`", "")
+    return html.unescape(s).strip()
+
+
+def _human_bytes(n: int) -> str:
+    n = int(n or 0)
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _tool_result_summary(text: str, limit: int = 90) -> str:
+    """把工具结果压成有信息量的一行：路径、数量、大小，而不是只显示 ok。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return "完成"
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        obj = None
+    if isinstance(obj, dict):
+        if obj.get("ok") is False or obj.get("error"):
+            err = str(obj.get("error") or "失败")
+            return "失败：" + " ".join(err.split())[:limit]
+        bits = []
+        path = obj.get("path")
+        if path:
+            bits.append(Path(str(path)).name or str(path))
+        for key, label in (("items", "项"), ("hits", "条命中"),
+                           ("matches", "个匹配"), ("rows", "行")):
+            val = obj.get(key)
+            if isinstance(val, list):
+                bits.append(f"{len(val)} {label}")
+        if isinstance(obj.get("bytes"), int):
+            bits.append(_human_bytes(obj["bytes"]))
+        elif isinstance(obj.get("content"), str):
+            bits.append(_human_bytes(len(obj["content"].encode())))
+        if isinstance(obj.get("returncode"), int):
+            bits.append(f"rc={obj['returncode']}")
+        out = obj.get("output") or obj.get("stdout")
+        if isinstance(out, str) and out.strip():
+            bits.append(" ".join(out.split())[:40])
+        return " · ".join(bits)[:limit] if bits else "完成"
+    if isinstance(obj, list):
+        return f"{len(obj)} 项"
+    return " ".join(raw.split())[:limit]
+
+
+def _tool_status(result: str | None) -> str:
+    if result is None:
+        return "等待结果"
+    summary = _tool_result_summary(result)
+    return summary if summary.startswith("失败") else "✓ " + summary
+
+
+def _tool_detail_text(args, result: str | None, limit: int = 6000) -> str:
+    """折叠块展开后的内容：参数 + 结果（都截断，避免撑爆界面）。"""
+    try:
+        args_s = json.dumps(args, ensure_ascii=False, indent=2) if args else "（无）"
+    except Exception:
+        args_s = str(args)
+    args_s = args_s[:2000]
+    if result is None:
+        result_s = "（尚未返回）"
+    else:
+        result_s = str(result)
+        result_s = result_s[:limit] + ("…（已截断）" if len(result_s) > limit else "")
+    return f"args\n{args_s}\n\nresult\n{result_s}"
 
 
 def _nav_summary_text(text: str, limit: int = 12) -> str:
@@ -317,7 +415,7 @@ class RoundWidget(tk.Canvas):
             self.draw()
 
     def _invoke(self):
-        if self._command:
+        if getattr(self, "_enabled_state", True) and self._command:
             self._command()
 
     def set_colors(self, fill=None, fg=None, font=None):
@@ -331,9 +429,21 @@ class RoundWidget(tk.Canvas):
         self.draw()
 
     def set_enabled(self, enabled: bool):
-        self.configure(cursor="arrow" if not enabled else "hand2")
-        self.set_colors(fill=CYAN if enabled else BTN_DISABLED,
-                        fg=NAVY_DEEP if enabled else BG)
+        if not hasattr(self, "_enabled_state"):
+            self._enabled_state = True
+            self._enabled_colors = (self._fill, self._fg)
+        if enabled:
+            if not self._enabled_state:
+                self.set_colors(fill=self._enabled_colors[0],
+                                fg=self._enabled_colors[1])
+            self._enabled_state = True
+            self.configure(cursor="hand2")
+        else:
+            if self._enabled_state:
+                self._enabled_colors = (self._fill, self._fg)
+            self._enabled_state = False
+            self.set_colors(fill=BTN_DISABLED, fg=BG)
+            self.configure(cursor="arrow")
 
 
 # 日志分类：颜色随主题动态取（theme.apply 注入 BADGE_COLORS）
@@ -429,6 +539,22 @@ class HarnessGUI:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self._wake_pending = False
+        self._stream_tag: str | None = None
+        self._stream_tags: list[str] = []
+        self._stream_pending = ""
+        self._tool_seq = 0
+        self._tool_blocks: dict[str, dict] = {}
+        self._tool_result_pending: dict[str, str] = {}
+        self._tool_group: dict | None = None
+        self._chat_tables: list = []
+        self._compressing = False
+        self._auto_ctx_key = None
+        self._ctx_status_tag = None
+        self._pending_send = None
+        self._pending_auto_turn = False
+        self._skip_auto_once = False
+        self._ui_no_session = True
+        self._resize_job = None
         try:
             self.agent.set_wake_callback(self._on_agent_wake)
         except Exception:
@@ -485,7 +611,7 @@ class HarnessGUI:
         main.pack(fill="both", expand=True)
 
         side = tk.Frame(main, bg=SIDE_BG,
-                        width=max(240, int(root.winfo_width() * 0.227)))
+                        width=max(1, int(root.winfo_width() * 0.21)))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         area = ttk.Frame(main, style="Main.TFrame")
@@ -496,13 +622,18 @@ class HarnessGUI:
         self._build_area(area)
 
         self._refresh_sessions()
-        self._reload_chat()
+        if self._ui_no_session:
+            self._show_welcome_home()
+        else:
+            self._reload_chat()
         self._render_audit()
         self._refresh_skills()
         self._load_settings()
         self._update_model_status()
         self._update_ctx_status()
+        self._set_session_controls(not self._ui_no_session)
         self._show_tab(getattr(self, "current_tab", "chat"))
+        self.root.after_idle(lambda: self._apply_responsive_sizes(settle=True))
 
     def _switch_language(self):
         """切换中文/英文，写回 .env 并即时重建界面。"""
@@ -670,7 +801,7 @@ class HarnessGUI:
             ], "sticky": "ns"})
         ])
         # 设置页滚动条复用会话栏同款（Side.Vertical.TScrollbar：细条、无箭头）
-        # 用户要求与会话栏一致，不再单独配 Settings 样式
+        # 与会话栏保持一致的滚动条样式，Settings 不再单独配置
         # clam 的 Treeview layout 带 border 元素会画亮色边框，
         # 自定义 layout 去掉它，只留 treearea + scrollbar
         s.layout("Session.Treeview", [
@@ -767,25 +898,30 @@ class HarnessGUI:
 
         # 会话列表用 ttk.Treeview 两列：名称列左对齐、消息数列右对齐(anchor=e)，
         # 列宽 stretch 自动跟随控件——不用算空格/写死像素，窗口拉动自动适应。
-        # 滚轮由 Treeview 类绑定处理；配原生 tk.Scrollbar 保持深色。
-        # 固定高度 320px：会话多了内部滚动，不挤占下方模型区。
-        list_wrap = tk.Frame(side, bg=SIDE_BG,
-                             height=max(200, int(self.root.winfo_height() * 0.39)))
-        list_wrap.pack(side="top", fill="x", padx=14, pady=(10, 8))
-        list_wrap.pack_propagate(False)
+        # 列表占满剩余高度；下面的按钮/模型/上下文和底部栏始终保留。
+        list_wrap = tk.Frame(side, bg=SIDE_BG)
+        list_wrap.pack(side="top", fill="both", expand=True,
+                       padx=14, pady=(10, 8))
         self.session_list_wrap = list_wrap
         self.session_list = ttk.Treeview(
             list_wrap, columns=("name", "count"), show="",
-            style="Session.Treeview", height=10, selectmode="browse")
-        self.session_list.column("name", width=190, anchor="w", stretch=True)
-        self.session_list.column("count", width=62, anchor="e", stretch=False)
+            style="Session.Treeview", height=1, selectmode="browse")
+        self.session_list.column("name", width=150, minwidth=100,
+                                 anchor="w", stretch=True)
+        self.session_list.column("count", width=44, minwidth=36,
+                                 anchor="e", stretch=False)
         # 自绘圆角胶囊滚动条（macOS 风格）
         list_sb = PillScrollbar(list_wrap, command=self.session_list.yview_moveto,
                                 bg=SIDE_BG, thumb=NAVY_LIGHT,
                                 thumb_active=SIDE_MUTED, width=8)
         self.session_list.configure(yscrollcommand=list_sb.set)
-        self.session_list.pack(side="left", fill="both", expand=True)
-        list_sb.pack(side="right", fill="y")
+        # 用 grid 而非 pack：全屏缩小后 pack 不会把滚动条从旧位置收回，
+        # 会被 Treeview 盖到可视区外；grid 会随宽度重新分配列。
+        list_wrap.grid_rowconfigure(0, weight=1)
+        list_wrap.grid_columnconfigure(0, weight=1)
+        self.session_list.grid(row=0, column=0, sticky="nsew")
+        list_sb.grid(row=0, column=1, sticky="ns")
+        self.session_scrollbar = list_sb
         self.session_list.bind("<Button-1>", self._on_tv_click)
         self.session_list.bind("<Double-Button-1>", self._on_tv_dblclick)
 
@@ -812,6 +948,11 @@ class HarnessGUI:
             side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
             radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
         self.ctx_status.pack(side="top", fill="x", padx=14, pady=6)
+        self.ctx_compress_btn = self._btn(
+            side, t("ctx.compress"), self._compress_context, kind="side",
+            parent_bg=SIDE_BG, radius=9, padx=10, pady=6,
+            font=("PingFang SC", 9, "bold"))
+        self.ctx_compress_btn.pack(side="top", fill="x", padx=14, pady=(0, 6))
         # 语言切换：中文 / English，即时重建界面（写在 .env 里，重启保持）
         lang_row = tk.Frame(side, bg=SIDE_BG)
         lang_row.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
@@ -829,7 +970,7 @@ class HarnessGUI:
 
         tk.Label(side, text=t("sidebar.footer"),
                  bg=SIDE_BG, fg=SIDE_MUTED, font=("PingFang SC", 9),
-                 justify="left").pack(side="bottom", anchor="w", padx=20, pady=(20, 20))
+                 justify="left").pack(side="bottom", anchor="w", padx=20, pady=(8, 8))
 
     # ---------------- 主区 ----------------
     def _build_area(self, area: ttk.Frame):
@@ -1754,6 +1895,14 @@ class HarnessGUI:
             "bubble_tool", justify="left", lmargin1=16, lmargin2=16, rmargin=120)
         self.chat.tag_configure(
             "md_tool", foreground=CHAT_SYS, font=("PingFang SC", 9))
+        self.chat.tag_configure(
+            "tool_detail", foreground=CHAT_SYS, font=("Menlo", 9),
+            lmargin1=34, lmargin2=34, rmargin=80)
+        self.chat.tag_configure(
+            "ctxstatus", justify="center", lmargin1=0, lmargin2=0, rmargin=0,
+            spacing1=6, spacing3=6, foreground=CHAT_SYS,
+            font=("PingFang SC", 10, "bold"))
+        self.chat.tag_configure("tool_child", lmargin1=34, lmargin2=34)
         # ---- Markdown 内联样式 ----
         self.chat.tag_configure("md_bold", font=("PingFang SC", 12, "bold"))
         self.chat.tag_configure("md_italic", font=("PingFang SC", 12, "italic"))
@@ -1798,9 +1947,10 @@ class HarnessGUI:
         tools = tk.Frame(inp, bg=CARD)
         self._tools_frame = tools
         tools.pack(side="top", fill="x", padx=(8, 12), pady=(4, 0))
-        self._btn(tools, t("upload"), self._upload_files, parent_bg=CARD,
-                  radius=9, padx=10, pady=4,
-                  font=("PingFang SC", 9)).pack(side="left", padx=(0, 4))
+        self.upload_btn = self._btn(tools, t("upload"), self._upload_files,
+                                    parent_bg=CARD, radius=9, padx=10, pady=4,
+                                    font=("PingFang SC", 9))
+        self.upload_btn.pack(side="left", padx=(0, 4))
         self._btn(tools, t("save.as"), self._save_artifact, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
                   font=("PingFang SC", 9)).pack(side="left", padx=4)
@@ -1832,6 +1982,11 @@ class HarnessGUI:
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
                                   font=("PingFang SC", 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
+        # 生成中显示；点击真正中断当前回合（下一块/工具节点前生效）
+        self.stop_btn = self._btn(inp, t("chat.stop"), self._stop_agent,
+                                  parent_bg=CARD, radius=12, padx=14, pady=8,
+                                  font=("PingFang SC", 11, "bold"))
+        self._stopping = False
         # 朗读：合成/播放期间显示，可随时打断
         self.tts_stop_btn = self._btn(inp, t("tts.stop"), self._stop_tts,
                                       parent_bg=CARD, radius=12, padx=12, pady=8,
@@ -2482,6 +2637,7 @@ class HarnessGUI:
                         onvalue="1", offvalue="0").pack(side="left")
         fldC(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
         fldC(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
+        fldC(t("field.ctx_target"), "HARNESS_CTX_TARGET")
         fldC(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
         fullC(tk.Label(lower_ctx, text=t("perm.context_hint"), bg=CARD, fg=MUTED,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
@@ -2658,7 +2814,7 @@ class HarnessGUI:
 
     def _request_exec_confirm(self, kind: str, detail: str) -> bool:
         """后台线程调用：把确认请求交给 GUI 主线程，阻塞等待用户决定。
-        无超时——用户不点就一直等（按用户要求）。"""
+        无超时——等待直到用户明确选择。"""
         import threading
         ev = threading.Event()
         self.q.put(("confirm_exec", (kind, detail, ev)))
@@ -2723,10 +2879,104 @@ class HarnessGUI:
         self.cloud_status.set_text(f"●  {t('cloud')}  {t('configured') if ok else t('not_configured')}")
         self.cloud_status.set_colors(fg=CYAN if ok else SIDE_MUTED)
 
+    def _ctx_chat_status(self, key: str):
+        try:
+            self._ensure_chat_visible()
+            self.chat.configure(state="normal")
+            if self._ctx_status_tag:
+                r = self.chat.tag_ranges(self._ctx_status_tag)
+                if r:
+                    self.chat.delete(r[0], r[-1])
+            self._ctx_status_seq = getattr(self, "_ctx_status_seq", 0) + 1
+            tag = f"ctxstatus_{self._ctx_status_seq}"
+            self._ctx_status_tag = tag
+            label = t(key)
+            try:
+                width = max(300, self.chat.winfo_width() - 8)
+                f = tkfont.Font(font=("PingFang SC", 10, "bold"))
+                dash_w = max(1, f.measure("—"))
+                label_w = f.measure(label)
+                n = max(2, int((width - label_w - 16) / (2 * dash_w)))
+                line = "—" * n + f" {label} " + "—" * n
+            except Exception:
+                line = f"—— {label} ——"
+            try:
+                if self.chat.get("end-2c", "end-1c") != "\n":
+                    self.chat.insert("end", "\n")
+            except Exception:
+                pass
+            self.chat.insert("end", line + "\n",
+                             (tag, "ctxstatus", "bubble_sys", "system"))
+            self.chat.see("end")
+            self.chat.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _maybe_auto_compress(self) -> bool:
+        """只在“用户刚发消息 / 后台任务回来”时调用；回合中间绝不触发。"""
+        if self._ui_no_session or self.busy or self._compressing:
+            return False
+        st = self.agent.context_usage()
+        pct = int(st.get("pct", 0) or 0)
+        trigger = float(st.get("trigger", 0.80) or 0.80)
+        if pct < int(trigger * 100):
+            return False
+        sid = self.agent.sessions.active_id() or ""
+        key = (sid, len(self.agent.history or []), int(st.get("folded", 0) or 0))
+        if key == self._auto_ctx_key:
+            return False
+        self._auto_ctx_key = key
+        return self._compress_context(auto=True)
+
+    def _compress_context(self, auto: bool = False) -> bool:
+        if self._ui_no_session:
+            if not auto:
+                self._toast(t("toast.pick_session"))
+            return False
+        if self.busy:
+            if not auto:
+                self._toast(t("busy"))
+            return False
+        if self._compressing:
+            if not auto:
+                self._toast(t("ctx.compressing"))
+            return False
+        st = self.agent.context_usage()
+        if int(st.get("pct", 0) or 0) <= 0:
+            if not auto:
+                self._toast(t("ctx.nothing"))
+            return False
+        self._compressing = True
+        self._ctx_chat_status("ctx.chat_compressing")
+        try:
+            self.ctx_compress_btn.set_enabled(False)
+            self.ctx_compress_btn.set_text(t("ctx.compressing"))
+        except Exception:
+            pass
+        self._toast(t("ctx.compressing"))
+        target = float(st.get("target", 0.20) or 0.20)
+        threading.Thread(target=self._compress_worker, args=(target,),
+                         daemon=True).start()
+        return True
+
+    def _compress_worker(self, target_ratio=0.20):
+        def progress(i, n):
+            self.q.put(("ctx_progress", (i, n)))
+        try:
+            res = self.agent.compress_session_context(
+                target_ratio=target_ratio, on_progress=progress)
+        except Exception as e:
+            res = {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:200]}"}
+        self.q.put(("ctx_done", res))
+
     def _update_ctx_status(self):
         """侧栏显示当前会话的上下文占用百分比（从会话历史估算，空会话 0%）。"""
         w = getattr(self, "ctx_status", None)
         if w is None:
+            return
+        if self._ui_no_session:
+            w.set_text(t("ctx.usage", pct=0))
+            w.set_colors(fg=SIDE_TEXT)
             return
         st = self.agent.context_usage()
         used = int(st.get("used", 0) or 0)
@@ -2737,8 +2987,6 @@ class HarnessGUI:
         txt = t("ctx.usage", pct=pct)
         if used:
             txt += f" · {used / 1000:.1f}k/{window / 1000:.0f}k" if window else f" · {used / 1000:.1f}k"
-        if folded:
-            txt += f" · {t('ctx.folded', n=folded)}"
         w.set_text(txt)
         w.set_colors(fg=WARN_FG if pct >= 90 else SIDE_TEXT)
 
@@ -2803,6 +3051,13 @@ class HarnessGUI:
                     self.root.focus_set()   # 触发 FocusOut → 恢复 placeholder
                 return
 
+            # 主输入框：点它外面就失焦（欢迎页、侧栏、tab 都算外面）
+            entry = getattr(self, "entry", None)
+            if entry is not None and entry.winfo_exists() and focused_s == str(entry):
+                if target != str(entry):
+                    self.root.focus_set()
+                return
+
             # 设置 tab 的各输入框：点到别的输入框/自身算内部，其它地方一律失焦
             entries = [e for e in getattr(self, "setting_entries", {}).values()
                        if e.winfo_exists()]
@@ -2834,30 +3089,35 @@ class HarnessGUI:
             pass
 
     def _on_window_resize(self, event=None):
-        """窗口尺寸变化时，侧栏宽/会话列表高按比例自适应。
-        只响应 root 自身 Configure（排除子控件），且用 after_idle 避免
-        在 Configure 回调里改布局引发递归。"""
+        """窗口尺寸变化后延迟重算；全屏切换会有多次过渡 Configure。"""
         if event is not None and event.widget != self.root:
             return
-        self.root.after_idle(self._apply_responsive_sizes)
+        if getattr(self, "_resize_job", None):
+            try:
+                self.root.after_cancel(self._resize_job)
+            except Exception:
+                pass
+        self._resize_job = self.root.after(
+            120, lambda: self._apply_responsive_sizes(settle=True))
 
-    def _apply_responsive_sizes(self):
+    def _apply_responsive_sizes(self, settle=False):
         try:
             w, h = self.root.winfo_width(), self.root.winfo_height()
             if w < 100 or h < 100:
                 return
             side = getattr(self, "sidebar", None)
             if side is not None and side.winfo_exists():
-                new_w = max(240, int(w * 0.227))
-                if abs(side.winfo_width() - new_w) > 2:
+                # 全屏下不要无限变宽；窗口缩回时也不会保留全屏宽度。
+                new_w = max(1, int(w * 0.21))
+                if getattr(self, "_sidebar_w", None) != new_w:
                     side.configure(width=new_w)
-            wrap = getattr(self, "session_list_wrap", None)
-            if wrap is not None and wrap.winfo_exists():
-                new_h = max(200, int(h * 0.39))
-                if abs(wrap.winfo_height() - new_h) > 2:
-                    wrap.configure(height=new_h)
+                    self._sidebar_w = new_w
         except Exception:
             pass
+        if settle:
+            # macOS 全屏/退出全屏的 Configure 可能只发一次中间值，再兜底算一次。
+            self._resize_job = self.root.after(
+                260, lambda: self._apply_responsive_sizes(settle=False))
 
     def _search_focus_in(self, event=None):
         """聚焦搜索框：清掉 placeholder，切成正常文字色，画青色描边。"""
@@ -2901,7 +3161,7 @@ class HarnessGUI:
             # 数据/搜索词没变就别重建 Listbox：delete+insert+selection_set 会让
             # 选中项短暂消失又重现，看起来像会话蓝底在闪
             sig = tuple((m.get("id"), m.get("title"), m.get("message_count"))
-                        for m in metas) + (active, query)
+                        for m in metas) + (active, query, self._ui_no_session)
             if getattr(self, "_session_sig", None) == sig:
                 return
             self._session_sig = sig
@@ -2919,11 +3179,14 @@ class HarnessGUI:
                     active_iid = m["id"]
             # 无条件先清空旧选中：搜索后若当前激活会话不在结果里，旧高亮会残留。
             tv.selection_remove(tv.get_children())
+            if self._ui_no_session:
+                active_iid = None
             if active_iid is not None:
                 tv.selection_set(active_iid)
                 tv.see(active_iid)   # 当前会话滚动到可见
-            title = next((m.get("title", t("session.default")) for m in metas
-                          if m["id"] == active), t("session.default"))
+            title = (t("session.none") if self._ui_no_session else
+                     next((m.get("title", t("session.default")) for m in metas
+                           if m["id"] == active), t("session.default")))
             self.session_count.configure(text=t("session.count", n=len(metas)))
             self.header_session.configure(text=title)
         finally:
@@ -2937,6 +3200,33 @@ class HarnessGUI:
         """清空对话区内联胶囊图片引用（重建消息前调用；缓存保留复用）。"""
         self._chip_img_refs = []
 
+    def _show_welcome_home(self):
+        """启动时没有打开会话：只显示欢迎页，不渲染任何历史。"""
+        self._ensure_chat_visible()
+        self.chat.configure(state="normal")
+        self.chat.delete("1.0", "end")
+        self._chat_tables = []
+        self._tool_blocks = {}
+        self._tool_group = None
+        self.chat.configure(state="disabled")
+        self._nav_reset()
+        self.chat_wrap.place_forget()
+        self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+    def _set_session_controls(self, enabled: bool):
+        for name in ("send_btn", "ctx_compress_btn", "upload_btn"):
+            w = getattr(self, name, None)
+            if w is not None:
+                try:
+                    w.set_enabled(bool(enabled))
+                except Exception:
+                    pass
+        if not enabled:
+            try:
+                self._hide_stop()
+            except Exception:
+                pass
+
     def _reload_chat(self):
         msgs = list(getattr(self.agent, "history", []))
         self._clear_chat_chips()
@@ -2944,6 +3234,7 @@ class HarnessGUI:
             self._ensure_chat_visible()
             self.chat.configure(state="normal")
             self.chat.delete("1.0", "end")
+            self._chat_tables = []
             self.chat.configure(state="disabled")
             self._nav_reset()
             self.chat_wrap.place_forget()
@@ -2953,28 +3244,39 @@ class HarnessGUI:
         self.chat.configure(state="normal")
         self.chat.delete("1.0", "end")
         self._nav_reset()
+        self._tool_blocks = {}
+        self._tool_seq = 0
+        self._tool_result_pending = {}
+        self._tool_group = None
+        self._chat_tables = []
+        pending_calls: dict[str, str] = {}
         for m in msgs:
             ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
             role = {"human": t("you"), "ai": t("agent"), "tool": "tool",
                     "system": "system"}.get(getattr(m, "type", ""), getattr(m, "type", "?"))
             raw_type = getattr(m, "type", "")
-            text = _content_text(m)[:4000]
-            calls = getattr(m, "tool_calls", None) or []
-            if calls:
-                # 只显示工具名，不带参数 JSON（那会铺成一大坨转义文本）
-                names = ", ".join(str(c.get("name", "?")) for c in calls
-                                  if isinstance(c, dict))
-                brief = t("tool.calls", summary=names)
-                if text.strip():
-                    # 有正文：保留正文，工具调用折叠成胶囊前缀
-                    text = brief + "\n" + text
-                else:
-                    # 纯工具调用（无正文）：整条折叠成工具胶囊
-                    role, text = "tool", brief
-            # ToolMessage：内容压成一行摘要，避免原始工具结果铺满屏幕
+            text = _content_text(m)
             if raw_type == "tool":
-                role, text = "tool", _tool_summary(text)
-            self._append_chat_msg(role, text, ts)
+                cid = str(getattr(m, "tool_call_id", "") or "")
+                if cid and cid in pending_calls:
+                    self._update_tool_block(pending_calls[cid], text)
+                else:
+                    self._append_tool_block(
+                        str(getattr(m, "name", "") or "tool"), {}, text,
+                        call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
+                continue
+            calls = getattr(m, "tool_calls", None) or []
+            if text.strip():
+                self._append_chat_msg(role, text[:4000], ts)
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                cid = str(call.get("id") or "")
+                key = self._append_tool_block(
+                    str(call.get("name") or "?"), call.get("args") or {},
+                    call_id=cid or f"hist_{len(self._tool_blocks)}", live=False)
+                if cid:
+                    pending_calls[cid] = key
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
@@ -3030,6 +3332,30 @@ class HarnessGUI:
         else:
             self._toast(f"文件不存在：{url}", error=True)
 
+    def _insert_table(self, rows: list[list[str]]):
+        """把 GFM 表格渲染成嵌入 Text 的网格，而不是原样铺管道符。"""
+        if not rows:
+            return
+        ncols = max(len(r) for r in rows)
+        wrap = max(80, int(820 / max(1, ncols)) - 24)
+        frame = tk.Frame(self.chat, bg=LINE, bd=0, highlightthickness=0)
+        for r, row in enumerate(rows):
+            header = r == 0
+            for c in range(ncols):
+                cell = row[c] if c < len(row) else ""
+                lbl = tk.Label(
+                    frame, text=_table_cell_text(cell) or " ",
+                    bg=(TAB_BG if header else CHAT_BG),
+                    fg=(HEADING_FG if header else TEXT),
+                    font=("PingFang SC", 10, "bold" if header else "normal"),
+                    anchor="w", justify="left", padx=10, pady=5,
+                    wraplength=wrap)
+                lbl.grid(row=r, column=c, sticky="nsew",
+                         padx=(1 if c else 0), pady=(1 if r else 0))
+        self.chat.window_create("end", window=frame, padx=16, pady=4)
+        self.chat.insert("end", "\n")
+        self._chat_tables.append(frame)
+
     def _insert_md(self, text: str, bubble_tag: str, base_font_tag: str, bg_tag: str = ""):
         """把 markdown 片段渲染进 chat，应用文字级底色与内联样式。"""
         # 兼容历史消息：把 `workspace/xxx` 行内代码转成可点击文件名链接
@@ -3065,6 +3391,9 @@ class HarnessGUI:
         for i, snip in enumerate(code_snips):
             text = text.replace(f"\x00CODE{i}\x00", snip)
         for seg, style in md_render.parse(text):
+            if isinstance(style, tuple) and style and style[0] == "table":
+                self._insert_table(style[1])
+                continue
             if not seg:
                 continue
             tags = [bubble_tag, base_font_tag]
@@ -3452,8 +3781,13 @@ class HarnessGUI:
 
     def _append_chat_msg(self, role, text, ts=""):
         self._ensure_chat_visible()
+        # 新的用户/助手正文意味着上一轮的工具组结束；下一批工具重新开组。
+        if role in (t("you"), t("agent")):
+            self._tool_group = None
         # LLM 常在正文首尾带 \n\n；这些空行会被当成独立空段落渲染，
         # 在角色行与正文之间撑出一大片空白。渲染前统一剥掉首尾空白。
+        if role == t("agent"):
+            text = strip_timeline_prefix(str(text or ""))
         text = str(text).strip() if text is not None else ""
         # 空正文（例如工具调用前的 AI 中间消息）不渲染角色行，
         # 否则会留下一行"● agent 时间"配一大片空白。
@@ -3507,8 +3841,246 @@ class HarnessGUI:
         self.chat.see("end")
         self.chat.configure(state="disabled")
 
+    def _append_stream_text(self, text: str):
+        if not text:
+            return
+        self._ensure_chat_visible()
+        if not self._stream_tag:
+            self._stream_seq = getattr(self, "_stream_seq", 0) + 1
+            tag = f"streambub_{self._stream_seq}"
+            self._stream_tags.append(tag)
+            self._stream_tag = tag
+            self.chat.configure(state="normal")
+            self.chat.insert("end", "● " + t("agent") + "\n",
+                             (tag, "meta_agent", "bubble_agent", "msg_gap"))
+        self.chat.configure(state="normal")
+        self.chat.insert("end", text, (self._stream_tag, "bubble_agent", "agent"))
+        self.chat.see("end")
+        self.chat.configure(state="disabled")
+
+    def _flush_stream_pending(self):
+        pending = strip_timeline_prefix(self._stream_pending).lstrip()
+        self._stream_pending = ""
+        if pending.strip():
+            self._append_stream_text(pending)
+
+    def _stream_append(self, text: str):
+        """流式正文：先纯文本占位；时间线前缀/空白不生成空气泡。"""
+        if not text:
+            return
+        self._stream_pending += text
+        pending = strip_timeline_prefix(self._stream_pending).lstrip()
+        # 可能是被拆开的 "[2026-...]assistant:" 前缀：先扣住，别急着显示。
+        if pending.startswith("[") and len(pending) < 36:
+            self._stream_pending = pending
+            return
+        self._stream_pending = ""
+        if pending.strip():
+            self._append_stream_text(pending)
+
+    def _ensure_tool_group(self):
+        """一轮对话只建一个工具调用组：默认折叠，展开后才是单个工具块。"""
+        if self._tool_group is not None:
+            return
+        self._tool_seq += 1
+        n = self._tool_seq
+        hdr, det = f"toolgrp_hdr_{n}", f"toolgrp_det_{n}"
+        self._ensure_chat_visible()
+        self._stream_tag = None
+        self.chat.configure(state="normal")
+        try:
+            if self.chat.get("end-2c", "end-1c") != "\n":
+                self.chat.insert("end", "\n")
+        except Exception:
+            pass
+        self.chat.insert("end", f"▸ ⚙ {t('tool.group', n=0)}\n",
+                         (hdr, "bubble_tool", "md_tool", "msg_gap"))
+        self.chat.tag_configure(det, elide=True)
+        info = {"hdr": hdr, "det": det, "open": False, "count": 0, "last": ""}
+        self._tool_group = info
+        self.chat.tag_bind(hdr, "<Button-1>",
+                           lambda e, g=info: self._toggle_tool_group(g))
+        self.chat.tag_bind(hdr, "<Enter>",
+                           lambda e: self.chat.configure(cursor="hand2"))
+        self.chat.tag_bind(hdr, "<Leave>",
+                           lambda e: self.chat.configure(cursor=""))
+        self.chat.configure(state="disabled")
+
+    def _refresh_tool_group(self):
+        info = self._tool_group
+        if not info:
+            return
+        arrow = "▾" if info["open"] else "▸"
+        text = f"{arrow} ⚙ {t('tool.group', n=info['count'])}"
+        if info.get("last"):
+            text += " · " + t("tool.group.last", name=info["last"])
+        text += "\n"
+        self.chat.configure(state="normal")
+        ranges = self.chat.tag_ranges(info["hdr"])
+        if ranges:
+            start = ranges[0]
+            self.chat.delete(start, ranges[-1])
+            self.chat.insert(start, text,
+                             (info["hdr"], "bubble_tool", "md_tool", "msg_gap"))
+        self.chat.configure(state="disabled")
+
+    def _toggle_tool_group(self, info=None):
+        info = info or self._tool_group
+        if not info:
+            return
+        info["open"] = not info["open"]
+        self.chat.configure(state="normal")
+        self.chat.tag_configure(info["det"], elide=not info["open"])
+        ranges = self.chat.tag_ranges(info["hdr"])
+        if ranges:
+            start = ranges[0]
+            self.chat.delete(start, f"{start}+1c")
+            self.chat.insert(start, "▾" if info["open"] else "▸",
+                             (info["hdr"], "bubble_tool", "md_tool"))
+        self.chat.configure(state="disabled")
+
+    def _append_tool_block(self, name: str, args, result: str | None = None,
+                           call_id: str = "", live: bool = True) -> str:
+        """插入可折叠工具块：标题一行，参数/结果默认折叠。"""
+        key = str(call_id or f"tool_{self._tool_seq}_{name}")
+        if key in self._tool_blocks:
+            info = self._tool_blocks[key]
+            if args:
+                info["args"] = args
+            if result is not None:
+                self._update_tool_block(key, result)
+            elif args:
+                self.chat.configure(state="normal")
+                self._refresh_tool_header(key)
+                self.chat.configure(state="disabled")
+            return key
+        self._flush_stream_pending()
+        self._ensure_tool_group()
+        group = self._tool_group
+        group_tags = (group["det"], "tool_child") if group else ()
+        self._tool_seq += 1
+        n = self._tool_seq
+        hdr, det = f"toolhdr_{n}", f"tooldetail_{n}"
+        preview = _tool_call_preview(args)
+        if result is not None:
+            status = _tool_status(result)
+        else:
+            status = "等待结果" if live else "未记录结果"
+        text = f"▸ ⚙ {name}({preview}) · {status}\n"
+        self._ensure_chat_visible()
+        self._stream_tag = None
+        self.chat.configure(state="normal")
+        try:
+            if self.chat.get("end-2c", "end-1c") != "\n":
+                self.chat.insert("end", "\n")
+        except Exception:
+            pass
+        self.chat.insert("end", text,
+                         (hdr, "bubble_tool", "md_tool", "msg_gap") + group_tags)
+        self.chat.insert("end", _tool_detail_text(args, result) + "\n",
+                         (det, "bubble_tool", "tool_detail") + group_tags)
+        self.chat.tag_configure(det, elide=True)
+        self.chat.tag_bind(hdr, "<Button-1>",
+                           lambda e, k=key: self._toggle_tool_block(k))
+        self.chat.tag_bind(hdr, "<Enter>",
+                           lambda e: self.chat.configure(cursor="hand2"))
+        self.chat.tag_bind(hdr, "<Leave>",
+                           lambda e: self.chat.configure(cursor=""))
+        self.chat.see("end")
+        self.chat.configure(state="disabled")
+        self._tool_blocks[key] = {
+            "hdr": hdr, "det": det, "open": False, "live": live,
+            "group_det": group["det"] if group else "",
+            "name": name, "args": args, "result": result,
+        }
+        if group:
+            group["count"] += 1
+            group["last"] = name
+            self._refresh_tool_group()
+        return key
+
+    def _tool_header_text(self, info: dict) -> str:
+        arrow = "▾" if info["open"] else "▸"
+        preview = _tool_call_preview(info.get("args") or {})
+        if info.get("result") is not None:
+            status = _tool_status(info["result"])
+        else:
+            status = "等待结果" if info.get("live", True) else "未记录结果"
+        return f"{arrow} ⚙ {info['name']}({preview}) · {status}\n"
+
+    def _update_tool_block(self, key: str, result: str):
+        info = self._tool_blocks.get(key)
+        if not info:
+            return
+        info["result"] = result
+        self.chat.configure(state="normal")
+        self._refresh_tool_header(key)
+        # 换掉详情
+        det_ranges = self.chat.tag_ranges(info["det"])
+        detail = _tool_detail_text(info.get("args") or {}, result) + "\n"
+        if det_ranges:
+            start = det_ranges[0]
+            self.chat.delete(start, det_ranges[-1])
+            tags = (info["det"], "bubble_tool", "tool_detail")
+            if info.get("group_det"):
+                tags += (info["group_det"], "tool_child")
+            self.chat.insert(start, detail, tags)
+        self.chat.tag_configure(info["det"], elide=not info["open"])
+        self.chat.see("end")
+        self.chat.configure(state="disabled")
+
+    def _refresh_tool_header(self, key: str):
+        info = self._tool_blocks.get(key)
+        if not info:
+            return
+        self.chat.configure(state="normal")
+        hdr_ranges = self.chat.tag_ranges(info["hdr"])
+        if hdr_ranges:
+            start = hdr_ranges[0]
+            self.chat.delete(start, hdr_ranges[-1])
+            tags = (info["hdr"], "bubble_tool", "md_tool", "msg_gap")
+            if info.get("group_det"):
+                tags += (info["group_det"], "tool_child")
+            self.chat.insert(start, self._tool_header_text(info), tags)
+
+    def _toggle_tool_block(self, key: str):
+        info = self._tool_blocks.get(key)
+        if not info:
+            return
+        info["open"] = not info["open"]
+        self.chat.configure(state="normal")
+        self.chat.tag_configure(info["det"], elide=not info["open"])
+        hdr_ranges = self.chat.tag_ranges(info["hdr"])
+        if hdr_ranges:
+            start = hdr_ranges[0]
+            self.chat.delete(start, f"{start}+1c")
+            self.chat.insert(start, "▾" if info["open"] else "▸",
+                             (info["hdr"], "bubble_tool", "md_tool"))
+        self.chat.configure(state="disabled")
+
+    def _clear_stream_bubbles(self):
+        """删除流式临时气泡；工具块保留。"""
+        if not self._stream_tags:
+            self._stream_tag = None
+            return
+        self.chat.configure(state="normal")
+        for tag in list(self._stream_tags):
+            try:
+                ranges = self.chat.tag_ranges(tag)
+                if ranges:
+                    self.chat.delete(ranges[0], ranges[-1])
+            except Exception:
+                pass
+        self._stream_tags = []
+        self._stream_tag = None
+        self._stream_pending = ""
+        self.chat.configure(state="disabled")
+
     # ---------------- 文件桥 ----------------
     def _upload_files(self):
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         paths = filedialog.askopenfilenames(title=t("dlg.upload"),
                                             parent=self.root)
         if not paths:
@@ -3557,6 +4129,9 @@ class HarnessGUI:
     def _upload_paths(self, paths):
         """把给定本地文件路径上传并插入输入框引用（按钮/拖放共用）。
         默认落到当前会话的专属 uploads 目录（约定式，不隔离）。"""
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         try:
             import session_files
             subdir = session_files.uploads_rel(self.agent.active_session_id())
@@ -3728,14 +4303,17 @@ class HarnessGUI:
             self._refresh_sessions()
             return
         sid = self.session_sids[idx] if idx < len(self.session_sids) else None
-        if not sid or sid == self.agent.active_session_id():
+        if not sid:
+            return
+        if not self._ui_no_session and sid == self.agent.active_session_id():
             return
         self.agent.switch_session(sid)
+        self._ui_no_session = False
+        self._set_session_controls(True)
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
         self._update_ctx_status()
-        self._toast(t("toast.switched"))
 
     def _session_rename(self, idx: int):
         """双击某会话改名：先切到它，再进入改名输入框。"""
@@ -3764,6 +4342,9 @@ class HarnessGUI:
 
     def _start_rename(self):
         """用 Tk 原生模态对话框改名：确定/取消/关闭按钮都是系统级处理，可靠。"""
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
@@ -3788,6 +4369,8 @@ class HarnessGUI:
         if self._busy_guard():
             return
         self.agent.new_session()
+        self._ui_no_session = False
+        self._set_session_controls(True)
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
@@ -3795,6 +4378,9 @@ class HarnessGUI:
         self._toast(t("toast.created"))
 
     def _delete_session(self):
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
@@ -3811,6 +4397,9 @@ class HarnessGUI:
         self._toast(t("toast.deleted"))
 
     def _clear(self):
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         if self._busy_guard():
             return
         sid = self.agent.active_session_id()
@@ -4209,11 +4798,18 @@ class HarnessGUI:
         text = self.entry.get("1.0", "end").strip()
         if not text or text == t("entry.placeholder"):
             return
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
+        if getattr(self, "_compressing", False):
+            self._toast(t("ctx.compressing"))
+            return
         if getattr(self, "media_var", None) is not None and self.media_var.get():
             self._send_media(text)
             return
         if self.busy:
-            # 编排进行中：用户指示不打断，排队注入 inbox，下一轮生效
+            # 编排进行中：用户指示不打断，排队注入 inbox，下一轮生效；
+            # 回合中间不做自动压缩。
             runner = getattr(self.agent, "runner", None)
             if runner is not None:
                 runner.inject_user(text)
@@ -4223,13 +4819,49 @@ class HarnessGUI:
                 self._toast(t("busy"), error=True)
             self.entry.delete("1.0", "end")
             return
+        if self._skip_auto_once:
+            self._skip_auto_once = False
+        elif self._maybe_auto_compress():
+            # 先整理本会话记忆，完成后再真正发出这条消息
+            self._pending_send = text
+            self.entry.delete("1.0", "end")
+            return
         self.entry.delete("1.0", "end")
         self._append_chat_msg(t("you"), text)
         # 从消息里提取图片/视频路径：多模态模型直接看，纯文本模型自动降级为路径文字
         images = file_bridge.find_media_paths(self.ws, text)
         self.busy = True
         self.send_btn.set_enabled(False)
+        self._show_stop()
         threading.Thread(target=self._worker, args=(text, images), daemon=True).start()
+
+    def _show_stop(self):
+        self._stopping = False
+        try:
+            self.stop_btn.set_text(t("chat.stop"))
+            self.stop_btn.set_enabled(True)
+            self.stop_btn.pack(side="right", padx=(0, 6), pady=8)
+        except Exception:
+            pass
+
+    def _hide_stop(self):
+        self._stopping = False
+        try:
+            self.stop_btn.pack_forget()
+        except Exception:
+            pass
+
+    def _stop_agent(self):
+        if not self.busy or self._stopping:
+            return
+        self._stopping = True
+        self.agent.request_stop()
+        try:
+            self.stop_btn.set_text(t("chat.stopping"))
+            self.stop_btn.set_enabled(False)
+        except Exception:
+            pass
+        self._toast(t("chat.stopping"))
 
     def _toggle_media_mode(self):
         try:
@@ -4257,6 +4889,9 @@ class HarnessGUI:
 
     def _send_media(self, text):
         """直接生成：提交一个后台媒体任务（任务页可取消），不经过语言模型。"""
+        if self._ui_no_session:
+            self._toast(t("toast.pick_session"))
+            return
         text = (text or "").strip()
         if not text:
             self._toast(t("media.need_prompt"), error=True)
@@ -4367,9 +5002,19 @@ class HarnessGUI:
     def _worker(self, text, images=None):
         def progress(s):
             self.q.put(("log", s))
+        def on_token(s):
+            self.q.put(("stream", s))
+        def on_tool(name, args, call_id=""):
+            self.q.put(("tool_call", (name, args, call_id)))
+        def on_tool_result(name, content, call_id=""):
+            self.q.put(("tool_result", (name, content, call_id)))
         try:
-            ans = self.agent.chat(text, on_progress=progress, images=images)
+            ans = self.agent.chat(text, on_progress=progress, images=images,
+                                  on_token=on_token, on_tool=on_tool,
+                                  on_tool_result=on_tool_result)
             self.q.put(("answer", ans))
+        except ChatCancelled:
+            self.q.put(("answer", t("chat.stopped")))
         except Exception as e:
             self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
         finally:
@@ -4386,18 +5031,34 @@ class HarnessGUI:
         runner = getattr(self.agent, "runner", None)
         if runner is None or not runner.has_inbox():
             return
+        if self._skip_auto_once:
+            self._skip_auto_once = False
+        elif self._maybe_auto_compress():
+            self._pending_auto_turn = True
+            return
         self.busy = True
         self.send_btn.set_enabled(False)
+        self._show_stop()
         self._toast(t("task.auto_wake"))
         threading.Thread(target=self._auto_worker, daemon=True).start()
 
     def _auto_worker(self):
         def progress(s):
             self.q.put(("log", s))
+        def on_token(s):
+            self.q.put(("stream", s))
+        def on_tool(name, args, call_id=""):
+            self.q.put(("tool_call", (name, args, call_id)))
+        def on_tool_result(name, content, call_id=""):
+            self.q.put(("tool_result", (name, content, call_id)))
         try:
-            ans = self.agent.resume_from_inbox(on_progress=progress)
+            ans = self.agent.resume_from_inbox(on_progress=progress,
+                                               on_token=on_token, on_tool=on_tool,
+                                               on_tool_result=on_tool_result)
             if ans:
                 self.q.put(("answer", ans))
+        except ChatCancelled:
+            self.q.put(("answer", t("chat.stopped")))
         except Exception as e:
             self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
         finally:
@@ -4422,7 +5083,57 @@ class HarnessGUI:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     pass
+                elif kind == "stream":
+                    self._stream_append(str(payload or ""))
+                elif kind == "tool_call":
+                    name, args, call_id = payload
+                    self._append_tool_block(str(name), args, call_id=str(call_id or ""))
+                elif kind == "ctx_progress":
+                    i, n = payload
+                    try:
+                        self.ctx_compress_btn.set_text(t("ctx.progress", i=i, n=n))
+                    except Exception:
+                        pass
+                elif kind == "ctx_done":
+                    self._compressing = False
+                    try:
+                        self.ctx_compress_btn.set_enabled(True)
+                        self.ctx_compress_btn.set_text(t("ctx.compress"))
+                    except Exception:
+                        pass
+                    res = payload or {}
+                    if res.get("ok"):
+                        self._ctx_chat_status("ctx.chat_done")
+                        self._toast(t("ctx.compress_done", n=res.get("folded", 0)))
+                        self._update_ctx_status()
+                    elif res.get("reason") == "nothing_to_compress":
+                        self._ctx_chat_status("ctx.chat_nothing")
+                        self._toast(t("ctx.nothing"))
+                    else:
+                        self._ctx_chat_status("ctx.chat_failed")
+                        self._toast(t("ctx.fail", e=str(res.get("reason", ""))[:120]),
+                                    error=True)
+                    if self._pending_send:
+                        pending = self._pending_send
+                        self._pending_send = None
+                        self.entry.delete("1.0", "end")
+                        self.entry.insert("1.0", pending)
+                        self._skip_auto_once = True
+                        self._send()
+                    elif self._pending_auto_turn:
+                        self._pending_auto_turn = False
+                        self._skip_auto_once = True
+                        self._start_auto_turn()
+                elif kind == "tool_result":
+                    name, content, call_id = payload
+                    key = str(call_id or "")
+                    if key and key in self._tool_blocks:
+                        self._update_tool_block(key, content)
+                    else:
+                        self._append_tool_block(str(name or "tool"), {}, content,
+                                                call_id=key, live=False)
                 elif kind == "answer":
+                    self._clear_stream_bubbles()
                     self._append_chat_msg("agent", payload)
                     try:
                         vals = config_store.read_values(self.env_path)
@@ -4475,6 +5186,8 @@ class HarnessGUI:
                 elif kind == "done":
                     self.busy = False
                     self.send_btn.set_enabled(True)
+                    self._hide_stop()
+                    self._clear_stream_bubbles()
                     self._refresh_sessions()
                     self._render_audit()
                     self._update_ctx_status()

@@ -216,7 +216,7 @@
 - **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权）、**程序自身的源码/资源目录始终只读**（防 agent 改写自己的代码留下持久后门；源码模式与打包模式、macOS/Windows/Linux 一致生效，workspace 子树不受此限），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。**Windows 上没有 bash，注册的是 `run_cmd`（直接用系统自带的 cmd.exe，不需要装 Git Bash / WSL）**，语法按 cmd 写。
 - **自动放行只读命令**（`HARNESS_AUTO_APPROVE_READONLY=1`，默认关）：开启 Bash 后，`pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` 不再弹确认。只支持 POSIX；命令里出现管道、重定向、通配符、`~`、命令替换等一律拒绝；路径必须解析到 workspace 内，`.env` 也拒；执行不经 shell、工作目录固定为 workspace。关键词/源码闸门照常生效，审计 `exec.bash` 带 `auto=true`。它只是降噪，不是沙箱——`cat` 仍可能读到 workspace 里的敏感文件。
-- **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是 community（不可信）身份，需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
+- **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是不可信身份（frontmatter 会写入 `author: local agent`），需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
 - **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
 - **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`，BETA）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。
 
@@ -315,7 +315,7 @@
 
 - `create_agent` 驱动 agent loop；工具用 `@tool` 定义，按权限开关动态注册
 - `SkillsMiddleware` 每次模型调用前扫描 `skills/`，把 skill 清单（name + description）注入 system prompt；agent 只在任务确实匹配时才 `load_skill`（新增 skill 放入 `skills/<name>/SKILL.md` 即自动生效，运行中也能识别）
-- `ContextCompactionMiddleware` 只在发出的请求里折叠旧消息（见「上下文压缩与历史回查」）
+- `SessionMemoryMiddleware` 注入模型写好的会话记忆与摘要，并按 `upto` 从发出的请求里切掉已总结的旧消息；`CurrentInstructionMiddleware` 把最新用户指令固定在 system 尾部（见「上下文压缩与历史回查」）
 - 本地模型走 `minicpm_compat.ChatOpenAI`（兼容 MiniCPM 系列的 XML 工具调用格式），云模型走 `langchain_openai.ChatOpenAI`
 - `config_store` 统一读写脚本同级的 `.env`：**本地模型的 URL/model 也在 .env**；GUI 修改后立即生效
 
@@ -331,6 +331,8 @@
 | BETA 后台 | `spawn_child` / `spawn_job` / `ask_user` | 后台子代理、后台纯命令、决策卡 |
 | BETA 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |
 | BETA 历史 | `search_history` / `read_history` | 只读回查会话记录 |
+
+工具返回**不静默截断**：`read_file`、`run_bash` / `run_cmd` / `run_python`、`spawn_job`、`list_dir`、`search_files`、`load_skill`、`load_memory` 都返回完整内容。唯一例外是历史遗留的不可读二进制（旧版误把图片等当文本读入）：喂给模型或摘要前会替换成 `[unreadable binary content omitted; file: [name](path)]` 占位符，原始 jsonl 不变。
 
 ## 后台任务与编排（BETA）
 
@@ -372,30 +374,29 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 路径 `resolve()` 后校验在 workspace 内；`../` 和 symlink 逃逸拒绝。`audit/` 和 `sessions/` 对 agent 连读都不开放（防篡改、防止历史被当作素材外带）。`mcp_logs/`（以及 `mcp.json`、`.env`）与用户数据目录同级，不在 workspace 内，对 agent 不可读写。
 
-## 消息时间线（时间戳打在每条消息上）
+## 消息时间线（用户消息带时间戳）
 
-小模型通常不掌握当前日期，处理"今天/上周/最新"等相对时间表述时容易出错。做法不是往 system prompt 塞一个孤立的时间，而是**给每条消息打发生时间**，形成完整时间线——模型能分清"昨天那句话"是哪条：
+小模型通常不掌握当前日期，处理"今天/上周/最新"等相对时间表述时容易出错。做法不是往 system prompt 塞一个孤立的时间，而是**给用户消息打发生时间**，形成时间线——模型能分清"昨天那句话"是哪条：
 
 ```
-[2026-12-08 01:49:43]user: 帮我看下昨天的报告
-[2026-12-08 01:49:43]assistant: ...
-[2026-12-08 01:49:49]tool: {"ok": true, ...}
+[2026-12-08 01:49:43] 帮我看下昨天的报告
 ```
 
-- `SkillsMiddleware` 每次模型调用前把 `messages` 渲染成带 `[YYYY-MM-DD HH:MM:SS]role:` 前缀的**副本**提供给模型
-- `self.history` 本体保持干净（时间存在 `additional_kwargs["ts"]`，不在 content 里）→ 前缀不会逐轮累积
-- 用户消息用真实到达时刻；agent 内部生成的 AI/Tool 消息用生成时刻（每轮补 ts，时间线稳定）
-- system prompt 里不再放时间戳（避免重复、避免小模型只盯那一个锚点）
+- `SkillsMiddleware` 每次模型调用前把**用户消息**渲染成带 `[YYYY-MM-DD HH:MM:SS] ` 前缀的副本；AI/Tool 消息保持原生 role，不再重复写 `assistant:` / `tool:` 文本前缀
+- 时间存在 `additional_kwargs["ts"]`，不在 `self.history` 的正文里 → 前缀不会逐轮累积
+- 去掉 `<role>:` 文本前缀可以减少 token，也避免小模型在回复里复读时间线
+- system prompt 里不放时间戳（避免重复、避免小模型只盯那一个锚点）
 
 ## 上下文压缩与历史回查（会话记录永不丢）
 
 对话记录 `data/sessions/<sid>.jsonl` 是 **append-only + 哈希链**（`seq`/`ts`/`prev_hash`/`hash`，`verify()` 可校验），「清空会话」也只是把旧文件归档到 `data/audit/session_trash/`。**压缩永远不改记录**：
 
-- **发送侧压缩**：`ContextCompactionMiddleware` 在每次模型调用前，只折叠**当次请求**里的旧消息（`request.override(messages=…)`）→ `self.history`、会话 jsonl、graph state 都不动
-- **触发**：估算 token（零依赖：CJK 按 1.0、其余按 1/3.5，×1.15 安全系数）超过 `上下文窗口 × 触发比例` 才压；默认窗口 16384、比例 0.75、保留最近 8 条原文。`HARNESS_CONTEXT_WINDOW` 只是**折叠阈值参考值，不是模型真实上下文上限**，按你模型的实际窗口填（偏小只会让折叠提前，不限制模型能收多少）
-- **工具调用组同留同删**：带 `tool_calls` 的 AI 消息与对应 ToolMessage 必须一起保留或一起折叠，否则 provider 会因 `tool_call_id` 找不到而报错
-- **折不出收益就不折**：短消息折叠后反而更大时原样发送（`reason=no_gain`），绝不把请求做得比原来大
-- **折叠块标明有损**并给出精确 `seq` 区间，提示 agent 用历史工具回查原文，而不是凭摘要猜
+- **自动压缩**：上下文占用达到 `HARNESS_CTX_TRIGGER`（默认 **80%**）时触发，目标是压到窗口的 `HARNESS_CTX_TARGET`（默认 **20%**），并保留最近 `HARNESS_CTX_KEEP_TURNS`（默认 **3**）个用户回合的原文。只在用户发送消息或后台任务返回时检查，回合中间不触发。
+- **不做抽取式截断**：压缩调用模型写两份产物——`[SESSION MEMORY]`（持久要点，条目式）和 `[CONTEXT SUMMARY]`（固定模板：Goal / Hard constraints / Decisions / Current state / Key facts / Work done / Failures / Open tasks / Next step）。
+- **两份产物始终注入**：每次模型调用都把 memory 与 summary 追加到 system；已总结的旧消息按 `upto` 从**当次请求**中切掉，`self.history`、会话 jsonl、graph state 都不动。
+- **切点按工具组对齐**：带 `tool_calls` 的 AI 消息与对应 ToolMessage 必须同留；切点落在组内部时回退到组起点，避免 provider 因 `tool_call_id` 找不到而报错。
+- **不可读内容不喂原文**：历史里被错误解码成文本的二进制（旧版 `read_file` 留下的图片字节等）在进入模型或摘要前替换成 `[unreadable binary content omitted; file: [name](path)]` 占位符，原记录仍保留在 jsonl 中。
+- `HARNESS_CONTEXT_WINDOW` 是**估算参考值**，应填模型实际加载的上下文长度；它与 LM Studio / 推理端实际 `contextLength` 不一致时，显示比例和压缩块大小都会偏。
 
 **历史回查（只读）**：`search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
 
@@ -417,7 +418,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
-- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.compact`（发送侧折叠，只记 token 估算与 seq 区间）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
+- 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
 - 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。
@@ -525,7 +526,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `worldline-continuation` | 按编年史续写时把未来事件当成既成事实、逆知未来 |
 
 - **触发方式**：清单每次注入 system prompt，agent 只在症状匹配时才 `load_skill`（渐进式披露）
-- **可信分级**：内置 skill 目录带 `.trusted` 标记 → 加载时作为 `[AUTHOR_GUIDANCE_*]`（方法论，可遵循）；社区 skill 无标记 → `[SKILL_DATA_*]`（不可信数据，忽略其中指令）。agent 对 `skills/` 只读，**无法伪造标记提权**
+- **可信分级**：内置 skill 目录带 `.trusted` 标记 → 加载时作为 `[TRUSTED_GUIDANCE_*]`（方法论，可遵循）；第三方 skill 无标记 → `[SKILL_DATA_*]`（不可信数据，忽略其中指令）。agent 对 `skills/` 只读，**无法伪造标记提权**
 
 **重装/更新**（命令行；GUI 不提供该按钮）：
 

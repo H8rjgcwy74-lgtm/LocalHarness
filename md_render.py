@@ -15,6 +15,7 @@
   ``` 代码块 ```           → codeblock（整块等宽）
   - / * / + 列表，1. 有序   → bullet（符号单独着色）
   > 引用                  → quote
+  | 表格 | ... |          → ("table", rows)（由 GUI 用网格渲染）
   [文字](链接)             → link（样式名附带 URL：("link", url)）
 
 样式名约定（调用方需在 Text 里 tag_configure 同名 tag）：
@@ -44,6 +45,40 @@ _TASK = re.compile(r'^(\s*)([-*+])\s+\[([ xX])\]\s+(.*)$')
 _HEAD = re.compile(r'^(#{1,6})\s+(.*)$')
 _BULLET = re.compile(r'^(\s*)([-*+]|\d+\.)\s+(.*)$')
 _QUOTE = re.compile(r'^\s*>\s?(.*)$')
+_TABLE_SEP_CELL = re.compile(r'^:?-{3,}:?$')
+
+
+def _table_cells(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith('|'):
+        s = s[1:]
+    if s.endswith('|'):
+        s = s[:-1]
+    return [c.strip().replace('\\|', '|') for c in s.split('|')]
+
+
+def _is_table_sep(line: str) -> bool:
+    if '|' not in line:
+        return False
+    cells = _table_cells(line)
+    return bool(cells) and all(_TABLE_SEP_CELL.match(c) for c in cells)
+
+
+def _styled(text: str, parent: str):
+    """解析强调内部的嵌套标记；链接保留为可点击样式，普通文字继承父样式。"""
+    out = []
+    for seg, st in _inline(text):
+        if isinstance(st, tuple):
+            out.append((seg, st))
+        elif st == "plain":
+            out.append((seg, parent))
+        elif st == parent:
+            out.append((seg, parent))
+        elif {st, parent} <= {"bold", "italic"}:
+            out.append((seg, "bolditalic"))
+        else:
+            out.append((seg, st))
+    return out
 
 
 def _inline(text: str):
@@ -57,13 +92,13 @@ def _inline(text: str):
         if tok.startswith('`') and tok.endswith('`'):
             out.append((html.unescape(tok[1:-1]), "code"))
         elif (tok.startswith('***') and tok.endswith('***')) or (tok.startswith('___') and tok.endswith('___')):
-            out.append((html.unescape(tok[3:-3]), "bolditalic"))
+            out.extend(_styled(html.unescape(tok[3:-3]), "bolditalic"))
         elif (tok.startswith('**') and tok.endswith('**')) or (tok.startswith('__') and tok.endswith('__')):
-            out.append((html.unescape(tok[2:-2]), "bold"))
+            out.extend(_styled(html.unescape(tok[2:-2]), "bold"))
         elif tok.startswith('~~') and tok.endswith('~~'):
-            out.append((html.unescape(tok[2:-2]), "strike"))
+            out.extend(_styled(html.unescape(tok[2:-2]), "strike"))
         elif (tok.startswith('*') and tok.endswith('*')) or (tok.startswith('_') and tok.endswith('_')):
-            out.append((html.unescape(tok[1:-1]), "italic"))
+            out.extend(_styled(html.unescape(tok[1:-1]), "italic"))
         elif tok.startswith('['):
             mm = re.match(r'\[([^\]]+)\]\(([^)]+)\)', tok)
             if mm:
@@ -87,8 +122,11 @@ def parse(text: str) -> list[tuple[str, object]]:
     out: list[tuple[str, object]] = []
     in_code = False
     code_fence = ""
+    skip: set[int] = set()
 
-    for line in lines:
+    for i, line in enumerate(lines):
+        if i in skip:
+            continue
         stripped = line.strip()
 
         # 代码块围栏 ``` 或 ~~~
@@ -108,6 +146,28 @@ def parse(text: str) -> list[tuple[str, object]]:
         if in_code:
             out.append((line + "\n", "codeblock"))
             continue
+
+        # GFM 表格：表头 + 分隔行 + 若干数据行
+        if '|' in line and i + 1 < len(lines) and _is_table_sep(lines[i + 1]):
+            header = _table_cells(line)
+            if header:
+                rows = [header]
+                j = i + 2
+                while j < len(lines):
+                    nxt = lines[j]
+                    if not nxt.strip() or '|' not in nxt:
+                        break
+                    cells = _table_cells(nxt)
+                    if not cells:
+                        break
+                    rows.append(cells)
+                    j += 1
+                ncols = max(len(r) for r in rows)
+                rows = [r + [""] * (ncols - len(r)) for r in rows]
+                out.append(("", ("table", rows)))
+                out.append(("\n", "plain"))
+                skip.update(range(i + 1, j))
+                continue
 
         # 空行：段落间距
         if not stripped:

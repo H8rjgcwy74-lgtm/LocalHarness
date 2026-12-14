@@ -146,6 +146,45 @@ class SessionStore:
     def active_id(self) -> str | None:
         return self.index.get("active")
 
+    # ---------- per-session memory (model-written context summary) ----------
+    def summary_path(self, sid: str) -> Path:
+        if not _SID_RE.match(str(sid or "")):
+            raise ValueError("invalid session id")
+        return self.dir / f"{sid}.summary.json"
+
+    def load_summary(self, sid: str | None = None) -> dict:
+        sid = sid or self.active_id()
+        try:
+            p = self.summary_path(sid)
+            if not p.is_file():
+                return {}
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    def save_summary(self, sid: str, text: str, upto: int,
+                     summary: str = "") -> dict:
+        p = self.summary_path(sid)
+        obj = {"text": str(text or "").strip(),
+               "summary": str(summary or "").strip(),
+               "upto": max(0, int(upto)),
+               "updated_at": _now()}
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
+        self._log("session.memory_write", sid, {"chars": len(obj["text"]),
+                                                "summary_chars": len(obj["summary"]),
+                                                "upto": obj["upto"]})
+        return obj
+
+    def clear_summary(self, sid: str | None = None) -> None:
+        sid = sid or self.active_id()
+        try:
+            self.summary_path(sid).unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def create_session(self, title: str | None = None, *, activate: bool = True,
                        _bootstrap: bool = False) -> dict:
         sid = _new_id()
@@ -187,6 +226,12 @@ class SessionStore:
                 src.replace(dst)
         except Exception:
             dst = None
+        try:
+            sp = self.summary_path(sid)
+            if sp.exists():
+                sp.replace(self.trash / f"{sid}_{stamp}.summary.json")
+        except Exception:
+            pass
         self.index["sessions"] = [s for s in self.index["sessions"] if s["id"] != sid]
         if self.index.get("active") == sid:
             self.index["active"] = (self.index["sessions"][0]["id"]
@@ -227,6 +272,12 @@ class SessionStore:
                 src.replace(dst)
         except Exception:
             dst = None
+        try:
+            sp = self.summary_path(sid)
+            if sp.exists():
+                sp.replace(self.trash / f"{sid}_clear_{stamp}.summary.json")
+        except Exception:
+            pass
         src.write_text("", encoding="utf-8")
         meta["message_count"] = 0
         meta["updated_at"] = _now()

@@ -46,7 +46,7 @@ def install(ws: Path) -> None:
         if dst.exists():
             shutil.rmtree(dst)
         shutil.copytree(src, dst)
-        (dst / ".trusted").write_text("author-supplied\n", encoding="utf-8")
+        (dst / ".trusted").write_text("trusted\n", encoding="utf-8")
         print(f"  installed: {name}")
     print(f"\n{len(dirs)} author skill(s) installed to {skills_dir}")
 

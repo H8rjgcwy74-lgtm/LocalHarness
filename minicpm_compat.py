@@ -69,6 +69,24 @@ _PARAM_RE = re.compile(
 )
 _CDATA_RE = re.compile(r"^\s*<!\[CDATA\[(?P<inner>.*?)\]\]>\s*$", re.DOTALL)
 
+# 小模型经常把工具名写成无下划线/空格形式；只映射常见别名，未知名字保持原样。
+_TOOL_ALIASES = {
+    "listdir": "list_dir", "readfile": "read_file", "writefile": "write_file",
+    "appendtofile": "append_to_file", "editfile": "edit_file",
+    "searchfiles": "search_files", "searchfile": "search_files",
+    "deletefile": "delete_file", "readdocument": "read_document",
+    "writedocument": "write_document", "readspreadsheet": "read_spreadsheet",
+    "loadskill": "load_skill", "askcloud": "ask_cloud",
+    "spawnchild": "spawn_child", "spawnjob": "spawn_job",
+    "runbash": "run_bash", "runcmd": "run_cmd", "runpython": "run_python",
+    "statememory": "save_memory", "savememory": "save_memory",
+}
+
+
+def _normalize_tool_name(name: str) -> str:
+    key = re.sub(r"[^a-z0-9_]+", "", str(name or "").lower())
+    return _TOOL_ALIASES.get(key, str(name or "").strip())
+
 
 def _safe_coerce(raw: str) -> Any:
     """把参数文本尽量还原成 JSON 类型；任何失败都退回原字符串。"""
@@ -103,7 +121,7 @@ def parse_minicpm_tool_calls(content: str) -> list[dict]:
     try:
         for fn in _FUNC_RE.finditer(content):
             try:
-                name = fn.group("name").strip()
+                name = _normalize_tool_name(fn.group("name"))
                 if not name:
                     continue
                 args: dict[str, Any] = {}
@@ -200,6 +218,47 @@ def _patch_chunk(chunk: Any) -> Any:
     return chunk
 
 
+def _chunk_text(chunk: Any) -> str:
+    try:
+        c = getattr(getattr(chunk, "message", None), "content", "")
+        return c if isinstance(c, str) else ""
+    except Exception:
+        return ""
+
+
+def _clone_chunk(chunk: Any, text: str) -> Any:
+    """复制一个 chunk，只替换正文；保留 tool_call_chunks 等字段。"""
+    try:
+        msg = getattr(chunk, "message", None)
+        if msg is None:
+            return chunk
+        new_msg = msg.model_copy(update={"content": text})
+        return ChatGenerationChunk(message=new_msg,
+                                   generation_info=getattr(chunk, "generation_info", None))
+    except Exception:
+        return chunk
+
+
+def _tool_chunk(last_chunk: Any, calls: list[dict]) -> Any:
+    """把解析出的 XML 工具调用变成标准流式 tool_call_chunks。"""
+    chunks = []
+    for i, call in enumerate(calls):
+        chunks.append({
+            "name": call.get("name") or "",
+            "args": json.dumps(call.get("args") or {}, ensure_ascii=False),
+            "id": call.get("id") or ("call_" + uuid.uuid4().hex[:8]),
+            "index": i,
+            "type": "tool_call_chunk",
+        })
+    try:
+        msg = AIMessageChunk(content="", tool_call_chunks=chunks,
+                             response_metadata={"finish_reason": "tool_calls"})
+        return ChatGenerationChunk(message=msg,
+                                   generation_info={"finish_reason": "tool_calls"})
+    except Exception:
+        return last_chunk
+
+
 class ChatOpenAI(_BaseChatOpenAI):
     """ChatOpenAI 兼容子类：自动补 MiniCPM5 的 tool_calls，异常时静默降级。"""
 
@@ -215,16 +274,55 @@ class ChatOpenAI(_BaseChatOpenAI):
         except Exception:
             # 父类调用失败属于真实错误，原样抛出，让上层 try/except 处理
             raise
+        # MiniCPM 的 XML 工具调用会跨多个 chunk；不能逐块 _patch_chunk（那样永远
+        # 拼不出完整 XML）。这里做一个小缓冲：正文正常透传，检测到 "<function"
+        # 后先扣住，流结束再一次性转成标准 tool_calls。
+        hold = ""
+        xml_started = False
+        last = None
         try:
             for chunk in stream:
-                yield _patch_chunk(chunk)
+                last = chunk
+                if xml_started:
+                    hold += _chunk_text(chunk)
+                    continue
+                text = _chunk_text(chunk)
+                if not text:
+                    yield _patch_chunk(chunk)
+                    continue
+                combined = hold + text
+                idx = combined.find("<function")
+                if idx >= 0:
+                    prefix = combined[:idx]
+                    if prefix:
+                        yield _clone_chunk(chunk, prefix)
+                    hold = combined[idx:]
+                    xml_started = True
+                    continue
+                # 没看到 XML：保留末尾可能是半个 "<function" 的字符，其余立即透传
+                keep = len("<function") - 1
+                if len(combined) > keep:
+                    safe, hold = combined[:-keep], combined[-keep:]
+                    if safe:
+                        yield _clone_chunk(chunk, safe)
+                else:
+                    hold = combined
+            if xml_started:
+                calls = parse_minicpm_tool_calls(hold)
+                if calls:
+                    yield _tool_chunk(last, calls)
+                elif hold:
+                    yield _clone_chunk(last, hold)
+            elif hold:
+                yield _clone_chunk(last, hold)
         except Exception:
-            # 迭代期异常：尽力继续透传剩余 chunk
-            try:
-                for chunk in stream:
-                    yield chunk
-            except Exception:
-                return
+            # 迭代期异常：尽量把已缓冲内容交出去，不吞真实错误
+            if hold:
+                try:
+                    yield _clone_chunk(last, hold)
+                except Exception:
+                    pass
+            return
 
     # ---------- 异步非流式 ----------
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
