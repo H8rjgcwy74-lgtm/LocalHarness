@@ -136,7 +136,19 @@ Built on LangChain components, single process, fully local:
 | BETA memory | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | Cross-session long-term memory |
 | BETA history | `search_history` / `read_history` | Read-only history lookup |
 
-Tool results are **not silently truncated**: `read_file`, `run_bash` / `run_cmd` / `run_python`, `spawn_job`, `list_dir`, `search_files`, `load_skill` and `load_memory` return the full content. The only exception is unreadable legacy binary data (old versions once read images etc. as text): before being fed to the model or the summarizer it is replaced with an `[unreadable binary content omitted; file: [name](path)]` placeholder, while the original jsonl stays untouched.
+Tool results are **not silently truncated**: `read_file`, `run_bash` / `run_cmd` / `run_python`, `spawn_job`, `list_dir`, `search_files`, `load_skill` and `load_memory` return the full content. The only exception is unreadable legacy binary data (old versions once read images etc. as text): before being fed to the model or the summarizer it is replaced with a format-tagged placeholder such as `[unreadable binary content omitted; format: PNG image (.png); file: [name](path)]`, while the original jsonl stays untouched.
+
+## File hashing and comparison
+
+Always-on tools; no execution permission required:
+
+- `hash_file(path, algo="sha256")`: returns `{path, size, algo, hash}` and **never the file contents**;
+- `compare_files(path_a, path_b, algo="sha256")`: returns `{same, a:{size,hash}, b:{size,hash}}` for exact file equality;
+- `algo`: `sha256` (default), `sha1`, `md5`, `blake2b`; SHA-256 pairs with published checksums.
+
+Paths still follow the workspace/full-access boundary; `audit/`, `sessions/`, `.env` and other forbidden paths are rejected. Files are hashed in 1MB chunks, so contents never enter the model context.
+
+With web-fetch enabled, `compare_file_with_url(path, url, algo="sha256")` is also registered: it streams a public file, hashes it without saving or returning contents, and returns local/remote sizes, hashes and `same`; remote files are capped at 512MB and guarded by SSRF checks, no redirects, no URL credentials, the keyword gate and per-call GUI confirmation. Audited as `file.compare_url` (host, sizes, hashes only).
 
 ## Background orchestration (BETA)
 

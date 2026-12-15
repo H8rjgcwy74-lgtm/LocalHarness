@@ -136,7 +136,19 @@
 | BETA 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |
 | BETA 历史 | `search_history` / `read_history` | 只读回查会话记录 |
 
-工具返回**不静默截断**：`read_file`、`run_bash` / `run_cmd` / `run_python`、`spawn_job`、`list_dir`、`search_files`、`load_skill`、`load_memory` 都返回完整内容。唯一例外是历史遗留的不可读二进制（旧版误把图片等当文本读入）：喂给模型或摘要前会替换成 `[unreadable binary content omitted; file: [name](path)]` 占位符，原始 jsonl 不变。
+工具返回**不静默截断**：`read_file`、`run_bash` / `run_cmd` / `run_python`、`spawn_job`、`list_dir`、`search_files`、`load_skill`、`load_memory` 都返回完整内容。唯一例外是历史遗留的不可读二进制（旧版误把图片等当文本读入）：喂给模型或摘要前会替换成带格式的占位符（如 `[unreadable binary content omitted; format: PNG image (.png); file: [name](path)]`），原始 jsonl 不变。
+
+## 文件哈希与比对
+
+常驻工具，不需要执行权限：
+
+- `hash_file(path, algo="sha256")`：返回 `{path, size, algo, hash}`，**不返回文件内容**；
+- `compare_files(path_a, path_b, algo="sha256")`：返回 `{same, a:{size,hash}, b:{size,hash}}`，用于判断两个文件是否完全相同；
+- `algo` 支持 `sha256`（默认）、`sha1`、`md5`、`blake2b`；默认 SHA-256，适合与网站公布的校验值对照。
+
+路径仍走 workspace/全访问边界；`audit/`、`sessions/`、`.env` 等禁区拒绝。读取按 1MB 分块计算摘要，不会把文件内容塞进模型上下文。
+
+启用 web-fetch 后额外注册 `compare_file_with_url(path, url, algo="sha256")`：流式下载公网文件并计算哈希，不落盘、不返回内容，直接返回本地/远端的大小与哈希以及 `same`；远端上限 512MB，受 SSRF、禁重定向、禁 URL 凭据、关键词闸门和逐次 GUI 确认约束，审计记 `file.compare_url`（只记域名、大小、哈希）。
 
 ## 后台任务与编排（BETA）
 
