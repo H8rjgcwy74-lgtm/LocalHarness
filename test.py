@@ -13,6 +13,7 @@ test.py — Local Harness 核心回归测试（标准库 unittest，无外部依
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -25,6 +26,10 @@ import harness_core as hc
 import lh_db
 from audit_log import get_audit, read_events, verify_chain
 from session_store import SessionStore
+
+# CI / 无显示环境：跳过依赖 Tk 的用例（CI 里由 gui-smoke job 在 macOS 上补跑）。
+_SKIP_GUI = os.environ.get("HARNESS_SKIP_GUI", "").strip().lower() not in (
+    "", "0", "false", "no")
 
 
 class Base(unittest.TestCase):
@@ -154,7 +159,12 @@ class ContextHelperTests(unittest.TestCase):
         self.assertIn(".png", ph)
 
     def test_tool_detail_is_not_raw_json(self):
-        import harness_gui as hg
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
         result = json.dumps({"ok": True, "hits": [
             {"file": "a.framework/x", "line": 3, "text": "\x00\x00abc"}]})
         text = hg._tool_detail_text({"query": "x"}, result)
@@ -165,6 +175,8 @@ class ContextHelperTests(unittest.TestCase):
 
 class GuiSmokeTests(unittest.TestCase):
     def test_windowed_chat_and_toggle_geometry(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
         try:
             import tkinter as tk
             import harness_gui as hg

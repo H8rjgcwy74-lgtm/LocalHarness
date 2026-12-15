@@ -1,5 +1,7 @@
 # Local Harness（LangChain 版）
 
+[![CI](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta)](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml) · 官网：[lhdesk.com](https://lhdesk.com)
+
 本地运行的桌面 agent：工作区自由读写，数据只在本机，会话与日志全程可校验。单窗口桌面应用，名称 **Local Harness**，使用随附 Logo 图标。
 
 对外通道默认只有一条：受限的 `ask_cloud`（仅搜索，需人工配好云端模型）。另外三条都可选、默认关闭，且都需要你逐次确认：
@@ -132,6 +134,8 @@
 ```
 
 覆盖路径禁区、哈希/文件比对、SQLite 会话与审计迁移、搜索索引、历史工具截断、上下文切点、工具详情格式化、错误分流，以及一个 Tk 窗口化/展开收起的冒烟测试。
+
+push / PR 到 `main`、`beta` 时，GitHub Actions 会在 Python 3.12 与 3.13 上自动跑同一套测试（`HARNESS_SKIP_GUI=1` 跳过 Tk 冒烟；含 GUI 的完整冒烟在 Actions 里手动触发）。
 
 ### 工具清单
 

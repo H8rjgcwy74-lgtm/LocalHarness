@@ -1,5 +1,7 @@
 # Local Harness (LangChain Edition)
 
+[![CI](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta)](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml) · Website: [lhdesk.com](https://lhdesk.com)
+
 A locally running desktop agent: the agent has free read/write access inside its workspace; all data stays on your machine, and conversations and logs are fully verifiable. It is a single-window desktop application named **Local Harness**, using the bundled Logo icon.
 
 There is exactly one outbound channel by default: the restricted `ask_cloud` tool (search only, requires a configured cloud model). Three more are optional, off by default, and each needs your confirmation every time:
@@ -132,6 +134,8 @@ Core regressions use the standard-library `unittest`, fully offline, in temporar
 ```
 
 It covers path guards, hashing/comparison, SQLite session and audit migration, search indexing, history-tool caps, context cut points, tool-detail formatting, error routing, and one Tk windowed/toggle smoke test.
+
+On every push / PR to `main` and `beta`, GitHub Actions runs the same suite on Python 3.12 and 3.13 (`HARNESS_SKIP_GUI=1` skips the Tk smoke test; the full GUI smoke run is a manual workflow).
 
 ### Tools
 

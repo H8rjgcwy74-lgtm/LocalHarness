@@ -1,0 +1,67 @@
+name: CI
+
+# 触发范围：main / beta 的 push 与 PR，外加手动触发。
+# 全部离线：不起模型、不读真实 .env、不碰用户数据目录（测试自带临时 workspace）。
+on:
+  push:
+    branches: [main, beta]
+  pull_request:
+    branches: [main, beta]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Byte-compile every module
+        run: python -m py_compile $(git ls-files '*.py')
+
+      # GUI 冒烟依赖显示环境，Linux runner 上默认跳过（见 gui-smoke job）。
+      - name: Run core regression tests
+        env:
+          HARNESS_SKIP_GUI: "1"
+        run: python -m unittest -v test
+
+  gui-smoke:
+    name: Tk smoke (macOS)
+    # 只在手动触发时跑：macOS runner 成本高，而 GUI 冒烟改动频率低。
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run full test suite including Tk smoke
+        run: python -m unittest -v test
