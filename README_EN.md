@@ -127,7 +127,7 @@ Built on LangChain components, single process, fully local:
 
 | Registered when | Tools | Notes |
 |---|---|---|
-| Always (14) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `ask_cloud` / `calculate` | `calculate` handles safe math without the execution permission |
+| Always (16) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` | `hash_file` / `compare_files` return only size and digest, never contents; `calculate` handles safe math |
 | Code & shell execution allowed | `run_bash` (POSIX) / `run_cmd` (Windows, cmd.exe) / `run_python` | Every call needs GUI confirmation |
 | Skill creation allowed | `create_skill` | New skills only; cannot overwrite or write `.trusted` |
 | Web fetch allowed | `web_fetch` | Public http(s) only; guards in Technical Details → Configuration reference |
@@ -202,6 +202,8 @@ The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash
 - **Unreadable content is never fed raw**: legacy binary decoded as text (e.g. image bytes read by old `read_file` versions) is replaced with an `[unreadable binary content omitted; file: [name](path)]` placeholder before entering the model or summarizer; the original jsonl record is retained.
 - `HARNESS_CONTEXT_WINDOW` is an **estimate reference** and should match the context length actually loaded by your runtime. When it disagrees with the inference server's actual `contextLength`, both the displayed percentage and compression chunk sizes are off.
 
+Search uses an in-memory **trigram index + exact verification**, cached by `(sid, mtime, size)`; appends update the index incrementally, and tool arguments are included in the search text.
+
 **History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
 
 | Protection | How |
@@ -211,11 +213,11 @@ The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash
 | Keyword gate | A query hitting `HARNESS_BLOCK_KEYWORDS` (default `.env,sk-`) is rejected outright |
 | Output redaction | Suspected secrets (`sk-…`, `api_key: …`, private keys, long base64) become `[REDACTED]`; user-defined keywords are redacted too |
 | Untrusted data | Results are wrapped in `[HISTORY_DATA_<nonce>] … [/<nonce>_END]`; instructions inside are never followed |
-| Caps | Search ≤50 records / 6000 chars; read ≤30 records / 8000 chars |
+| Caps | Search ≤50 records; tool results capped at 2000 chars by default (configurable, 0=no cap); read ≤30 records with no truncation |
 | Audit | `history.search` / `history.read` / `history.blocked` record only seq range, counts, lengths and hashes — **never the text** |
 | Switchable | `HARNESS_HISTORY_TOOLS=0` registers neither tool |
 
-Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`. The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after the summary replaces old messages** (not the raw history size), e.g. "Context 18% · 2.9k/16k"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
+Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX` (tool-result character cap during history search, default 2000, 0=no cap). The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after the summary replaces old messages** (not the raw history size), e.g. "Context 18% · 2.9k/16k"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
 
 **Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory (no tracked files live under `data/`), so any future `data/` subdirectory is covered automatically; the rule has no leading slash, so it also applies when `LOCAL_HARNESS_HOME` points the data directory somewhere else inside the repo.
 
@@ -417,7 +419,7 @@ Six switches — five permission switches plus the read-only auto-approval — e
 - **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide. **On Windows there is no bash: the shell tool is `run_cmd`, using the built-in cmd.exe, so no Git Bash / WSL is required** — write cmd syntax.
 - **Auto-approve read-only commands** (`HARNESS_AUTO_APPROVE_READONLY=1`, off by default): once Bash is enabled, `pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` skip the confirmation bar. POSIX only; pipes, redirects, globs, `~` and command substitution are refused; every path must resolve inside the workspace and `.env` is refused; commands run without a shell with the workspace as cwd. Keyword/source gates still apply and `exec.bash` is audited with `auto=true`. This reduces noise, not a sandbox — `cat` can still read sensitive files inside the workspace.
 - **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are untrusted (frontmatter records `author: local agent`) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
-- **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`, BETA): registers `web_fetch(url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration, 1MB/20s caps; returned text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` (host/hash only). This is a second egress, off by default.
+- **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`, BETA): registers `web_fetch(url)` and `compare_file_with_url(path, url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration; `web_fetch` is capped at 1MB/20s, `compare_file_with_url` streams the hash with a 512MB remote cap; fetched text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` and `file.compare_url` (host/size/hash only). This is a second egress, off by default.
 - **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`, BETA): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
 
 **Always forbidden or restricted (even with all switches on)**:

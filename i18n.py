@@ -419,6 +419,8 @@ TEXT: dict[str, dict[str, str]] = {
                          "en": "Auto-fold old messages when context is tight (send-side only; the session record is never changed)"},
     "perm.history_tools": {"zh": "允许 agent 回查本会话记录（只读；翻其它会话需你确认，密钥自动脱敏）",
                            "en": "Let the agent read back this conversation's record (read-only; other sessions need your confirmation, secrets are redacted)"},
+    "field.history_tool_max": {"zh": "历史检索：工具结果上限（字符，0=不截断）",
+                               "en": "History search: tool result cap (chars, 0=no cap)"},
     "field.ctx_window": {"zh": "上下文窗口（token）", "en": "Context window (tokens)"},
     "field.ctx_trigger": {"zh": "触发比例（≥0.80）", "en": "Trigger ratio (≥0.80)"},
     "field.ctx_target": {"zh": "压缩目标（占窗口比例）", "en": "Compression target (of window)"},

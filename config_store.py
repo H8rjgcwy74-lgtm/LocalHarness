@@ -46,6 +46,7 @@ DEFAULTS = {
     "HARNESS_CTX_TARGET": "0.20",       # 压缩目标：占窗口比例
     "HARNESS_CTX_KEEP_TURNS": "3",      # 最少保留的最近用户回合数
     "HARNESS_HISTORY_TOOLS": "1",       # 1 = 注册 search_history / read_history（只读、默认只限当前会话）
+    "HARNESS_HISTORY_TOOL_MAX": "2000", # 历史检索时单条工具结果最多显示多少字符；0 = 不截断
     # 长期记忆写入门槛：always = 主 agent 弹确认后直接落盘；pending = 一律进待批准队列
     "HARNESS_MEMORY_CONFIRM": "always",
     # 任务与超时（用户可调；秒）

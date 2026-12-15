@@ -18,6 +18,7 @@ import uuid
 import time
 import hashlib
 import datetime
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,54 @@ def _record_view(rec: dict) -> dict:
     return view
 
 
+def _looks_unreadable(text: str) -> bool:
+    """粗略判断被错误解码的二进制，避免给 trigram 索引塞几十万噪声字符。"""
+    if not text:
+        return False
+    if "\x00" in text:
+        return True
+    sample = text[:8192]
+    bad = sum(1 for ch in sample
+              if (ord(ch) < 32 and ch not in "\n\r\t") or ch == "\ufffd")
+    return bad >= 10 and bad / max(1, len(sample)) > 0.02
+
+
+def _record_hay(r: dict) -> str:
+    """参与搜索的文本：正文 + 工具名 + 工具参数。"""
+    text = str(r.get("text", ""))
+    if _looks_unreadable(text):
+        text = ""
+    parts = [str(r.get("role", "")), str(r.get("name", "")), text]
+    for c in (r.get("tool_calls") or []):
+        parts.append(str(c.get("name", "")))
+        try:
+            parts.append(json.dumps(c.get("args", {}), ensure_ascii=False,
+                                    sort_keys=True, default=str))
+        except Exception:
+            pass
+    return " ".join(parts).lower()
+
+
+def _add_trigrams(index: dict, pos: int, r: dict):
+    hay = _record_hay(r)
+    if len(hay) < 3:
+        return
+    seen = set()
+    for i in range(len(hay) - 2):
+        tri = hay[i:i + 3]
+        if tri in seen:
+            continue
+        seen.add(tri)
+        index.setdefault(tri, set()).add(pos)
+
+
+def _build_trigram(records: list[dict]) -> dict:
+    index: dict = {}
+    for i, r in enumerate(records):
+        _add_trigrams(index, i, r)
+    return index
+
+
 class SessionStore:
     def __init__(self, ws: Path, audit: Any = None):
         self.ws = Path(ws).resolve()
@@ -94,6 +143,10 @@ class SessionStore:
         self.trash = self.ws / "audit" / "session_trash"
         self.trash.mkdir(parents=True, exist_ok=True)
         self.audit = audit
+        self._lock = threading.RLock()
+        # sid -> (file_signature, records, trigram_index_or_None)
+        self._cache: dict[str, tuple[tuple[int, int], list[dict], dict | None]] = {}
+        self._cache_limit = 6
         self.index = self._load_index()
         if not self.index["sessions"]:
             self.create_session("会话 1", activate=True, _bootstrap=True)
@@ -240,6 +293,7 @@ class SessionStore:
             # 至少保留一个会话，界面不会进入空状态
             self.create_session("会话 1", activate=True, _bootstrap=True)
         self._save_index()
+        self._invalidate(sid)
         self._log("session.delete", sid, {
             "title": meta["title"],
             "message_count": meta.get("message_count", 0),
@@ -282,6 +336,7 @@ class SessionStore:
         meta["message_count"] = 0
         meta["updated_at"] = _now()
         self._save_index()
+        self._invalidate(sid)
         self._log("session.clear", sid, {
             "title": meta["title"],
             "archived_to": str(dst.name) if dst else "none",
@@ -316,8 +371,15 @@ class SessionStore:
         if not sid or not messages:
             return []
         path = self.dir / f"{sid}.jsonl"
+        old_sig = None
+        try:
+            st = path.stat()
+            old_sig = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            pass
         seq, prev = self._tail(path)
         assigned: list[int] = []
+        new_views: list[dict] = []
         try:
             with path.open("a", encoding="utf-8") as f:
                 for m in messages:
@@ -334,6 +396,7 @@ class SessionStore:
                     h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
                     rec["hash"] = h
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    new_views.append(_record_view(rec))
                     seq, prev = seq + 1, h
                     assigned.append(seq)
                 f.flush()
@@ -344,6 +407,12 @@ class SessionStore:
             meta["message_count"] = seq
             meta["updated_at"] = _now()
             self._save_index()
+        try:
+            st = path.stat()
+            new_sig = (st.st_mtime_ns, st.st_size)
+            self._cache_append(sid, old_sig, new_sig, new_views)
+        except Exception:
+            self._invalidate(sid)
         return assigned
 
     def _tail(self, path: Path) -> tuple[int, str]:
@@ -403,11 +472,60 @@ class SessionStore:
         p = self.dir / f"{s}.jsonl"
         return p if p.exists() else None
 
-    def load_records(self, sid: str | None = None) -> list[dict]:
-        """读某会话的全部记录（只读视图，含 seq）。未知会话返回 []。"""
-        path = self._records_path(sid)
+    def _invalidate(self, sid: str):
+        with self._lock:
+            self._cache.pop(sid, None)
+
+    def _cache_put(self, sid: str, sig: tuple[int, int],
+                   records: list[dict], index: dict | None):
+        with self._lock:
+            if sid not in self._cache and len(self._cache) >= self._cache_limit:
+                # 简单的 FIFO 淘汰：够用，且不会无限占用内存。
+                self._cache.pop(next(iter(self._cache)), None)
+            self._cache[sid] = (sig, records, index)
+
+    def _cache_get(self, sid: str, sig: tuple[int, int]):
+        with self._lock:
+            ent = self._cache.get(sid)
+            if ent and ent[0] == sig:
+                return ent
+        return None
+
+    def _cache_append(self, sid: str, old_sig, new_sig,
+                      new_views: list[dict]):
+        """如果缓存仍然有效，增量追加记录和 trigram；否则只失效。"""
+        if not new_views:
+            if old_sig is not None and new_sig != old_sig:
+                self._invalidate(sid)
+            return
+        with self._lock:
+            ent = self._cache.get(sid)
+            if ent is None or old_sig is None or ent[0] != old_sig:
+                self._cache.pop(sid, None)
+                return
+            old_records, idx = ent[1], ent[2]
+            start = len(old_records)
+            records = old_records + new_views
+            if idx is not None:
+                for k, r in enumerate(new_views):
+                    _add_trigrams(idx, start + k, r)
+            if sid not in self._cache and len(self._cache) >= self._cache_limit:
+                self._cache.pop(next(iter(self._cache)), None)
+            self._cache[sid] = (new_sig, records, idx)
+
+    def _load_records_cached(self, sid: str | None) -> list[dict]:
+        key = str(sid or self.index.get("active") or "")
+        path = self._records_path(key)
         if path is None:
             return []
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return []
+        ent = self._cache_get(key, sig)
+        if ent is not None:
+            return ent[1]
         out: list[dict] = []
         try:
             with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -421,7 +539,30 @@ class SessionStore:
                         continue
         except Exception:
             return []
+        self._cache_put(key, sig, out, None)
         return out
+
+    def load_records(self, sid: str | None = None) -> list[dict]:
+        """读某会话的全部记录（只读视图，含 seq）。未知会话返回 []。"""
+        return list(self._load_records_cached(sid))
+
+    def _get_trigram_index(self, sid: str) -> tuple[list[dict], dict]:
+        key = str(sid or self.index.get("active") or "")
+        records = self._load_records_cached(key)
+        ent = None
+        path = self._records_path(key)
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            ent = self._cache_get(key, sig)
+        except Exception:
+            sig = (0, 0)
+        if ent is not None and ent[2] is not None:
+            return ent[1], ent[2]
+        idx = _build_trigram(records)
+        if ent is not None:
+            self._cache_put(key, sig, ent[1], idx)
+        return records, idx
 
     def load_messages_seq(self, sid: str | None = None) -> tuple[list[Any], list[int]]:
         """同 load_messages，但同时给出每条消息的 seq（一一对应）。"""
@@ -458,7 +599,7 @@ class SessionStore:
 
     def search_records(self, query: str, sid: str | None = None,
                        limit: int = 20) -> list[dict]:
-        """在会话记录里按关键词检索（纯 grep，零依赖）。返回最近 limit 条命中。"""
+        """按关键词检索（trigram 索引 + 精确回表）。返回最近 limit 条命中。"""
         q = str(query or "").strip().lower()
         if not q:
             return []
@@ -466,11 +607,21 @@ class SessionStore:
             lim = max(1, int(limit))
         except Exception:
             lim = 20
+        records, idx = self._get_trigram_index(sid or "")
+        if len(q) >= 3:
+            candidates = None
+            for i in range(len(q) - 2):
+                s = idx.get(q[i:i + 3])
+                if not s:
+                    return []
+                candidates = s if candidates is None else candidates & s
+                if not candidates:
+                    return []
+            positions = sorted(candidates) if candidates else []
+        else:
+            positions = range(len(records))
         hits: list[dict] = []
-        for r in self.load_records(sid):
-            hay = r.get("text", "")
-            for c in r.get("tool_calls", []):
-                hay += " " + str(c.get("name", ""))
-            if q in hay.lower():
-                hits.append(r)
+        for i in positions:
+            if q in _record_hay(records[i]):
+                hits.append(records[i])
         return hits[-lim:]

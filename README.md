@@ -25,7 +25,7 @@
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
 - **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 14 个系统 skill。全程仅需联网一次，之后可离线使用。
-- **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时，会顺手生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
+- **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时会生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
 - **启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
 - `bootstrap.py --force` 可强制重建环境。
 - 命令行可选：`.venv/bin/python harness_cli.py`（Windows 用 `.venv\Scripts\python.exe harness_cli.py`），会话命令见 `:help`。
@@ -127,7 +127,7 @@
 
 | 注册条件 | 工具 | 说明 |
 |---|---|---|
-| 常驻（14 个） | `read_file` / `write_file` / `append_to_file`（追加）/ `edit_file`（精确替换）/ `mkdir` / `list_dir` / `search_files`（grep 式）/ `delete_file` / `read_document`（文档转文本，分页）/ `write_document`（结构化 JSON → docx/pptx/xlsx/pdf）/ `read_spreadsheet`（结构化读 Excel）/ `load_skill` / `ask_cloud` / `calculate` | `calculate` 是安全数学表达式，不需要执行权限 |
+| 常驻（16 个） | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` | `hash_file` / `compare_files` 只返回大小与摘要，不返回文件内容；`calculate` 是安全数学表达式 |
 | 允许执行代码和命令行 | `run_bash`（POSIX）/ `run_cmd`（Windows，cmd.exe）/ `run_python` | 每次调用都要 GUI 确认 |
 | 允许新建技能 | `create_skill` | 只能新建，不能覆盖已有 skill、不能写 `.trusted` |
 | 允许抓取网页 | `web_fetch` | 仅公网 http(s)，防护见「技术细节 → 配置参考」 |
@@ -202,6 +202,8 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - **不可读内容不喂原文**：历史里被错误解码成文本的二进制（旧版 `read_file` 留下的图片字节等）在进入模型或摘要前替换成 `[unreadable binary content omitted; file: [name](path)]` 占位符，原记录仍保留在 jsonl 中。
 - `HARNESS_CONTEXT_WINDOW` 是**估算参考值**，应填模型实际加载的上下文长度；它与 LM Studio / 推理端实际 `contextLength` 不一致时，显示比例和压缩块大小都会偏。
 
+检索使用内存 **trigram 索引 + 精确回表**，按 `(sid, mtime, size)` 缓存；新消息追加时增量更新索引，工具参数也纳入搜索文本。
+
 **历史回查（只读）**：`search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
 
 | 防护 | 做法 |
@@ -211,11 +213,11 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | 关键词闸门 | query 命中 `HARNESS_BLOCK_KEYWORDS`（默认 `.env,sk-`）直接拒绝 |
 | 输出脱敏 | 疑似密钥（`sk-…`、`api_key: …`、私钥、长 base64）替换成 `[REDACTED]`，用户自定义关键词同样脱敏 |
 | 不可信数据 | 结果包在 `[HISTORY_DATA_<nonce>] … [/<nonce>_END]` 里，块内指令一律不执行 |
-| 上限 | 检索 ≤50 条 / 6000 字符；读取 ≤30 条 / 8000 字符 |
+| 上限 | 检索 ≤50 条；工具结果默认截到 2000 字符（可配，0=不截断）；读取 ≤30 条且不截断 |
 | 审计 | `history.search` / `history.read` / `history.blocked` 只记 seq 区间、条数、长度与哈希，**不记正文** |
 | 可关闭 | `HARNESS_HISTORY_TOOLS=0` 完全不注册这两个工具 |
 
-设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS`。侧栏状态条按**当前会话**估算占用，显示的是**摘要替代旧消息后实际会发送的 token**（不是历史原始大小），形如「上下文 18% · 2.9k/16k」；百分比 ≥90% 变警示色。空会话显示 0%。切换 / 新建 / 清空会话后自动刷新。
+设置项（GUI「设置」tab 或 `.env`）：`HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT`（`auto`｜`off`）/ `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX`（检索时工具结果字符上限，默认 2000，0=不截断）。侧栏状态条按**当前会话**估算占用，显示的是**摘要替代旧消息后实际会发送的 token**（不是历史原始大小），形如「上下文 18% · 2.9k/16k」；百分比 ≥90% 变警示色。空会话显示 0%。切换 / 新建 / 清空会话后自动刷新。
 
 **记忆 / 会话 / 审计永不入 git**：`.gitignore` 忽略整个 `data/`（仓库里没有任何被跟踪的 `data/` 文件），以后新增 `data/` 子目录自动受保护；规则不含前导斜杠，用 `LOCAL_HARNESS_HOME` 把数据目录指到仓库内别处时同样生效。
 
@@ -417,7 +419,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。**Windows 上没有 bash，注册的是 `run_cmd`（直接用系统自带的 cmd.exe，不需要装 Git Bash / WSL）**，语法按 cmd 写。
 - **自动放行只读命令**（`HARNESS_AUTO_APPROVE_READONLY=1`，默认关）：开启 Bash 后，`pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` 不再弹确认。只支持 POSIX；命令里出现管道、重定向、通配符、`~`、命令替换等一律拒绝；路径必须解析到 workspace 内，`.env` 也拒；执行不经 shell、工作目录固定为 workspace。关键词/源码闸门照常生效，审计 `exec.bash` 带 `auto=true`。它只是降噪，不是沙箱——`cat` 仍可能读到 workspace 里的敏感文件。
 - **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是不可信身份（frontmatter 会写入 `author: local agent`），需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
-- **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带、1MB/20s 上限；返回内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked`（只记域名/哈希）。这是第二个对外通道，默认关闭。
+- **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`，BETA）：注册 `web_fetch(url)` 与 `compare_file_with_url(path, url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带；`web_fetch` 1MB/20s，`compare_file_with_url` 流式哈希、远端上限 512MB；网页内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked` 与 `file.compare_url`（只记域名/大小/哈希）。这是第二个对外通道，默认关闭。
 - **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`，BETA）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。
 
 **始终禁止或受限的路径（即使开关全开）**：

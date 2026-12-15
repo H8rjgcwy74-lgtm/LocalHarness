@@ -24,7 +24,7 @@ from pathlib import Path
 
 from harness_core import (
     init_workspace, default_workspace, Agent, build_cloud_llm, runtime_config, SUBDIRS,
-    ChatCancelled, strip_timeline_prefix,
+    ChatCancelled, strip_timeline_prefix, _binary_format,
 )
 import config_store
 import skill_manager
@@ -89,6 +89,9 @@ def _check_mark_images(root):
 
 CHAT_PAGE_SIZE = 30       # 首屏/每次“加载更早”渲染的消息数
 CHAT_RENDER_BATCH = 8     # 每次 after 回调最多渲染几条，避免一次性卡住
+# ▸ 在 PingFang 里比 ▾ 窄 1px；用 hair space 补齐，展开/收起时整行不横移。
+TOOL_ARROW_CLOSED = "▸\u200a"
+TOOL_ARROW_OPEN = "▾"
 
 
 def _short(sid: str | None) -> str:
@@ -212,19 +215,115 @@ def _tool_status(result: str | None) -> str:
     return summary if summary.startswith("失败") else "✓ " + summary
 
 
-def _tool_detail_text(args, result: str | None, limit: int = 6000) -> str:
-    """折叠块展开后的内容：参数 + 结果（都截断，避免撑爆界面）。"""
+def _looks_unreadable_text(text: str) -> bool:
+    if not text:
+        return False
+    if "\x00" in text:
+        return True
+    sample = text[:4096]
+    bad = sum(1 for ch in sample
+              if (ord(ch) < 32 and ch not in "\n\r\t") or ch == "\ufffd")
+    return bad >= 8 and bad / max(1, len(sample)) > 0.02
+
+
+def _display_text(value, limit: int = 400, path: str = "") -> str:
+    """工具详情用：控制字符可见化，长文本/二进制只显示摘要，不铺原始 JSON。"""
+    s = str(value if value is not None else "")
+    if _looks_unreadable_text(s):
+        return (f"[不可读/二进制内容，{len(s)} 字符，"
+                f"{_binary_format(s, path)}]")
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch in "\n\t":
+            out.append(ch)
+        elif o < 32 or o == 127:
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    s = "".join(out)
+    if len(s) > limit:
+        s = s[:limit] + f"\n…（+{len(s) - limit} 字符）"
+    return s
+
+
+def _fmt_value(value, limit: int = 300) -> str:
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k}: {_fmt_value(v, max(80, limit // 2))}"
+                               for k, v in list(value.items())[:8]) + "}"
+    if isinstance(value, list):
+        head = ", ".join(_fmt_value(v, max(60, limit // 2)) for v in value[:6])
+        more = f" …(+{len(value) - 6})" if len(value) > 6 else ""
+        return f"[{len(value)} 项] {head}{more}"
+    if isinstance(value, str):
+        return _display_text(value, limit)
+    return json.dumps(value, ensure_ascii=False) if value is not None else "null"
+
+
+def _fmt_args(args) -> str:
+    if not args:
+        return "（无）"
+    if not isinstance(args, dict):
+        return _fmt_value(args, 1200)
+    lines = []
+    apath = str(args.get("path") or args.get("file") or "")
+    for k, v in args.items():
+        if k in ("content", "text", "old", "new", "spec", "code", "script"):
+            lines.append(f"{k}: {_display_text(v, 300, apath)}")
+        else:
+            lines.append(f"{k}: {_fmt_value(v, 400)}")
+    return "\n".join(lines)
+
+
+def _fmt_tool_result(result) -> str:
+    raw = str(result or "")
     try:
-        args_s = json.dumps(args, ensure_ascii=False, indent=2) if args else "（无）"
+        obj = json.loads(raw)
     except Exception:
-        args_s = str(args)
-    args_s = args_s[:2000]
-    if result is None:
-        result_s = "（尚未返回）"
-    else:
-        result_s = str(result)
-        result_s = result_s[:limit] + ("…（已截断）" if len(result_s) > limit else "")
-    return f"args\n{args_s}\n\nresult\n{result_s}"
+        return _display_text(raw, 5000)
+    if isinstance(obj, list):
+        return f"[{len(obj)} 项]\n" + "\n".join(
+            f"  {i + 1}. {_fmt_value(v, 400)}" for i, v in enumerate(obj[:20]))
+    if not isinstance(obj, dict):
+        return _display_text(obj, 5000)
+    rpath = str(obj.get("path") or obj.get("file") or obj.get("url") or "")
+    lines = []
+    for k, v in obj.items():
+        if k == "hits" and isinstance(v, list):
+            lines.append(f"hits: {len(v)}")
+            for i, h in enumerate(v[:20], 1):
+                if isinstance(h, dict):
+                    loc = _display_text(h.get("file", ""), 120)
+                    if h.get("line") is not None:
+                        loc += f":{h.get('line')}"
+                    lines.append(f"  {i}. {loc}  {_display_text(h.get('text', ''), 160, str(h.get('file', '')))}")
+                else:
+                    lines.append(f"  {i}. {_fmt_value(h, 300)}")
+            if len(v) > 20:
+                lines.append(f"  … 还有 {len(v) - 20} 条")
+        elif k == "items" and isinstance(v, list):
+            lines.append(f"items: {len(v)}")
+            for i, it in enumerate(v[:30], 1):
+                lines.append(f"  {i}. {_fmt_value(it, 240)}")
+            if len(v) > 30:
+                lines.append(f"  … 还有 {len(v) - 30} 项")
+        elif k in ("content", "text") and isinstance(v, str):
+            lines.append(f"{k}: {_display_text(v, 600, rpath)}")
+        elif k in ("output", "stdout", "stderr", "error") and isinstance(v, str):
+            lines.append(f"{k}: {_display_text(v, 800, rpath)}")
+        else:
+            lines.append(f"{k}: {_fmt_value(v, 400)}")
+    return "\n".join(lines)
+
+
+def _tool_detail_text(args, result: str | None, limit: int = 6000) -> str:
+    """折叠块展开后的审计视图：参数 + 结果，结构化、转义控制字符，不铺原始 JSON。"""
+    args_s = _fmt_args(args)
+    result_s = "（尚未返回）" if result is None else _fmt_tool_result(result)
+    text = f"args\n{args_s}\n\nresult\n{result_s}"
+    if len(text) > limit:
+        text = text[:limit] + "\n…（详情已截断；需要原文可让 agent 重新读取）"
+    return text
 
 
 def _nav_summary_text(text: str, limit: int = 12) -> str:
@@ -1888,6 +1987,11 @@ class HarnessGUI:
         for _w in (self.chat, getattr(self.chat, "frame", None)):
             if _w is not None:
                 _w.bind("<MouseWheel>", self._on_chat_wheel, add="+")
+                _w.bind("<Shift-MouseWheel>",
+                        lambda e: (self.chat.xview_moveto(0.0), "break")[1],
+                        add="+")
+        self.chat.bind("<Configure>",
+                       lambda e: self.chat.xview_moveto(0.0), add="+")
         try:
             self.chat.vbar.bind("<ButtonRelease-1>",
                                 lambda e: setattr(self, "_chat_follow",
@@ -1933,12 +2037,19 @@ class HarnessGUI:
             "md_tool", foreground=CHAT_SYS, font=("PingFang SC", 9))
         self.chat.tag_configure(
             "tool_detail", foreground=CHAT_SYS, font=("Menlo", 9),
-            lmargin1=34, lmargin2=34, rmargin=80)
+            lmargin1=52, lmargin2=52, rmargin=80)
         self.chat.tag_configure(
             "ctxstatus", justify="center", lmargin1=0, lmargin2=0, rmargin=0,
             spacing1=6, spacing3=6, foreground=CHAT_SYS,
             font=("PingFang SC", 10, "bold"))
         self.chat.tag_configure("tool_child", lmargin1=34, lmargin2=34)
+        # 必须建在 tool_child 之后：Tk 的 tag 优先级按创建顺序，后建的同属性覆盖先建的。
+        self.chat.tag_configure("tool_detail_indent",
+                                lmargin1=52, lmargin2=52, rmargin=80)
+        try:
+            self.chat.tag_raise("tool_detail_indent")
+        except Exception:
+            pass
         # ---- Markdown 内联样式 ----
         self.chat.tag_configure("md_bold", font=("PingFang SC", 12, "bold"))
         self.chat.tag_configure("md_italic", font=("PingFang SC", 12, "italic"))
@@ -2672,6 +2783,7 @@ class HarnessGUI:
         self.setting_vars["HARNESS_HISTORY_TOOLS"] = var
         ttk.Checkbutton(hist_row, style="Settings.TCheckbutton", text=t("perm.history_tools"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
+        fldC(t("field.history_tool_max"), "HARNESS_HISTORY_TOOL_MAX")
         fldC(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
         fldC(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
         fldC(t("field.ctx_target"), "HARNESS_CTX_TARGET")
@@ -3048,6 +3160,11 @@ class HarnessGUI:
             delta = 0
         if delta:
             self.chat.yview_scroll(-1 if delta > 0 else 1, "units")
+            # 对话是自动换行，任何滚轮都不应该产生横向位移。
+            try:
+                self.chat.xview_moveto(0.0)
+            except Exception:
+                pass
             # 用户主动往上翻后，流式输出不再把视口拽回底部；
             # 往下滚到接近底部时才重新跟随。
             if delta > 0:
@@ -3367,6 +3484,7 @@ class HarnessGUI:
             return
         try:
             self.chat.see("end")
+            self.chat.xview_moveto(0.0)
         except Exception:
             pass
 
@@ -4200,7 +4318,7 @@ class HarnessGUI:
                 self.chat.insert("end", "\n")
         except Exception:
             pass
-        self.chat.insert("end", f"▸ ⚙ {t('tool.group', n=0)}\n",
+        self.chat.insert("end", f"{TOOL_ARROW_CLOSED} ⚙ {t('tool.group', n=0)}\n",
                          (hdr, "bubble_tool", "md_tool", "msg_gap"))
         try:
             self.chat.mark_set(pos, "end")
@@ -4219,11 +4337,11 @@ class HarnessGUI:
                            lambda e: self.chat.configure(cursor=""))
         self.chat.configure(state="disabled")
 
-    def _refresh_tool_group(self):
-        info = self._tool_group
+    def _refresh_tool_group(self, info=None):
+        info = info or self._tool_group
         if not info:
             return
-        arrow = "▾" if info["open"] else "▸"
+        arrow = TOOL_ARROW_OPEN if info["open"] else TOOL_ARROW_CLOSED
         text = f"{arrow} ⚙ {t('tool.group', n=info['count'])}"
         if info.get("last"):
             text += " · " + t("tool.group.last", name=info["last"])
@@ -4300,10 +4418,31 @@ class HarnessGUI:
             except Exception:
                 pass
 
+    def _chat_toggle_anchor(self):
+        """展开/折叠前记住视口顶部，避免插入/删除详情时整段内容跳走。"""
+        try:
+            self.chat.mark_set("toggle_anchor", "@0,0")
+            self.chat.mark_gravity("toggle_anchor", "left")
+        except Exception:
+            pass
+
+    def _chat_toggle_restore(self):
+        try:
+            self.chat.yview("toggle_anchor")
+            self.chat.mark_unset("toggle_anchor")
+        except Exception:
+            pass
+        # 长路径/长 token 可能把 Text 横向滚动；对话是自动换行，xview 应始终归零。
+        try:
+            self.chat.xview_moveto(0.0)
+        except Exception:
+            pass
+
     def _toggle_tool_group(self, info=None):
         info = info or self._tool_group
         if not info:
             return
+        self._chat_toggle_anchor()
         info["open"] = not info["open"]
         self.chat.configure(state="normal")
         if info["open"]:
@@ -4312,12 +4451,9 @@ class HarnessGUI:
             # 收起整组：删除所有子标题和展开详情，只保留组标题。
             self._dematerialize_group(info)
         self.chat.tag_configure(info["det"], elide=not info["open"])
-        ranges = self.chat.tag_ranges(info["hdr"])
-        if ranges:
-            start = ranges[0]
-            self.chat.delete(start, f"{start}+1c")
-            self.chat.insert(start, "▾" if info["open"] else "▸",
-                             (info["hdr"], "bubble_tool", "md_tool"))
+        # 整行重写而不是只替换第一个字符，箭头/计数变化不会残留旧宽度。
+        self._refresh_tool_group(info)
+        self._chat_toggle_restore()
         self.chat.configure(state="disabled")
 
     def _append_tool_block(self, name: str, args, result: str | None = None,
@@ -4367,7 +4503,7 @@ class HarnessGUI:
         return key
 
     def _tool_header_text(self, info: dict) -> str:
-        arrow = "▾" if info["open"] else "▸"
+        arrow = TOOL_ARROW_OPEN if info["open"] else TOOL_ARROW_CLOSED
         preview = _tool_call_preview(info.get("args") or {})
         status = info.get("status")
         if status is None:
@@ -4391,10 +4527,20 @@ class HarnessGUI:
             return
         detail = _tool_detail_text(info.get("args") or {},
                                    info.get("result")) + "\n"
-        tags = (info["det"], "bubble_tool", "tool_detail")
+        # 双保险：即使某个 Tk 主题/tag 优先级把 lmargin 覆盖，也保留可见缩进。
+        detail = "\n".join(("  " + line) if line else line
+                           for line in detail.splitlines()) + "\n"
+        tags = (info["det"], "bubble_tool", "tool_detail", "tool_detail_indent")
         if info.get("group_det"):
-            tags += (info["group_det"], "tool_child")
+            # group_det 只负责随组收起/展开；不要叠加 tool_child 的 34px 缩进，
+            # 否则会覆盖 tool_detail_indent 的缩进（Tk tag 优先级问题）。
+            tags += (info["group_det"],)
         self.chat.insert(hdr_ranges[-1], detail, tags)
+        try:
+            self.chat.tag_raise("tool_detail_indent")
+            self.chat.xview_moveto(0.0)
+        except Exception:
+            pass
 
     def _update_tool_block(self, key: str, result: str):
         info = self._tool_blocks.get(key)
@@ -4429,18 +4575,16 @@ class HarnessGUI:
         info = self._tool_blocks.get(key)
         if not info:
             return
+        self._chat_toggle_anchor()
         info["open"] = not info["open"]
         self.chat.configure(state="normal")
         if info["open"]:
             self._insert_tool_detail(info)
         else:
             self._delete_tool_detail(info)
-        hdr_ranges = self.chat.tag_ranges(info["hdr"])
-        if hdr_ranges:
-            start = hdr_ranges[0]
-            self.chat.delete(start, f"{start}+1c")
-            self.chat.insert(start, "▾" if info["open"] else "▸",
-                             (info["hdr"], "bubble_tool", "md_tool"))
+        # 整行重写，避免 ▸/▾ 字宽差异让标题后面的文字左右微移。
+        self._refresh_tool_header(key)
+        self._chat_toggle_restore()
         self.chat.configure(state="disabled")
 
     def _clear_stream_bubbles(self):
