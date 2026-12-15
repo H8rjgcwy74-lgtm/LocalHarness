@@ -27,6 +27,7 @@ from harness_core import (
     ChatCancelled, strip_timeline_prefix, _binary_format,
 )
 import config_store
+import error_log
 import skill_manager
 import tts
 import file_bridge
@@ -700,6 +701,7 @@ class HarnessGUI:
                 pass
         self._setup_style()
         self._build_ui()
+        root.report_callback_exception = self._tk_exception
         # 点搜索框外取消其焦点（只注册一次）
         root.bind_all("<Button-1>", self._on_global_click, add="+")
         # 滚轮按指针位置路由：点过侧栏、焦点不在对话区时也能滚对话
@@ -707,6 +709,14 @@ class HarnessGUI:
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+
+    def _tk_exception(self, exc_type, exc, tb):
+        import traceback as _tb
+        error_log.report_error(
+            "gui", "tk_callback", exc, level="error",
+            session_id=(self.agent.active_session_id() or ""),
+            traceback_text="".join(_tb.format_exception(exc_type, exc, tb)),
+            user_visible=True)
 
     def _build_ui(self):
         """构建整套界面；语言/主题切换时销毁旧控件后调用本方法重建。"""
@@ -3119,6 +3129,10 @@ class HarnessGUI:
             res = self.agent.compress_session_context(
                 target_ratio=target_ratio, on_progress=progress)
         except Exception as e:
+            error_log.report_error(
+                "context", "compress", e, level="error",
+                session_id=(self.agent.active_session_id() or ""),
+                user_visible=True)
             res = {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:200]}"}
         self.q.put(("ctx_done", res))
 
@@ -4667,6 +4681,10 @@ class HarnessGUI:
             items = file_bridge.upload_files(self.ws, list(paths),
                                              audit=self.agent.audit, subdir=subdir)
         except Exception as e:
+            error_log.report_error(
+                "files", "upload", e, level="error",
+                session_id=(self.agent.active_session_id() or ""),
+                user_visible=True)
             self._toast(t("toast.upload_fail", e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
             return
         if not items:
@@ -5601,6 +5619,10 @@ class HarnessGUI:
         except ChatCancelled:
             self.q.put(("answer", t("chat.stopped")))
         except Exception as e:
+            error_log.report_error(
+                "chat", "run", e, level="error",
+                session_id=(self.agent.active_session_id() or ""),
+                user_visible=True)
             self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
         finally:
             self.q.put(("done", ""))
@@ -5645,6 +5667,10 @@ class HarnessGUI:
         except ChatCancelled:
             self.q.put(("answer", t("chat.stopped")))
         except Exception as e:
+            error_log.report_error(
+                "chat", "auto_turn", e, level="error",
+                session_id=(self.agent.active_session_id() or ""),
+                user_visible=True)
             self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
         finally:
             self.q.put(("done", ""))

@@ -123,6 +123,16 @@ Built on LangChain components, single process, fully local:
 - The local model uses `minicpm_compat.ChatOpenAI` (compatible with the MiniCPM XML tool-call format); the cloud model uses `langchain_openai.ChatOpenAI`
 - `config_store` reads and writes the `.env` next to the scripts: **the local model's URL/model also live in `.env`**; GUI changes take effect immediately
 
+### Tests
+
+Core regressions use the standard-library `unittest`, fully offline, in temporary workspaces, and never read the real `.env`:
+
+```bash
+.venv/bin/python test.py
+```
+
+It covers path guards, hashing/comparison, SQLite session and audit migration, search indexing, history-tool caps, context cut points, tool-detail formatting, error routing, and one Tk windowed/toggle smoke test.
+
 ### Tools
 
 | Registered when | Tools | Notes |
@@ -180,15 +190,19 @@ Every conversation automatically gets `workspace/sessions/<sid>/` (with a `works
 | `workspace/` | **Free read/write area**, the agent may create project subdirectories | read/write, mkdir, delete files |
 | `skills/` | skills (SKILL.md), bundled enhancements + community | **read-only**; bundled enhancements trusted, community untrusted |
 | `references/` | reference material | **read-only** |
-| `audit/` | audit logs `events.jsonl` / `calls.jsonl` / `warnings.log` / `session_trash/` | protected, unreadable by agent |
-| `sessions/` | multi-session message streams `index.json` + `<sid>.jsonl` | protected, unreadable by agent |
+| `harness.db` | SQLite primary store: messages and audit events (WAL); JSONL remains an export/compat snapshot | protected, unreadable by agent |
+| `audit/` | audit events `events.jsonl` (export/compat) / `warnings.log` / `session_trash/` | protected, unreadable by agent |
+| `sessions/` | session metadata `index.json` + `<sid>.jsonl` (export/compat) | protected, unreadable by agent |
+| `logs/` | `errors.jsonl` (unexpected errors + traceback), `harness.log` (rotating runtime log) | protected, unreadable by agent |
 | `memory/` | long-term memory: `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **read-only**; only the memory tools and the panel can write |
 | `workspace/sessions/<sid>/` | per-session folder (`workspace/` + `uploads/`), organization by convention | read/write (not a permission boundary) |
 | `task_runs/` | background task records | internal, invisible to the agent |
 | `cloud_cache/` | cloud call cache | internal |
 | `doc_cache/` | document parsing cache | internal |
 
-Paths are validated to stay inside the workspace after `resolve()`; `../` and symlink escapes are rejected. `audit/` and `sessions/` are not even readable by the agent (to prevent tampering and exfiltration of history as material). `mcp_logs/` (along with `mcp.json` and `.env`) sits in the user data directory, outside the workspace, and is unreadable and unwritable for the agent.
+`harness.db` is the primary store for messages and audit events (SQLite WAL); `sessions/*.jsonl` and `audit/events.jsonl` remain export/compat snapshots, and existing records are imported on first start. Unexpected errors go to `logs/errors.jsonl` (with traceback); expected degradations go to `logs/harness.log`; security/permission events stay in the audit chain only.
+
+Paths are validated to stay inside the workspace after `resolve()`; `../` and symlink escapes are rejected. `audit/`, `sessions/` and `logs/` are not even readable by the agent (to prevent tampering and exfiltration of history and internal errors). `mcp_logs/` (along with `mcp.json` and `.env`) sits in the user data directory, outside the workspace, and is unreadable and unwritable for the agent.
 
 ## Message timeline (user messages carry a timestamp)
 

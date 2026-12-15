@@ -27,6 +27,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
+import lh_db
+import error_log
+
 _LOG = logging.getLogger("harness")
 
 # 后台子任务的 run_id 通过 thread-local 自动注入审计记录：
@@ -94,9 +97,26 @@ class AuditLogger:
         (self.ws / "audit").mkdir(parents=True, exist_ok=True)
         self.path = self.ws / "audit" / filename
         self._lock = threading.RLock()
+        try:
+            error_log.install_hooks(self.ws)
+        except Exception:
+            pass
+        try:
+            self.db = lh_db.connect(self.ws)
+            lh_db.import_audit(self.db, self.path)
+        except Exception as e:
+            self.db = None
+            error_log.report_error("audit", "open_sqlite", e, level="error")
         self._seq, self._prev = self._resume()
 
     def _resume(self) -> tuple[int, str]:
+        if self.db is not None:
+            try:
+                seq, prev = lh_db.max_audit(self.db)
+                if seq > 0:
+                    return seq, prev
+            except Exception as e:
+                error_log.report_error("audit", "resume_db", e, level="error")
         if not self.path.exists():
             return 0, "0" * 64
         seq, prev = 0, "0" * 64
@@ -109,9 +129,8 @@ class AuditLogger:
                     rec = json.loads(line)
                     seq = int(rec.get("seq", seq))
                     prev = str(rec.get("hash", prev))
-        except Exception:
-            # 日志损坏不静默：留一条标记事件（如能写），后续 verify 会报错
-            pass
+        except Exception as e:
+            error_log.report_error("audit", "resume_jsonl", e, level="error")
         return seq, prev
 
     def log(self, event: str, *, session_id: str = "", actor: str = "system",
@@ -144,8 +163,17 @@ class AuditLogger:
                     f.flush()
                     os.fsync(f.fileno())
             except Exception as e:
-                # 审计写失败不能把 agent 弄崩，但要留痕到 stderr
-                print(f"[AUDIT_WRITE_FAILED] {event}: {e}", flush=True)
+                error_log.report_error("audit", "write_jsonl", e,
+                                       level="error", session_id=session_id,
+                                       extra={"event": event})
+            if self.db is not None:
+                try:
+                    lh_db.insert_audit(self.db, rec)
+                    lh_db.commit(self.db)
+                except Exception as e:
+                    error_log.report_error("audit", "write_sqlite", e,
+                                           level="error", session_id=session_id,
+                                           extra={"event": event})
             self._prev = h
             return rec
 
@@ -164,8 +192,15 @@ def get_audit(ws: Path) -> AuditLogger:
 
 
 def read_events(ws: Path, limit: int = 200) -> list[dict]:
-    """读最近 limit 条事件（从尾部读，日志大了也不慢）。"""
-    path = Path(ws).resolve() / "audit" / "events.jsonl"
+    """读最近 limit 条事件；SQLite 优先，JSONL 兼容回退。"""
+    ws = Path(ws).resolve()
+    try:
+        conn = lh_db.connect(ws)
+        if lh_db.count_audit(conn) > 0:
+            return lh_db.audit_rows(conn, limit)
+    except Exception as e:
+        error_log.report_error("audit", "read_events_db", e, level="error")
+    path = ws / "audit" / "events.jsonl"
     if not path.exists():
         return []
     out: deque[dict] = deque(maxlen=max(1, limit))
@@ -185,8 +220,32 @@ def read_events(ws: Path, limit: int = 200) -> list[dict]:
 
 
 def verify_chain(ws: Path) -> dict:
-    """校验哈希链：发现篡改 / 丢行 / 顺序错都会报出来。"""
-    path = Path(ws).resolve() / "audit" / "events.jsonl"
+    """校验哈希链：SQLite 优先，JSONL 兼容回退。"""
+    ws = Path(ws).resolve()
+    try:
+        conn = lh_db.connect(ws)
+        records = lh_db.all_audit(conn) if lh_db.count_audit(conn) > 0 else []
+        if records:
+            prev, seq, count = "0" * 64, 0, 0
+            for rec in records:
+                h = rec.pop("hash", None)
+                payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":"))
+                expect = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                if h != expect:
+                    return {"ok": False, "count": count,
+                            "error": f"seq {rec.get('seq')}: hash mismatch"}
+                if rec.get("prev_hash") != prev:
+                    return {"ok": False, "count": count,
+                            "error": f"seq {rec.get('seq')}: prev_hash mismatch"}
+                if int(rec.get("seq", -1)) != seq + 1:
+                    return {"ok": False, "count": count,
+                            "error": f"seq {rec.get('seq')}: seq mismatch"}
+                prev, seq, count = h, seq + 1, count + 1
+            return {"ok": True, "count": count, "error": ""}
+    except Exception as e:
+        error_log.report_error("audit", "verify_db", e, level="error")
+    path = ws / "audit" / "events.jsonl"
     if not path.exists():
         return {"ok": True, "count": 0, "error": "no events yet"}
     prev, seq, count = "0" * 64, 0, 0

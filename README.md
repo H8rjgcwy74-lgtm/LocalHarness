@@ -123,6 +123,16 @@
 - 本地模型走 `minicpm_compat.ChatOpenAI`（兼容 MiniCPM 系列的 XML 工具调用格式），云模型走 `langchain_openai.ChatOpenAI`
 - `config_store` 统一读写脚本同级的 `.env`：**本地模型的 URL/model 也在 .env**；GUI 修改后立即生效
 
+### 测试
+
+核心回归测试使用标准库 `unittest`，全部离线、临时 workspace、不读真实 `.env`：
+
+```bash
+.venv/bin/python test.py
+```
+
+覆盖路径禁区、哈希/文件比对、SQLite 会话与审计迁移、搜索索引、历史工具截断、上下文切点、工具详情格式化、错误分流，以及一个 Tk 窗口化/展开收起的冒烟测试。
+
 ### 工具清单
 
 | 注册条件 | 工具 | 说明 |
@@ -180,15 +190,19 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `workspace/` | **自由读写区**，agent 可自建项目子目录 | 读写 + 建目录 + 删文件 |
 | `skills/` | skill（SKILL.md），含内置增强 + 社区 | **只读**；内置增强可信、社区不可信 |
 | `references/` | 参考资料 | **只读** |
-| `audit/` | 审计日志 `events.jsonl` / `calls.jsonl` / `warnings.log` / `session_trash/` | 保护，agent 不可读 |
-| `sessions/` | 多会话消息流 `index.json` + `<sid>.jsonl` | 保护，agent 不可读 |
+| `harness.db` | SQLite 主库：消息、审计事件（WAL）；JSONL 作为导出/兼容快照 | 保护，agent 不可读 |
+| `audit/` | 审计事件 `events.jsonl`（导出/兼容） / `warnings.log` / `session_trash/` | 保护，agent 不可读 |
+| `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容） | 保护，agent 不可读 |
+| `logs/` | `errors.jsonl`（未预期错误 + traceback）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
 | `memory/` | 长期记忆：`main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **只读**；唯一写入口是记忆工具与面板 |
 | `workspace/sessions/<sid>/` | 每会话独立目录（`workspace/` + `uploads/`），组织约定 | 读写（不是权限边界） |
 | `task_runs/` | 后台任务记录 | 内部，agent 不可见 |
 | `cloud_cache/` | 云调用缓存 | 内部 |
 | `doc_cache/` | 文档解析缓存 | 内部 |
 
-路径 `resolve()` 后校验在 workspace 内；`../` 和 symlink 逃逸拒绝。`audit/` 和 `sessions/` 对 agent 连读都不开放（防篡改、防止历史被当作素材外带）。`mcp_logs/`（以及 `mcp.json`、`.env`）与用户数据目录同级，不在 workspace 内，对 agent 不可读写。
+`harness.db` 是消息与审计事件的主存储（SQLite WAL）；`sessions/*.jsonl` 与 `audit/events.jsonl` 保留为导出/兼容快照，首次启动会自动导入旧记录。普通运行错误写 `logs/errors.jsonl`（带 traceback），预期降级写 `logs/harness.log`；安全/权限事件仍只进审计链。
+
+路径 `resolve()` 后校验在 workspace 内；`../` 和 symlink 逃逸拒绝。`audit/`、`sessions/` 和 `logs/` 对 agent 连读都不开放（防篡改、防止历史与内部错误外带）。`mcp_logs/`（以及 `mcp.json`、`.env`）与用户数据目录同级，不在 workspace 内，对 agent 不可读写。
 
 ## 消息时间线（用户消息带时间戳）
 

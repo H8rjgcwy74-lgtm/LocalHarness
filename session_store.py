@@ -24,6 +24,9 @@ from typing import Any
 
 from langchain_core.messages import message_to_dict, messages_from_dict
 
+import lh_db
+import error_log
+
 
 def _now() -> str:
     return datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
@@ -144,6 +147,15 @@ class SessionStore:
         self.trash.mkdir(parents=True, exist_ok=True)
         self.audit = audit
         self._lock = threading.RLock()
+        try:
+            error_log.install_hooks(self.ws, audit)
+        except Exception:
+            pass
+        try:
+            self.db = lh_db.connect(self.ws)
+        except Exception as e:
+            self.db = None
+            error_log.report_error("session_store", "open_sqlite", e, level="error")
         # sid -> (file_signature, records, trigram_index_or_None)
         self._cache: dict[str, tuple[tuple[int, int], list[dict], dict | None]] = {}
         self._cache_limit = 6
@@ -293,6 +305,9 @@ class SessionStore:
             # 至少保留一个会话，界面不会进入空状态
             self.create_session("会话 1", activate=True, _bootstrap=True)
         self._save_index()
+        if self.db is not None:
+            lh_db.delete_messages(self.db, sid)
+            lh_db.commit(self.db)
         self._invalidate(sid)
         self._log("session.delete", sid, {
             "title": meta["title"],
@@ -335,6 +350,9 @@ class SessionStore:
         src.write_text("", encoding="utf-8")
         meta["message_count"] = 0
         meta["updated_at"] = _now()
+        if self.db is not None:
+            lh_db.delete_messages(self.db, sid)
+            lh_db.commit(self.db)
         self._save_index()
         self._invalidate(sid)
         self._log("session.clear", sid, {
@@ -351,7 +369,17 @@ class SessionStore:
         path = self.dir / f"{sid}.jsonl"
         if not path.exists():
             return []
+        self._ensure_session_import(sid, path)
         msgs: list[Any] = []
+        if self.db is not None:
+            try:
+                for _seq, data in lh_db.load_message_dicts(self.db, sid):
+                    msgs.extend(messages_from_dict([data]))
+                if msgs:
+                    return msgs
+            except Exception as e:
+                error_log.report_error("session_store", "load_messages_db", e,
+                                       level="error", session_id=sid)
         try:
             with path.open("r", encoding="utf-8") as f:
                 for line in f:
@@ -361,8 +389,9 @@ class SessionStore:
                     rec = json.loads(line)
                     if "data" in rec:
                         msgs.extend(messages_from_dict([rec["data"]]))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.report_error("session_store", "load_messages_jsonl", e,
+                                   level="warning", session_id=sid)
         return msgs
 
     def append_messages(self, messages: list[Any], sid: str | None = None) -> list[int]:
@@ -371,6 +400,7 @@ class SessionStore:
         if not sid or not messages:
             return []
         path = self.dir / f"{sid}.jsonl"
+        self._ensure_session_import(sid, path if path.exists() else None)
         old_sig = None
         try:
             st = path.stat()
@@ -396,12 +426,21 @@ class SessionStore:
                     h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
                     rec["hash"] = h
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    new_views.append(_record_view(rec))
+                    view = _record_view(rec)
+                    new_views.append(view)
+                    if self.db is not None and not lh_db.insert_message(
+                            self.db, sid, rec, view):
+                        error_log.report_error("session_store", "insert_message_db",
+                                               level="error", session_id=sid,
+                                               extra={"seq": rec.get("seq")})
                     seq, prev = seq + 1, h
                     assigned.append(seq)
                 f.flush()
         except Exception as e:
-            print(f"[SESSION_WRITE_FAILED] {sid}: {e}", flush=True)
+            error_log.report_error("session_store", "append_jsonl", e,
+                                   level="error", session_id=sid)
+        if self.db is not None:
+            lh_db.commit(self.db)
         meta = self._meta(sid)
         if meta is not None:
             meta["message_count"] = seq
@@ -513,6 +552,21 @@ class SessionStore:
                 self._cache.pop(next(iter(self._cache)), None)
             self._cache[sid] = (new_sig, records, idx)
 
+    def _ensure_session_import(self, sid: str, path: Path | None):
+        """首次访问时把旧 JSONL 导入 SQLite；之后 SQLite 是读取主源。"""
+        if self.db is None or path is None:
+            return
+        try:
+            if lh_db.count_messages(self.db, sid) == 0:
+                n = lh_db.import_messages(self.db, sid, path, _record_view)
+                if n:
+                    error_log.report_error(
+                        "session_store", "migrate_jsonl", level="info",
+                        session_id=sid, extra={"messages": n})
+        except Exception as e:
+            error_log.report_error("session_store", "migrate_jsonl", e,
+                                   level="error", session_id=sid)
+
     def _load_records_cached(self, sid: str | None) -> list[dict]:
         key = str(sid or self.index.get("active") or "")
         path = self._records_path(key)
@@ -526,6 +580,16 @@ class SessionStore:
         ent = self._cache_get(key, sig)
         if ent is not None:
             return ent[1]
+        self._ensure_session_import(key, path)
+        if self.db is not None:
+            try:
+                rows = lh_db.load_records(self.db, key)
+                if rows:
+                    self._cache_put(key, sig, rows, None)
+                    return rows
+            except Exception as e:
+                error_log.report_error("session_store", "load_records_db", e,
+                                       level="error", session_id=key)
         out: list[dict] = []
         try:
             with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -566,11 +630,24 @@ class SessionStore:
 
     def load_messages_seq(self, sid: str | None = None) -> tuple[list[Any], list[int]]:
         """同 load_messages，但同时给出每条消息的 seq（一一对应）。"""
-        path = self._records_path(sid)
+        key = str(sid or self.index.get("active") or "")
+        path = self._records_path(key)
         if path is None:
             return [], []
+        self._ensure_session_import(key, path)
         msgs: list[Any] = []
         seqs: list[int] = []
+        if self.db is not None:
+            try:
+                for seq, data in lh_db.load_message_dicts(self.db, key):
+                    got = messages_from_dict([data])
+                    msgs.extend(got)
+                    seqs.extend([int(seq)] * len(got))
+                if msgs:
+                    return msgs, seqs
+            except Exception as e:
+                error_log.report_error("session_store", "load_messages_seq_db", e,
+                                       level="error", session_id=key)
         try:
             with path.open("r", encoding="utf-8") as f:
                 for line in f:
@@ -583,8 +660,9 @@ class SessionStore:
                     got = messages_from_dict([rec["data"]])
                     msgs.extend(got)
                     seqs.extend([int(rec.get("seq", 0) or 0)] * len(got))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.report_error("session_store", "load_messages_seq_jsonl", e,
+                                   level="warning", session_id=key)
         return msgs, seqs
 
     def read_records(self, seq_from: int, seq_to: int, sid: str | None = None) -> list[dict]:

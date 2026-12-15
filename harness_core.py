@@ -54,17 +54,19 @@ from audit_log import (get_audit, install_log_capture, digest, summarize_args,
                        read_events, verify_chain)
 from session_store import SessionStore
 import config_store
+import error_log
 import vision_bridge
 import file_bridge
 
 # 分区：workspace 是 agent 的自由读写区（可自建项目子目录）
-SUBDIRS = ["workspace", "skills", "references", "audit", "cloud_cache", "doc_cache"]
+SUBDIRS = ["workspace", "skills", "references", "audit", "logs",
+          "cloud_cache", "doc_cache"]
 # memory 也在保护名单里：记忆是每次对话都注入的持久通道，agent 一旦能用 write_file
 # 直接改 data/memory/，就绕过了关键词闸门 + 确认/pending，等于长期投毒口。
 # 唯一写入口是记忆工具（save/update/forget_memory）与 GUI 面板。
-PROTECTED = ("skills", "references", "audit", "sessions", "memory")  # 对 agent 只读/保护
-# 审计与会话记录连读都不允许：既防篡改也防 agent 把历史当素材外带
-AGENT_HIDDEN = ("audit", "sessions")
+PROTECTED = ("skills", "references", "audit", "sessions", "memory", "logs")
+# 审计/会话/错误日志连读都不允许：防篡改、防历史与内部错误外带
+AGENT_HIDDEN = ("audit", "sessions", "logs")
 # 程序自身的源码/资源目录对 agent 永远只读——包括全访问模式。
 # 之前源码在 workspace 之外，全访问下 write_allowed 直接放行，agent 能改写
 # harness_core.py 自身，等于可持久后门（改权限判断、改 system prompt，下次启动生效）。
@@ -248,8 +250,9 @@ def write_allowed(ws: Path, p: Path) -> tuple[bool, str]:
 #   * .seed_skills_installed（初始化标记；篡改会触发重装覆盖用户改过的 skill）
 # 判断统一基于 resolve() 后的真实路径，符号链接绕过也拦得住。
 def _forbidden_roots(ws: Path) -> list[Path]:
-    roots = [ws / "audit", ws / "sessions", ws / ".env", ws / ".env.tmp",
-             ws / ".seed_skills_installed"]
+    roots = [ws / "audit", ws / "sessions", ws / "logs",
+             ws / "harness.db", ws / "harness.db-wal", ws / "harness.db-shm",
+             ws / ".env", ws / ".env.tmp", ws / ".seed_skills_installed"]
     # MCP 配置与日志同属禁区：agent 一旦能写 mcp.json，就能自己给自己勾工具、
     # 换 server 命令（等于自我提权 + 任意命令执行）。
     _ud = app_paths.user_dir()
@@ -1335,6 +1338,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     return {"ok": False, "error": "audit/sessions are not accessible to the agent"}
             except ValueError:
                 pass   # 全访问模式：workspace 外路径，禁区已由 safe_resolve 拦
+            if is_forbidden(ws, p):
+                return {"ok": False, "error": "forbidden path (audit/sessions/.env are off-limits)"}
             if not p.is_file():
                 return {"ok": False, "error": "not a file"}
             # 只读文本：二进制文件（图片/PDF/zip/office 等，头部含 NUL）直接拒绝，
@@ -3107,6 +3112,7 @@ class Agent:
         self.ws = Path(ws).resolve()
         self.cfg = cfg
         self.audit = get_audit(self.ws)
+        error_log.install_hooks(self.ws, self.audit)
         self.sessions = SessionStore(self.ws, audit=self.audit)
         if not self.sessions.active_id():
             self.sessions.create_session("会话 1", activate=True)
