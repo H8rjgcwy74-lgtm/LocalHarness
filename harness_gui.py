@@ -670,6 +670,8 @@ class HarnessGUI:
         self._skip_auto_once = False
         self._ui_no_session = True
         self._resize_job = None
+        self._view_sid = None          # 回合进行中只读查看的会话（None = 跟随 agent 活动会话）
+        self._unread_sids: set[str] = set()   # 在其他会话里完成回复的会话标记
         try:
             self.agent.set_wake_callback(self._on_agent_wake)
         except Exception as e:
@@ -3679,6 +3681,10 @@ class HarnessGUI:
             w.set_text(t("ctx.usage", pct=0))
             w.set_colors(fg=SIDE_TEXT)
             return
+        if self._readonly_viewing():
+            w.set_text(t("ctx.readonly_view"))
+            w.set_colors(fg=SIDE_TEXT)
+            return
         st = self.agent.context_usage()
         used = int(st.get("used", 0) or 0)
         window = int(st.get("window", 0) or 0)
@@ -3983,6 +3989,8 @@ class HarnessGUI:
             metas = sorted(self.agent.list_sessions(),
                            key=lambda s: s.get("created_at", ""))
             active = self.agent.active_session_id()
+            viewed = self._view_sid_current()
+            readonly = self._readonly_viewing()
             # 按会话名过滤（大小写不敏感）
             query = (self.search_var.get().strip().lower()
                      if hasattr(self, "search_var") else "")
@@ -3994,7 +4002,8 @@ class HarnessGUI:
             # 数据/搜索词没变就别重建 Listbox：delete+insert+selection_set 会让
             # 选中项短暂消失又重现，看起来像会话蓝底在闪
             sig = tuple((m.get("id"), m.get("title"), m.get("message_count"))
-                        for m in metas) + (active, query, self._ui_no_session)
+                        for m in metas) + (active, viewed, query, self._ui_no_session,
+                                           tuple(sorted(self._unread_sids)))
             if getattr(self, "_session_sig", None) == sig:
                 return
             self._session_sig = sig
@@ -4006,9 +4015,11 @@ class HarnessGUI:
             active_iid = None
             for m in metas:
                 title = m.get('title', t('session.default'))
+                if m["id"] in self._unread_sids and m["id"] != viewed:
+                    title = "● " + title
                 count = t('session.msg_count', n=m.get('message_count', 0))
                 tv.insert("", "end", iid=m["id"], values=(title, count))
-                if m["id"] == active:
+                if m["id"] == viewed:
                     active_iid = m["id"]
             # 无条件先清空旧选中：搜索后若当前激活会话不在结果里，旧高亮会残留。
             tv.selection_remove(tv.get_children())
@@ -4016,10 +4027,12 @@ class HarnessGUI:
                 active_iid = None
             if active_iid is not None:
                 tv.selection_set(active_iid)
-                tv.see(active_iid)   # 当前会话滚动到可见
+                tv.see(active_iid)   # 当前查看的会话滚动到可见
             title = (t("session.none") if self._ui_no_session else
                      next((m.get("title", t("session.default")) for m in metas
-                           if m["id"] == active), t("session.default")))
+                           if m["id"] == viewed), t("session.default")))
+            if readonly:
+                title += t("session.readonly_suffix")
             self.session_count.configure(text=t("session.count", n=len(metas)))
             self.header_session.configure(text=title)
         finally:
@@ -4063,6 +4076,47 @@ class HarnessGUI:
                 self._hide_stop()
             except Exception as e:
                 error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
+
+    # ---------------- 回合进行中的只读会话查看 ----------------
+    def _readonly_viewing(self) -> bool:
+        """是否正在回合进行中只读查看另一个会话（不是 agent 当前活动会话）。"""
+        vs = getattr(self, "_view_sid", None)
+        return bool(vs) and vs != (self.agent.active_session_id() or "")
+
+    def _view_sid_current(self):
+        """当前界面显示的是哪个会话：只读查看时是 _view_sid，否则跟活动会话。"""
+        if self._readonly_viewing():
+            return self._view_sid
+        return self.agent.active_session_id()
+
+    def _messages_for_view(self) -> list:
+        """对话区应渲染的消息：只读查看时从会话记录加载，绝不替换 agent.history。"""
+        if self._readonly_viewing():
+            try:
+                msgs, _seqs = self.agent.sessions.load_messages_seq(self._view_sid)
+                return list(msgs)
+            except Exception as e:
+                error_log.swallow("harness_gui._messages_for_view", e)
+                return []
+        return list(getattr(self.agent, "history", []))
+
+    def _reset_stream_state(self):
+        self._stream_tags = []
+        self._stream_tag = None
+        self._stream_pending = ""
+
+    def _return_to_live_view(self, toast: bool = False):
+        """从只读查看回到正在回复的活动会话（不切换 agent 会话）。"""
+        if not self._view_sid:
+            return
+        self._view_sid = None
+        self._unread_sids.discard(self.agent.active_session_id() or "")
+        self._reset_stream_state()
+        self._reload_chat()
+        self._refresh_sessions()
+        self._update_ctx_status()
+        if toast:
+            self._toast(t("session.view_live"))
 
     def _chat_cancel_render(self):
         """取消正在进行的窗口化渲染。"""
@@ -4110,7 +4164,8 @@ class HarnessGUI:
     def _reload_chat(self, start=None, anchor_idx=None):
         """只渲染最近一页历史；更早的内容通过顶部入口按需加载。"""
         self._chat_cancel_render()
-        msgs = list(getattr(self.agent, "history", []))
+        self._reset_stream_state()
+        msgs = self._messages_for_view()
         self._clear_chat_chips()
         self._chat_msgs = msgs
         if not msgs:
@@ -5418,14 +5473,14 @@ class HarnessGUI:
         self.root.after_idle(self._sync_session_selection)
 
     def _sync_session_selection(self):
-        """让 Treeview 选中态与实际激活会话一致（搜索过滤后可能无匹配）。"""
+        """让 Treeview 选中态与实际查看的会话一致（搜索过滤后可能无匹配）。"""
         try:
             tv = self.session_list
-            active = self.agent.active_session_id()
+            viewed = self._view_sid_current()
             tv.selection_remove(tv.get_children())
-            if active in tv.get_children():
-                tv.selection_set(active)
-                tv.see(active)
+            if viewed in tv.get_children():
+                tv.selection_set(viewed)
+                tv.see(viewed)
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._sync_session_selection", e)
 
@@ -5434,20 +5489,46 @@ class HarnessGUI:
         iid = self._tv_iid_at(event.y)
         sids = getattr(self, "session_sids", [])
         if iid and iid in sids:
+            if self.busy:
+                self._toast(t("busy"), error=True)
+                self.root.after_idle(self._sync_session_selection)
+                return
             self._session_rename(sids.index(iid))
 
     def _on_session_click(self, idx: int):
         if self._setting_sessions:
             return
-        if self._busy_guard():
-            self._refresh_sessions()
-            return
         sid = self.session_sids[idx] if idx < len(self.session_sids) else None
         if not sid:
             return
-        if not self._ui_no_session and sid == self.agent.active_session_id():
+        active = self.agent.active_session_id()
+        if self.busy:
+            # 回合进行中：不切换 agent 的活动会话（正在跑的回合绑定在 active 上），
+            # 只允许只读查看其它会话；点回 active 恢复实时视图。
+            if sid == active:
+                self._unread_sids.discard(sid)
+                if self._view_sid:
+                    self._return_to_live_view(toast=True)
+                else:
+                    self._refresh_sessions()
+            else:
+                self._view_sid = sid
+                self._unread_sids.discard(sid)
+                self._reset_stream_state()
+                self._reload_chat()
+                self._refresh_sessions()
+                self._render_audit()
+                self._update_ctx_status()
+                self._toast(t("session.readonly_view"))
+            self.root.after_idle(self._sync_session_selection)
+            return
+        self._view_sid = None
+        if not self._ui_no_session and sid == active:
+            self._unread_sids.discard(sid)
+            self._refresh_sessions()
             return
         self.agent.switch_session(sid)
+        self._unread_sids.discard(sid)
         self._ui_no_session = False
         self._set_session_controls(True)
         self._reload_chat()
@@ -6006,6 +6087,9 @@ class HarnessGUI:
         if getattr(self, "_compressing", False):
             self._toast(t("ctx.compressing"))
             return
+        if self._readonly_viewing():
+            self._toast(t("session.readonly_cannot_send"), error=True)
+            return
         if getattr(self, "media_var", None) is not None and self.media_var.get():
             self._send_media(text)
             return
@@ -6429,10 +6513,12 @@ class HarnessGUI:
                 if kind == "log":
                     pass
                 elif kind == "stream":
-                    self._stream_append(str(payload or ""))
+                    if not self._readonly_viewing():
+                        self._stream_append(str(payload or ""))
                 elif kind == "tool_call":
-                    name, args, call_id = payload
-                    self._append_tool_block(str(name), args, call_id=str(call_id or ""))
+                    if not self._readonly_viewing():
+                        name, args, call_id = payload
+                        self._append_tool_block(str(name), args, call_id=str(call_id or ""))
                 elif kind == "ctx_progress":
                     i, n = payload
                     try:
@@ -6470,23 +6556,31 @@ class HarnessGUI:
                         self._skip_auto_once = True
                         self._start_auto_turn()
                 elif kind == "tool_result":
-                    name, content, call_id = payload
-                    key = str(call_id or "")
-                    if key and key in self._tool_blocks:
-                        self._update_tool_block(key, content)
-                    else:
-                        self._append_tool_block(str(name or "tool"), {}, content,
-                                                call_id=key, live=False)
+                    if not self._readonly_viewing():
+                        name, content, call_id = payload
+                        key = str(call_id or "")
+                        if key and key in self._tool_blocks:
+                            self._update_tool_block(key, content)
+                        else:
+                            self._append_tool_block(str(name or "tool"), {}, content,
+                                                    call_id=key, live=False)
                 elif kind == "answer":
-                    self._clear_stream_bubbles()
-                    self._append_chat_msg("agent", payload)
-                    try:
-                        vals = config_store.read_values(self.env_path)
-                        if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
-                                and not payload.startswith(t("media.done"))):
-                            self._speak_async(payload)
-                    except Exception as e:
-                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
+                    if self._readonly_viewing():
+                        # 正在只读看别的会话：回复已落盘到原会话，不写入当前视图
+                        try:
+                            self._unread_sids.add(self.agent.active_session_id() or "")
+                        except Exception as e:
+                            error_log.swallow("harness_gui._poll.answer", e)
+                    else:
+                        self._clear_stream_bubbles()
+                        self._append_chat_msg("agent", payload)
+                        try:
+                            vals = config_store.read_values(self.env_path)
+                            if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
+                                    and not payload.startswith(t("media.done"))):
+                                self._speak_async(payload)
+                        except Exception as e:
+                            error_log.swallow("harness_gui.HarnessGUI._poll", e)
                 elif kind == "tts_state":
                     state, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
@@ -6558,8 +6652,8 @@ class HarnessGUI:
                     self._refresh_backends(silent=True)
                 elif kind == "media_done":
                     info = payload or {}
-                    active = self.agent.sessions.active_id() or ""
-                    if (info.get("session") or "") in ("", active):
+                    viewed = self._view_sid_current() or ""
+                    if (info.get("session") or "") in ("", viewed):
                         role = "agent" if info.get("ok") else t("media.notice_role")
                         self._append_chat_msg(role, info.get("text", ""))
                     else:
@@ -6568,9 +6662,13 @@ class HarnessGUI:
                         self._refresh_tasks()
                 elif kind == "confirm_exec":
                     ck, cdetail, cev = payload
+                    if self._readonly_viewing():
+                        self._return_to_live_view()
                     self._show_exec_confirm(ck, cdetail, cev)
                 elif kind == "choice":
                     cq, copts, cev = payload
+                    if self._readonly_viewing():
+                        self._return_to_live_view()
                     self._show_choice(cq, copts, cev)
                 elif kind == "wake":
                     # 后台任务完成：空闲就立刻汇总；忙就记下来，本轮结束时再起
@@ -6579,10 +6677,39 @@ class HarnessGUI:
                     else:
                         self._start_auto_turn()
                 elif kind == "done":
+                    was_readonly = self._readonly_viewing()
+                    view_sid = self._view_sid if was_readonly else None
+                    active_sid = self.agent.active_session_id() or ""
                     self.busy = False
                     self.send_btn.set_enabled(True)
                     self._hide_stop()
                     self._clear_stream_bubbles()
+                    if was_readonly and view_sid:
+                        # 回复期间在只读看别的会话：结束后把当前查看的会话设为活动会话，
+                        # 原会话标记未读；之后点回去即可看到完整回复（记录已落盘）。
+                        try:
+                            old_title = next(
+                                (m.get("title", "") for m in self.agent.list_sessions()
+                                 if m.get("id") == active_sid), "")
+                            if active_sid:
+                                self._unread_sids.add(active_sid)
+                            if self.agent.sessions.known(view_sid):
+                                self.agent.switch_session(view_sid)
+                                self._view_sid = None
+                                self._ui_no_session = False
+                                self._set_session_controls(True)
+                                self._reload_chat()
+                            else:
+                                self._view_sid = None
+                                self._reload_chat()
+                            self._toast(t("session.reply_done_other",
+                                          t=old_title or t("session.default")))
+                        except Exception as e:
+                            error_log.swallow("harness_gui._poll.done", e)
+                            self._view_sid = None
+                    else:
+                        self._view_sid = None
+                        self._unread_sids.discard(active_sid)
                     self._refresh_sessions()
                     self._render_audit()
                     self._update_ctx_status()
