@@ -3017,6 +3017,11 @@ class HarnessGUI:
                                       "ok": bool(res.get("ok"))})
                         except Exception as e:
                             error_log.swallow("harness_gui.HarnessGUI._refresh_backends._run", e)
+                        if res.get("ok"):
+                            self.q.put(("backend", {
+                                "action": "wake", "reason": "panel_retry",
+                                "ok": True, "early": False, "freed": False,
+                                "error": ""}))
                 except Exception as e:
                     error_log.swallow("harness_gui._refresh_backends", e)
             except Exception as e:
@@ -6134,6 +6139,8 @@ class HarnessGUI:
         note = t("media.submitted", id=rec.get("id", ""))
         self._append_chat_msg(t("media.notice_role"), note)
         self._toast(note)
+        if rec.get("sleep_skipped"):
+            self._toast(t("media.sleep_skipped"))
         if getattr(self, "_current_tab_key", "") == "tasks":
             self._refresh_tasks()
 
@@ -6238,6 +6245,13 @@ class HarnessGUI:
         runner = getattr(self.agent, "runner", None)
         if runner is None or not runner.has_inbox():
             return
+        # 本地模型正为媒体任务休眠：先延后汇总，等媒体收尾唤醒后再补跑
+        try:
+            if getattr(self.agent, "is_llm_sleeping", lambda: False)():
+                self._wake_pending = True
+                return
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._start_auto_turn", e)
         if self._skip_auto_once:
             self._skip_auto_once = False
         elif self._maybe_auto_compress():
@@ -6518,7 +6532,10 @@ class HarnessGUI:
                 elif kind == "backend":
                     info = payload or {}
                     if info.get("action") == "wake":
-                        if info.get("ok"):
+                        early = bool(info.get("early"))
+                        if early:
+                            self._toast(t("backend.wake.early"))
+                        elif info.get("ok"):
                             self._toast(t("backend.wake.ok"))
                         else:
                             e = str(info.get("error") or "")
@@ -6527,6 +6544,17 @@ class HarnessGUI:
                             else:
                                 self._toast(t("backend.wake.fail", e=e[:120]),
                                             error=True)
+                        # 唤醒完成：若收件箱有被延后的后台结果，补跑自动汇总
+                        if early or info.get("ok"):
+                            try:
+                                runner = getattr(self.agent, "runner", None)
+                                if runner is not None and runner.has_inbox():
+                                    if self.busy:
+                                        self._wake_pending = True
+                                    else:
+                                        self._start_auto_turn()
+                            except Exception as e:
+                                error_log.swallow("harness_gui._poll.backend", e)
                     self._refresh_backends(silent=True)
                 elif kind == "media_done":
                     info = payload or {}

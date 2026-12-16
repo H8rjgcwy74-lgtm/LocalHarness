@@ -1071,6 +1071,186 @@ class SourceHygieneTests(unittest.TestCase):
         self.assertEqual(bad, [], f"silent except-pass found: {bad[:10]}")
 
 
+class MediaSleepTests(Base):
+    """MEDIA_SLEEP_LLM 守卫：只在空闲时休眠、不重复卸载、休眠期延后汇总/手动对话早退。"""
+
+    def _agent_with_fakes(self):
+        import backends
+        orig = (backends.sleep_llm, backends.wake_llm, backends.free_comfy)
+        calls = {"sleep": 0, "wake": 0, "free": 0}
+        events = {"wake": threading.Event()}
+
+        def fake_sleep(ws, vals, reason="media", run_id=""):
+            calls["sleep"] += 1
+            return {"ok": True, "cmd": ["fake-unload"], "output": ""}
+
+        def fake_wake(ws, vals):
+            calls["wake"] += 1
+            events["wake"].set()
+            return {"ok": True, "cmd": [], "output": ""}
+
+        def fake_free(vals):
+            calls["free"] += 1
+            return {"ok": True}
+
+        backends.sleep_llm = fake_sleep
+        backends.wake_llm = fake_wake
+        backends.free_comfy = fake_free
+
+        def restore():
+            backends.sleep_llm, backends.wake_llm, backends.free_comfy = orig
+
+        self.addCleanup(restore)
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        return ag, calls, events
+
+    @staticmethod
+    def _blocking_media(ag):
+        gates: dict[str, threading.Event] = {}
+
+        def gate_for(p: str) -> threading.Event:
+            ev = gates.get(p)
+            if ev is None:
+                ev = gates[p] = threading.Event()
+            return ev
+
+        def ex(prompt, rid, ev, payload):
+            gate_for(prompt).wait(5)
+            return "MEDIA_EXC|boom"
+
+        ag.runner.set_media_executor(ex)
+        return gate_for
+
+    def test_sleep_skipped_when_turn_active(self):
+        ag, calls, _ = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        ag._turn_active = 1
+        try:
+            rec = ag.submit_media("p1", sleep=True)
+        finally:
+            ag._turn_active = 0
+        self.assertFalse(rec["slept"])
+        self.assertEqual(rec["sleep_skipped"], "turn_active")
+        self.assertEqual(calls["sleep"], 0)
+        self.assertFalse(ag.is_llm_sleeping())
+        gate_for("p1").set()
+        ag.runner.shutdown_now(0.5)
+
+    def test_sleep_skipped_with_background_tasks_and_pending_results(self):
+        ag, calls, _ = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        bg_gate = threading.Event()
+        bg_started = threading.Event()
+
+        def bg(p, rid, ev):
+            bg_started.set()
+            bg_gate.wait(5)
+            return "bg done"
+
+        ag.runner.set_executor(bg)
+        sid = ag.sessions.active_id()
+        ag.runner.submit("bg", session_id=sid)
+        self.assertTrue(bg_started.wait(2))
+        rec = ag.submit_media("m1", sleep=True)
+        self.assertFalse(rec["slept"])
+        self.assertEqual(rec["sleep_skipped"], "background_tasks")
+        self.assertEqual(calls["sleep"], 0)
+        # 后台任务完成 → 结果进收件箱待汇总：此时也不得休眠
+        bg_gate.set()
+        deadline = time.time() + 3
+        while time.time() < deadline and not ag.runner.has_inbox():
+            time.sleep(0.02)
+        self.assertTrue(ag.runner.has_inbox())
+        rec2 = ag.submit_media("m2", sleep=True)
+        self.assertFalse(rec2["slept"])
+        self.assertEqual(rec2["sleep_skipped"], "pending_results")
+        self.assertEqual(calls["sleep"], 0)
+        gate_for("m1").set()
+        gate_for("m2").set()
+        ag.runner.shutdown_now(0.5)
+
+    def test_idle_sleep_unloads_once_and_wakes_after_all_media(self):
+        ag, calls, events = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        r1 = ag.submit_media("a", sleep=True)
+        self.assertTrue(r1["slept"])
+        self.assertEqual(r1["sleep_skipped"], "")
+        self.assertEqual(calls["sleep"], 1)
+        self.assertTrue(ag.is_llm_sleeping())
+        self.assertEqual(ag._media_sleep_depth, 1)
+        # 已休眠时再提交：不重复执行卸载，只增加计数
+        r2 = ag.submit_media("b", sleep=True)
+        self.assertTrue(r2["slept"])
+        self.assertEqual(calls["sleep"], 1)
+        self.assertEqual(ag._media_sleep_depth, 2)
+        gate_for("a").set()
+        deadline = time.time() + 3
+        while time.time() < deadline and ag._media_sleep_depth != 1:
+            time.sleep(0.02)
+        self.assertEqual(ag._media_sleep_depth, 1)
+        self.assertEqual(calls["wake"], 0)
+        self.assertEqual(calls["free"], 0)
+        gate_for("b").set()
+        self.assertTrue(events["wake"].wait(3))
+        deadline = time.time() + 2
+        while time.time() < deadline and ag._media_sleep_depth != 0:
+            time.sleep(0.02)
+        self.assertEqual(ag._media_sleep_depth, 0)
+        self.assertFalse(ag.is_llm_sleeping())
+        self.assertGreaterEqual(calls["free"], 1)
+        self.assertEqual(calls["wake"], 1)
+        ag.runner.shutdown_now(0.5)
+
+    def test_resume_from_inbox_deferred_while_sleeping(self):
+        ag, calls, events = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        r = ag.submit_media("mm", sleep=True)
+        self.assertTrue(r["slept"])
+        sid = ag.sessions.active_id()
+        ag.runner.set_executor(lambda p, rid, ev: "result text")
+        ag.runner.submit("bg", session_id=sid)
+        deadline = time.time() + 3
+        while time.time() < deadline and not ag.runner.has_inbox():
+            time.sleep(0.02)
+        self.assertTrue(ag.runner.has_inbox())
+        self.assertEqual(ag.resume_from_inbox(), "")
+        self.assertTrue(ag.runner.has_inbox())        # 未被 drain，结果没丢
+        gate_for("mm").set()
+        self.assertTrue(events["wake"].wait(3))
+        self.assertFalse(ag.is_llm_sleeping())
+        self.assertTrue(ag.runner.has_inbox())
+        ag.runner.shutdown_now(0.5)
+
+    def test_chat_early_wake_clears_sleep_and_skips_second_wake(self):
+        import backends
+        ag, calls, events = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        r = ag.submit_media("x", sleep=True)
+        self.assertTrue(ag.is_llm_sleeping())
+        backends.state_path(self.ws).write_text('{"reason":"media"}', encoding="utf-8")
+        ag._chat_impl = lambda *a, **k: "ok"          # 不真的调模型
+        events["wake"].clear()
+        self.assertEqual(ag.chat("hi"), "ok")
+        self.assertEqual(calls["wake"], 1)            # 早退只唤醒一次
+        self.assertFalse(ag.is_llm_sleeping())
+        self.assertEqual(ag._media_sleep_depth, 0)
+        self.assertEqual(ag._sleep_runs, set())
+        self.assertFalse(backends.state_path(self.ws).exists())
+        self.assertEqual(calls["free"], 0)            # 不打断 ComfyUI
+        # 媒体任务随后结束，不应再次唤醒
+        gate_for("x").set()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            st = (ag.runner.detail(r["id"]) or {}).get("status")
+            if st in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        time.sleep(0.2)
+        self.assertEqual(calls["wake"], 1)
+        self.assertEqual(calls["free"], 0)
+        ag.runner.shutdown_now(0.5)
+
+
 class GuiSmokeTests(unittest.TestCase):
     def test_windowed_chat_and_toggle_geometry(self):
         if _SKIP_GUI:

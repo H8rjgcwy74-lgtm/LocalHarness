@@ -481,7 +481,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 - **语音默认不需要后台进程**：`say` / `speech` 引擎按次调用系统/CLI 合成，这一行显示「按次合成」和当前声音/模型，没有启停按钮；只有 `TTS_ENGINE=openai`（自建兼容服务）才显示运行状态，并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
 - ComfyUI 目录默认自动探测 `~/ComfyUI`，可用 `BACKEND_COMFY_ROOT` 指定；默认启动命令是该目录的 `venv/bin/python main.py --listen <host> --port <port>`。
 - 模型服务默认用 `lms server start/stop`；没装 LM Studio CLI 时这一行只显示状态、不能启停。
-- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：提交媒体任务前先 `lms unload --all`，任务结束、失败或取消后自动唤醒（先 `/free` 放掉 ComfyUI 的模型，再唤醒）。唤醒失败（例如模型服务没起）会保留休眠状态并在面板刷新发现服务已启动时补唤醒；卸载与唤醒都写审计，应用重启时也会补一次唤醒。探测与模型扫描带短 TTL 缓存，刷新不会反复扫描目录或起 CLI 子进程；停止前核对 PID 对应的进程命令行，避免 PID 复用误杀。
+- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：仅在**真正空闲**时先 `lms unload --all`——当前无进行中的对话/汇总回合、无运行中的后台子代理/命令、收件箱无待汇总结果；否则本次媒体任务跳过卸载并在界面提示。已经休眠时再提交媒体任务不会重复卸载，全部休眠过的媒体任务结束、失败或取消后才唤醒一次（先 `/free` 放掉 ComfyUI 的模型，再唤醒）。休眠期间后台结果的自动汇总会延后到唤醒后再跑；你主动发消息会立即结束休眠（模型按需重载，不打断正在生成的 ComfyUI）并提示。唤醒失败（例如模型服务没起）会保留休眠状态并在面板刷新发现服务已启动时补唤醒；卸载与唤醒都写审计，应用重启时也会补一次唤醒。探测与模型扫描带短 TTL 缓存，刷新不会反复扫描目录或起 CLI 子进程；停止前核对 PID 对应的进程命令行，避免 PID 复用误杀。
 - **允许 agent 启停后端**（`HARNESS_ALLOW_BACKEND=1`）：注册 `backend_control`，每条都要你在弹窗里确认；agent 永远不能启停它自己正在用的模型。`backend_status` 只读，默认就有。
 - 可选覆盖（空格分隔的 argv）：`BACKEND_COMFY_START` / `BACKEND_COMFY_STOP` / `BACKEND_LLM_START` / `BACKEND_LLM_STOP` / `BACKEND_LLM_UNLOAD_CMD` / `BACKEND_LLM_WAKE_CMD`。
 

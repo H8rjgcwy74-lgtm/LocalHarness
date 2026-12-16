@@ -410,7 +410,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 - 外部启动且未配置停止命令的进程只能看不能停；状态靠探活，「进程活着」与「模型已加载」分开显示。
 - **语音默认不需要后台进程**：`say` / `speech` 按次合成，这一行显示「按次合成」与当前声音/模型；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
 - ComfyUI 目录默认自动探测 `~/ComfyUI`，可用 `BACKEND_COMFY_ROOT` 指定；模型服务默认用 `lms server start/stop`。探测与模型扫描带短 TTL 缓存。
-- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：提交前 `lms unload --all`，任务结束/失败/取消后自动唤醒（先 `/free` 释放 ComfyUI）；唤醒失败保留状态，服务启动后补唤醒。
+- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：仅在空闲时（无进行中的对话/汇总回合、无运行中的后台子任务、无待汇总结果）提交前 `lms unload --all`，忙时跳过并提示；已休眠后再提交不重复卸载，全部结束/失败/取消后才唤醒一次（先 `/free` 释放 ComfyUI）。休眠期间后台结果汇总延后到唤醒后；主动发消息会立即结束休眠并按需重载模型（不打断 ComfyUI）；唤醒失败保留状态，服务启动后补唤醒。
 - **允许 agent 启停后端**（`HARNESS_ALLOW_BACKEND=1`）：注册 `backend_control`，每条需确认；agent 不能启停自己正在用的模型。`backend_status` 只读常驻。
 - 可选覆盖（空格分隔 argv）：`BACKEND_COMFY_START` / `BACKEND_COMFY_STOP` / `BACKEND_LLM_START` / `BACKEND_LLM_STOP` / `BACKEND_LLM_UNLOAD_CMD` / `BACKEND_LLM_WAKE_CMD`。
 

@@ -3204,6 +3204,9 @@ class Agent:
         # 媒体任务期间休眠本地模型：提交前卸载，全部媒体任务结束后唤醒
         self._media_sleep_depth = 0
         self._sleep_runs: set[str] = set()
+        self._sleep_lock = threading.RLock()
+        self._wake_in_progress = 0     # 正在收尾唤醒（期间不发起新的休眠）
+        self._turn_active = 0          # 进行中的对话/汇总回合计数（期间禁止休眠）
         self._backend_cb: Callable[[dict], None] | None = None
         self._confirm_fn = confirm_fn
         self._ask_fn = ask_fn
@@ -4000,14 +4003,84 @@ class Agent:
         return text
 
     # ---------- 媒体生成（后台任务，kind=media） ----------
+    def is_llm_sleeping(self) -> bool:
+        """是否处于「为媒体任务主动休眠本地模型」状态。"""
+        with self._sleep_lock:
+            return self._media_sleep_depth > 0
+
+    def _llm_idle_for_sleep(self) -> tuple[bool, str]:
+        """媒体休眠前检查：只在真正空闲时卸载本地模型。
+
+        有进行中的对话/汇总回合、后台子代理/命令在跑、或收件箱里有待注入的结果时，
+        卸载会打断正在进行的推理或马上被迫重新加载，因此跳过休眠。
+        """
+        if self._turn_active > 0:
+            return False, "turn_active"
+        with self._sleep_lock:
+            if self._wake_in_progress > 0:
+                return False, "waking"
+        try:
+            if self.runner.running_count() > 0:
+                return False, "background_tasks"
+            if self.runner.has_inbox():
+                return False, "pending_results"
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._llm_idle_for_sleep", e)
+            return False, "runner_busy"
+        return True, ""
+
+    def _end_media_sleep_early(self, reason: str) -> bool:
+        """用户主动发起对话时提前结束休眠（模型按需重新加载；不动正在生成的 ComfyUI）。"""
+        with self._sleep_lock:
+            if self._media_sleep_depth <= 0 and not self._sleep_runs:
+                return False
+            self._sleep_runs.clear()
+            self._media_sleep_depth = 0
+        ok = True
+        try:
+            import backends as _backends
+            res = _backends.wake_llm(self.ws, config_store.read_values())
+            ok = bool(res.get("ok"))
+            # 早退休眠：无论服务状态如何都清掉休眠状态文件（不再等媒体结束唤醒）
+            try:
+                _backends.state_path(self.ws).unlink()
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._end_media_sleep_early", e)
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._end_media_sleep_early", e)
+        if self.audit is not None:
+            try:
+                self.audit.log("backend.wake", actor="user",
+                               data={"reason": reason, "ok": ok, "early": True})
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._end_media_sleep_early", e)
+        if self._on_log_fn:
+            try:
+                self._on_log_fn(f"[backend] media sleep ended early ({reason})\n")
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._end_media_sleep_early", e)
+        cb = self._backend_cb
+        if cb is not None:
+            try:
+                cb({"action": "wake", "reason": reason, "ok": ok, "early": True,
+                    "freed": False, "error": "" if ok else "wake_not_confirmed"})
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._end_media_sleep_early", e)
+        return True
+
     def submit_media(self, prompt: str, *, kind: str = "image", steps: int = 0,
                      seed: int | None = None, image: str = "",
                      timeout: int | None = None, sleep: bool | None = None) -> dict:
         """GUI「直接生成媒体」入口：提交一个 media 后台任务，立即返回（任务页可取消）。
 
-        sleep=True（或设置里 MEDIA_SLEEP_LLM=1 且未显式关闭）时：先卸载本地模型，
+        sleep=True（或设置里 MEDIA_SLEEP_LLM=1 且未显式关闭）时：在**空闲**前提下
+        （无进行中的对话回合、无运行中的后台子任务、无待汇总结果）先卸载本地模型，
         再提交任务，避免 ComfyUI 加载模型和 20 GB 级的 LLM 撞车；任务结束/失败/取消
-        后由 _finish_media 唤醒（全部媒体任务清空才唤醒一次）。
+        后由 _finish_media 唤醒（全部休眠过的媒体任务清空才唤醒一次）。
+        忙时跳过休眠并在返回副本里给出 sleep_skipped 原因；已经处于休眠态时
+        再提交媒体任务不会重复执行卸载。
         """
         import backends as _backends
         try:
@@ -4021,41 +4094,81 @@ class Agent:
         want_sleep = config_store.enabled(vals, "MEDIA_SLEEP_LLM") \
             if sleep is None else bool(sleep)
         slept = False
+        sleep_skipped = ""
+        did_unload = False
         if want_sleep:
-            res = _backends.sleep_llm(self.ws, vals, reason="media")
-            slept = bool(res.get("ok"))
-            if self.audit is not None:
-                try:
-                    self.audit.log("backend.sleep", actor="user",
-                                   data={"reason": "media", "ok": slept,
-                                         "cmd": res.get("cmd") or []})
-                except Exception as e:
-                    error_log.swallow("harness_core.Agent.submit_media", e)
-            if self._on_log_fn:
-                try:
-                    self._on_log_fn(
-                        f"[backend] sleep llm: ok={slept}"
-                        + ("" if slept else f" ({res.get('error', '')})") + "\n")
-                except Exception as e:
-                    error_log.swallow("harness_core.Agent.submit_media", e)
+            with self._sleep_lock:
+                already_sleeping = self._media_sleep_depth > 0
+            if already_sleeping:
+                slept = True
+                if self.audit is not None:
+                    try:
+                        self.audit.log("backend.sleep", actor="user",
+                                       data={"reason": "media", "ok": True,
+                                             "skipped": True,
+                                             "skip_reason": "already_sleeping"})
+                    except Exception as e:
+                        error_log.swallow("harness_core.Agent.submit_media", e)
+            else:
+                idle_ok, why = self._llm_idle_for_sleep()
+                if not idle_ok:
+                    sleep_skipped = why
+                    if self.audit is not None:
+                        try:
+                            self.audit.log("backend.sleep", actor="user",
+                                           data={"reason": "media", "ok": False,
+                                                 "skipped": True,
+                                                 "skip_reason": why})
+                        except Exception as e:
+                            error_log.swallow("harness_core.Agent.submit_media", e)
+                    if self._on_log_fn:
+                        try:
+                            self._on_log_fn(
+                                f"[backend] sleep llm skipped ({why})\n")
+                        except Exception as e:
+                            error_log.swallow("harness_core.Agent.submit_media", e)
+                else:
+                    res = _backends.sleep_llm(self.ws, vals, reason="media")
+                    slept = bool(res.get("ok"))
+                    did_unload = slept
+                    if self.audit is not None:
+                        try:
+                            self.audit.log("backend.sleep", actor="user",
+                                           data={"reason": "media", "ok": slept,
+                                                 "skipped": False,
+                                                 "cmd": res.get("cmd") or []})
+                        except Exception as e:
+                            error_log.swallow("harness_core.Agent.submit_media", e)
+                    if self._on_log_fn:
+                        try:
+                            self._on_log_fn(
+                                f"[backend] sleep llm: ok={slept}"
+                                + ("" if slept else f" ({res.get('error', '')})")
+                                + "\n")
+                        except Exception as e:
+                            error_log.swallow("harness_core.Agent.submit_media", e)
         try:
             rec = self.runner.submit(prompt, kind="media",
                                      session_id=self.sessions.active_id() or "",
                                      payload=payload)
         except Exception:
-            if slept:
+            if did_unload:
                 self._wake_after_media("submit_failed")
             raise
         rid = str(rec.get("id") or "")
         if not rid or rec.get("error"):
             # 提交失败（例如正在退出）：别把休眠计数挂空
-            if slept:
+            if did_unload:
                 self._wake_after_media("submit_failed")
             raise RuntimeError(str(rec.get("error") or "media task submit failed"))
         if slept:
-            self._sleep_runs.add(rid)
-            self._media_sleep_depth += 1
-        return rec
+            with self._sleep_lock:
+                self._sleep_runs.add(rid)
+                self._media_sleep_depth += 1
+        out = dict(rec)
+        out["slept"] = bool(slept)
+        out["sleep_skipped"] = sleep_skipped
+        return out
 
     def _run_media(self, prompt: str, run_id: str, cancel_event, payload: dict) -> str:
         """media 任务执行体（TaskRunner 线程）：直接调媒体后端，不经过语言模型。
@@ -4167,11 +4280,15 @@ class Agent:
         finally:
             # 休眠过的任务收尾：全部清空后唤醒模型（成功 / 失败 / 取消都算）。
             # 放在 finally：即使收尾中途出错，也不能让本地模型永远歇着。
-            if rid and rid in self._sleep_runs:
-                self._sleep_runs.discard(rid)
-                self._media_sleep_depth = max(0, self._media_sleep_depth - 1)
-                if self._media_sleep_depth == 0:
-                    self._wake_after_media(f"media_{status or 'done'}")
+            wake_now = False
+            if rid:
+                with self._sleep_lock:
+                    if rid in self._sleep_runs:
+                        self._sleep_runs.discard(rid)
+                        self._media_sleep_depth = max(0, self._media_sleep_depth - 1)
+                        wake_now = self._media_sleep_depth == 0
+            if wake_now:
+                self._wake_after_media(f"media_{status or 'done'}")
 
     def _wake_after_media(self, reason: str = "media") -> None:
         """媒体任务全部收尾：先释放 ComfyUI 内存，再唤醒本地模型（后台线程）。"""
@@ -4182,30 +4299,41 @@ class Agent:
                 vals = config_store.read_values()
             except Exception:
                 vals = {}
-            freed = _backends.free_comfy(vals)
-            res = _backends.wake_llm(self.ws, vals)
-            if self.audit is not None:
-                try:
-                    self.audit.log("backend.wake", actor="system",
-                                   data={"reason": reason, "ok": bool(res.get("ok")),
-                                         "freed": bool(freed.get("ok"))})
-                except Exception as e:
-                    error_log.swallow("harness_core.Agent._wake_after_media._run", e)
-            if self._on_log_fn:
-                try:
-                    self._on_log_fn(f"[backend] wake llm: ok={res.get('ok')} "
-                                    f"free_comfy={freed.get('ok')}\n")
-                except Exception as e:
-                    error_log.swallow("harness_core.Agent._wake_after_media._run", e)
-            cb = self._backend_cb
-            if cb is not None:
-                try:
-                    cb({"action": "wake", "reason": reason,
-                        "ok": bool(res.get("ok")),
-                        "error": str(res.get("error") or ""),
-                        "freed": bool(freed.get("ok"))})
-                except Exception as e:
-                    error_log.swallow("harness_core.Agent._wake_after_media._run", e)
+            # 收尾期间若又有新的媒体任务进入休眠态，不要把它刚卸载的模型唤醒
+            with self._sleep_lock:
+                if self._media_sleep_depth > 0:
+                    return
+                self._wake_in_progress += 1
+            try:
+                freed = _backends.free_comfy(vals)
+                if self.is_llm_sleeping():
+                    return
+                res = _backends.wake_llm(self.ws, vals)
+                if self.audit is not None:
+                    try:
+                        self.audit.log("backend.wake", actor="system",
+                                       data={"reason": reason, "ok": bool(res.get("ok")),
+                                             "freed": bool(freed.get("ok"))})
+                    except Exception as e:
+                        error_log.swallow("harness_core.Agent._wake_after_media._run", e)
+                if self._on_log_fn:
+                    try:
+                        self._on_log_fn(f"[backend] wake llm: ok={res.get('ok')} "
+                                        f"free_comfy={freed.get('ok')}\n")
+                    except Exception as e:
+                        error_log.swallow("harness_core.Agent._wake_after_media._run", e)
+                cb = self._backend_cb
+                if cb is not None:
+                    try:
+                        cb({"action": "wake", "reason": reason,
+                            "ok": bool(res.get("ok")),
+                            "error": str(res.get("error") or ""),
+                            "freed": bool(freed.get("ok"))})
+                    except Exception as e:
+                        error_log.swallow("harness_core.Agent._wake_after_media._run", e)
+            finally:
+                with self._sleep_lock:
+                    self._wake_in_progress = max(0, self._wake_in_progress - 1)
 
         threading.Thread(target=_run, daemon=True, name="backend-wake").start()
 
@@ -4642,6 +4770,10 @@ class Agent:
         runner = getattr(self, "runner", None)
         if runner is None or not runner.has_inbox():
             return ""
+        # 本地模型正为媒体任务休眠：延后汇总（结果留在收件箱/落盘，唤醒后再跑），
+        # 不在这里把模型重新拉起来抢内存。
+        if self.is_llm_sleeping():
+            return ""
 
         def emit(s: str):
             for fn in (self._on_log, on_progress):
@@ -4669,9 +4801,13 @@ class Agent:
         media_before = file_bridge.snapshot_media(self.ws)
         before = len(self.history)
         self._cancel_event.clear()
-        answer = self._run_rounds(sid, before, media_before, emit,
-                                  on_token=on_token, on_tool=on_tool,
-                                  on_tool_result=on_tool_result)
+        self._turn_active += 1
+        try:
+            answer = self._run_rounds(sid, before, media_before, emit,
+                                      on_token=on_token, on_tool=on_tool,
+                                      on_tool_result=on_tool_result)
+        finally:
+            self._turn_active = max(0, self._turn_active - 1)
         if answer:
             self.audit.log("message.assistant", session_id=sid, actor="agent",
                            data={**digest(answer), "auto": True})
@@ -4682,6 +4818,23 @@ class Agent:
              on_token: Callable[[str], None] | None = None,
              on_tool: Callable[[str, Any, str], None] | None = None,
              on_tool_result: Callable[[str, str, str], None] | None = None) -> str:
+        """对话入口：若本地模型正为媒体任务休眠，先提前结束休眠（按需重新加载，
+        不打断 ComfyUI）；整个回合计入 _turn_active，期间媒体任务不会触发休眠。"""
+        if self.is_llm_sleeping():
+            self._end_media_sleep_early("user_chat")
+        self._turn_active += 1
+        try:
+            return self._chat_impl(user_text, on_progress=on_progress, images=images,
+                                   on_token=on_token, on_tool=on_tool,
+                                   on_tool_result=on_tool_result)
+        finally:
+            self._turn_active = max(0, self._turn_active - 1)
+
+    def _chat_impl(self, user_text: str, on_progress: Callable[[str], None] | None = None,
+                   images: list[Path] | None = None,
+                   on_token: Callable[[str], None] | None = None,
+                   on_tool: Callable[[str, Any, str], None] | None = None,
+                   on_tool_result: Callable[[str, str, str], None] | None = None) -> str:
         def emit(s: str):
             for fn in (self._on_log, on_progress):
                 if fn:
