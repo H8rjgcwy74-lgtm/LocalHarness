@@ -128,9 +128,20 @@ class AuditTests(Base):
     def test_audit_import_from_jsonl(self):
         a = get_audit(self.ws)
         a.log("old.one")
-        (self.ws / "harness.db").unlink()
+        # Windows 上必须先关闭所有指向 harness.db 的连接才能删文件
+        for db in (getattr(a, "db", None), getattr(self.store, "db", None)):
+            if db is not None:
+                try:
+                    db.close()
+                except Exception as e:
+                    error_log.swallow("test.audit.close", e)
+        self.store.db = None
         import audit_log
         audit_log._AUDITORS.clear()
+        for suffix in ("", "-wal", "-shm"):
+            fp = self.ws / f"harness.db{suffix}"
+            if fp.exists():
+                fp.unlink()
         a2 = get_audit(self.ws)
         self.assertTrue(verify_chain(self.ws)["ok"])
         self.assertEqual(len(read_events(self.ws, 5)), 1)
