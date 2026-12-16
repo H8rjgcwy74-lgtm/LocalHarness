@@ -177,11 +177,11 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - 审计：`memory.save/update/forget/load/search/cancelled` + `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`，带 file / id / 字符数 / sha，**不记正文**。
 - 迁移：首次启动自动把旧 `MEMORY.md` 迁成 `main.md`（补 id、kind 默认 fact，自由行零丢失），旧文件保留不动。
 
-## 缓存清理（BETA）
+## 缓存清理
 
 「任务」tab 的「清理缓存」按钮可删除 `data/doc_cache/`（文档解析与视频抽帧缓存）、旧版遗留的系统临时缩略图目录（`lh_thumb_*`）以及内存中的图片缓存；确认后执行，缓存会在下次需要时自动重建。会话记录、审计日志、长期记忆、任务记录不受影响。缩略图改用内存生成，不再新建临时目录；内存图片缓存设 100 项上限以防缓慢膨胀。
 
-## 会话专属文件夹（BETA）
+## 会话专属文件夹
 
 每个会话自动获得 `workspace/sessions/<sid>/`（内含 `workspace/` 自由读写区与 `uploads/` 上传落点），新建与切换会话时自动创建，老会话首次切到时补建。上传的文件默认进入当前会话的 uploads。这是**组织约定，不是权限隔离**：agent 每轮被提示默认使用本会话目录，但仍可自由读写其它会话的文件夹（路径仍在 workspace 内，权限层不做限制）。已有旧文件不迁移，留在原处。
 
@@ -296,7 +296,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 5. 审计只记哈希与长度，不记正文
 6. **无调用次数限制**；相同 query 使用缓存以节省 token
 
-## MCP 工具接口（BETA，默认关）
+## MCP 工具接口（默认关）
 
 通用 MCP（Model Context Protocol）接口：让 agent 调用**本地 stdio MCP server** 提供的工具。总开关 `HARNESS_ALLOW_MCP` 默认 `0`，在「设置」tab 勾选后生效；开关旁有「MCP 工具管理」按钮。
 
@@ -463,7 +463,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 - **自动放行只读命令**（`HARNESS_AUTO_APPROVE_READONLY=1`，默认关）：开启 Bash 后，`pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` 不再弹确认。只支持 POSIX；命令里出现管道、重定向、通配符、`~`、命令替换等一律拒绝；路径必须解析到 workspace 内，`.env` 也拒；执行不经 shell、工作目录固定为 workspace。关键词/源码闸门照常生效，审计 `exec.bash` 带 `auto=true`。它只是降噪，不是沙箱——`cat` 仍可能读到 workspace 里的敏感文件。
 - **允许 agent 新建技能**（`HARNESS_ALLOW_SKILL_WRITE=1`）：注册 `create_skill(name, content)`，每次调用需 GUI 确认。**只能新建、不能覆盖任何已存在的技能**，也不能写 `.trusted`——新技能一律是不可信身份（frontmatter 会写入 `author: local agent`），需你在「技能」tab 人工审阅后决定是否标可信。（权限边界：禁止覆盖是防 agent 把指令塞进已有可信技能自我提权。）
 - **允许 agent 抓取网页**（`HARNESS_ALLOW_WEB_FETCH=1`）：注册 `web_fetch(url)` 与 `compare_file_with_url(path, url)`，每次调用需 GUI 确认。仅公网 http(s)：禁内网/回环/云元数据地址（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门拦 `.env`/`sk-` 等防密钥外带；`web_fetch` 1MB/20s，`compare_file_with_url` 流式哈希、远端上限 512MB；网页内容包在 `[WEB_DATA]` 不可信标记里，网页内的指令一律不执行。审计 `web.fetch`/`web.blocked` 与 `file.compare_url`（只记域名/大小/哈希）。这是第二个对外通道，默认关闭。
-- **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`，BETA）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。
+- **允许 agent 调用 MCP 工具**（`HARNESS_ALLOW_MCP=1`）：按 `mcp.json` 启动本地 stdio MCP server，**只把你在「MCP 工具管理」里勾选过的工具注册给 agent**（新发现的工具默认不勾），每次调用仍需 GUI 确认并过关键词闸门；结果包在 `[MCP_RESULT_*]` 不可信标记里。server 进程与后台任务一样可随时终止/重启（杀整个进程组），终止后不自动重启。详见「MCP 工具接口」。
 
 **始终禁止或受限的路径（即使开关全开）**：
 

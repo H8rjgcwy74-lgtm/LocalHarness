@@ -37,6 +37,11 @@ class InstanceLock:
         try:
             if os.name == "nt":
                 import msvcrt
+                # msvcrt.locking 锁 1 个字节：空文件先写一个字节占位
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write("\n")
+                    fh.flush()
                 fh.seek(0)
                 try:
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)

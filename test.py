@@ -398,17 +398,23 @@ class BackendTests(Base):
                              models_dirs=[str(d)])
         self.assertEqual(len(backends.models(b)), 1)
         (d / "b.safetensors").write_text("y", encoding="utf-8")
+        # 某些文件系统（ext4/overlayfs 等）目录 mtime 粒度较粗，连续写入可能同 tick；
+        # 显式推进目录 mtime，避免缓存 key 不变造成测试自身偶发失败。
+        st = d.stat()
+        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
         self.assertEqual(len(backends.models(b)), 2)
         backends.clear_cache()
 
     def test_speech_model_scan_filters_and_engines(self):
         import backends
         old_home = os.environ.get("HOME")
+        old_up = os.environ.get("USERPROFILE")
         old_hf = os.environ.get("HF_HOME")
         home = self.ws / "fakehome"
         home.mkdir()
         try:
             os.environ["HOME"] = str(home)
+            os.environ["USERPROFILE"] = str(home)
             os.environ["HF_HOME"] = str(home / ".cache" / "huggingface")
             # 本地 bundle
             bundle = home / "ai-models" / "CosyVoice3"
@@ -452,6 +458,10 @@ class BackendTests(Base):
                 os.environ.pop("HOME", None)
             else:
                 os.environ["HOME"] = old_home
+            if old_up is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = old_up
             if old_hf is None:
                 os.environ.pop("HF_HOME", None)
             else:
@@ -1006,14 +1016,37 @@ class SingleInstanceTests(unittest.TestCase):
     def test_lock_blocks_second_instance_and_show_request(self):
         from single_instance import InstanceLock
         d = pathlib.Path(tempfile.mkdtemp(prefix="lh_inst_"))
+        root = str(pathlib.Path(__file__).resolve().parent)
+        code = ("import sys, time\n"
+                f"sys.path.insert(0, r'{root}')\n"
+                "from single_instance import InstanceLock\n"
+                f"l = InstanceLock(r'{d}')\n"
+                "print('READY' if l.acquire() else 'BUSY', flush=True)\n"
+                "time.sleep(30)\n")
+        holder = subprocess.Popen([sys.executable, "-c", code],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        try:
+            line = holder.stdout.readline().strip()
+            self.assertEqual(line, "READY", holder.stderr.read()[:300] if line != "READY" else "")
+            b = InstanceLock(d)
+            self.assertFalse(b.acquire())
+            b.request_show()
+            self.assertTrue((d / "show_window.request").exists())
+        finally:
+            holder.terminate()
+            try:
+                holder.wait(timeout=5)
+            except Exception:
+                holder.kill()
+        # 持锁进程退出后锁自动释放；请求文件仍在，新实例可消费
         a = InstanceLock(d)
-        b = InstanceLock(d)
-        self.assertTrue(a.acquire())
-        self.assertFalse(b.acquire())
-        b.request_show()
-        self.assertTrue(a.consume_show_request())
-        self.assertFalse(a.consume_show_request())
-        a.release()
+        try:
+            self.assertTrue(a.acquire())
+            self.assertTrue(a.consume_show_request())
+            self.assertFalse(a.consume_show_request())
+        finally:
+            a.release()
         c = InstanceLock(d)
         self.assertTrue(c.acquire())
         c.release()

@@ -75,6 +75,15 @@ class Backend:
 # ---------------------------------------------------------------- helpers
 def _split(cmd: str) -> list[str]:
     try:
+        if os.name == "nt":
+            # Windows 路径含反斜杠：posix 模式会把反斜杠当转义符吃掉
+            parts = shlex.split(cmd or "", posix=False)
+            out: list[str] = []
+            for p in parts:
+                if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"'):
+                    p = p[1:-1]
+                out.append(p)
+            return out
         return shlex.split(cmd or "")
     except Exception:
         return []
@@ -137,6 +146,23 @@ def _read_pid(ws: Path, name: str) -> int:
 def _alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        # Windows 上 os.kill(pid, 0) 会调用 TerminateProcess 直接杀进程，绝不能用；
+        # 用 OpenProcess + GetExitCodeProcess 只查存活。
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -156,13 +182,28 @@ def _clear_pidfile(ws: Path, name: str) -> None:
 def _pid_matches(pid: int, start: list[str]) -> bool:
     """核对 pid 对应的进程是否还是我们启动的那个（防 PID 复用误杀）。
 
-    查不到进程信息时保守返回 False（宁可不杀）。Windows 跳过核对。
+    查不到进程信息时保守返回 False（宁可不杀）。
     """
     if not start:
         return True
+    raw = str(start[0] or "")
     if os.name == "nt":
-        return True
-    want = os.path.basename(str(start[0] or ""))
+        want = os.path.splitext(os.path.basename(raw))[0].lower()
+        if not want:
+            return True
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                timeout=5, stderr=subprocess.DEVNULL, text=True,
+                errors="replace").strip()
+        except Exception:
+            return False
+        if not out or out.upper().startswith("INFO:"):
+            return False
+        first = out.split(",")[0].strip().strip('"')
+        got = os.path.splitext(first)[0].lower()
+        return got == want
+    want = os.path.basename(raw)
     if not want:
         return True
     try:

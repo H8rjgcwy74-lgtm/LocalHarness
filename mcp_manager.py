@@ -1,5 +1,5 @@
 """
-mcp_manager.py — MCP server 注册表 + 配置 + 工具放行清单（BETA，默认关闭）
+mcp_manager.py — MCP server 注册表 + 配置 + 工具放行清单（默认关闭）
 
 职责：
   * 读写 mcp.json（server 定义 + 用户勾选放行的工具清单）

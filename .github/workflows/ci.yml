@@ -44,6 +44,35 @@ jobs:
           HARNESS_SKIP_GUI: "1"
         run: python -m unittest -v test
 
+  core-windows:
+    name: Core tests (Windows, Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Byte-compile every module
+        run: python -c "import subprocess, py_compile; [py_compile.compile(f, doraise=True) for f in subprocess.check_output(['git', 'ls-files', '*.py'], text=True).splitlines()]"
+
+      - name: Run core regression tests
+        env:
+          HARNESS_SKIP_GUI: "1"
+        run: python -m unittest -v test
+
   gui-smoke:
     name: Tk smoke (macOS)
     # 只在手动触发时跑：macOS runner 成本高，而 GUI 冒烟改动频率低。

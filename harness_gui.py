@@ -2760,7 +2760,7 @@ class HarnessGUI:
         self.setting_vars["HARNESS_ALLOW_WEB_FETCH"] = var
         ttk.Checkbutton(web_row, style="Settings.TCheckbutton", text=t("perm.allow_web_fetch"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
-        # MCP 总开关 + 管理入口（BETA）：勾选只决定"是否启用"，具体放行哪些工具在管理窗里勾
+        # MCP 总开关 + 管理入口：勾选只决定"是否启用"，具体放行哪些工具在管理窗里勾
         mcp_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(mcp_row, rB[0])
         rB[0] += 1
@@ -5763,7 +5763,7 @@ class HarnessGUI:
         self._render_audit()
         self._toast(t("toast.config_ok", p=path))
 
-    # ---------------- MCP 管理（BETA，默认关） ----------------
+    # ---------------- MCP 管理（默认关） ----------------
     def _mcp_mgr_for_ui(self):
         """返回 (manager, live)。live=False = 总开关关着：只能改配置，不能起进程。"""
         mgr = getattr(self.agent, "mcp", None)

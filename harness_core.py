@@ -2651,7 +2651,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
             tools.append(spawn_job)
 
     if mcp is not None:
-        # ---- MCP 工具（BETA，总开关默认关）----
+        # ---- MCP 工具（总开关默认关）----
         # 只注册"用户勾选过"的工具（mcp.tool_specs 已过滤）；每次调用：
         #   关键词闸门 → GUI 确认（无 confirm_fn 一律拒绝）→ 调用 → 结果按不可信数据包裹 → 审计。
         # MCP server 是用户权限下的外部进程：工作区限制、禁区、skills 只读对它都不适用，
@@ -3241,7 +3241,7 @@ class Agent:
         self._injected_run_ids: list[str] = []   # 已注入 history、待随本轮落盘的后台结果
         # 上次退出时若本地模型还处于「为媒体休眠」状态，启动后补一次唤醒
         self._recover_backend_sleep()
-        # MCP（BETA）：总开关默认关；开了才建注册表并启动 mcp.json 里启用的 server
+        # MCP：总开关默认关；开了才建注册表并启动 mcp.json 里启用的 server
         self.allow_mcp = bool(allow_mcp)
         self.mcp = None
         if self.allow_mcp:

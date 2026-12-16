@@ -202,7 +202,7 @@ Core regressions use the standard-library `unittest`, fully offline, in temporar
 
 It covers path guards, hashing/comparison, SQLite session and audit migration, search indexing, history-tool caps, context cut points, tool-detail formatting, error routing, background tasks (persistence recovery, cancel races, cross-session routing, idempotency, shutdown), long-term memory (pending concurrency/dedupe/cap, injection cap), history sync (SQLite/JSONL reconciliation, cache eviction), backend start/stop and model discovery, the single-instance lock, close behavior defaults, swallowed-exception rate limiting, and one Tk windowed/toggle smoke test.
 
-On every push / PR to `main` and `beta`, GitHub Actions runs the same suite on Python 3.12 and 3.13 (`HARNESS_SKIP_GUI=1` skips the Tk smoke test; the full GUI smoke run is a manual workflow).
+On every push / PR to `main` and `beta`, GitHub Actions runs the same core suite on Ubuntu and Windows with Python 3.12 and 3.13 (`HARNESS_SKIP_GUI=1` skips the Tk smoke test; the full GUI smoke run is a manual macOS workflow).
 
 ### Tools
 
@@ -247,11 +247,11 @@ Two agent-initiated kinds of background task, both return a run_id immediately a
 - Audit: `memory.save/update/forget/load/search/cancelled` plus `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`, carrying file / id / char counts / sha — **never the text**.
 - Migration: on first start the old `MEMORY.md` is migrated to `main.md` (ids filled, kind defaults to fact, free lines kept with zero loss); the old file is left untouched.
 
-## Cache cleanup (BETA)
+## Cache cleanup
 
 The "Clear cache" button in the Tasks tab removes `data/doc_cache/` (document parsing and video-frame caches), legacy system-temp thumbnail directories (`lh_thumb_*`), and in-memory image caches. It asks for confirmation, and caches rebuild on demand. Sessions, audit logs, long-term memory and task records are untouched. Thumbnails are now generated in memory (no new temp dirs) and the in-memory image cache is capped at 100 items to prevent slow growth.
 
-## Per-session folders (BETA)
+## Per-session folders
 
 Every conversation automatically gets `workspace/sessions/<sid>/` (with a `workspace/` free-write area and an `uploads/` drop zone), created on new/switch and backfilled for older sessions on first switch. Uploads land in the current session's uploads by default. This is **organization by convention, not a permission boundary**: the agent is told its own folder each turn but can freely read/write other sessions' folders (still under workspace; no access control is enforced). Existing files are not migrated.
 
@@ -366,7 +366,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 5. The audit log records only hashes and lengths, never content
 6. **No call-count limit**; identical queries use the cache to save tokens
 
-## MCP tool interface (BETA, off by default)
+## MCP tool interface (off by default)
 
 A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from the Settings tab; a "MCP tool manager" button sits next to it.
 
@@ -536,7 +536,7 @@ Six switches — five permission switches plus the read-only auto-approval — e
 - **Auto-approve read-only commands** (`HARNESS_AUTO_APPROVE_READONLY=1`, off by default): once Bash is enabled, `pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` skip the confirmation bar. POSIX only; pipes, redirects, globs, `~` and command substitution are refused; every path must resolve inside the workspace and `.env` is refused; commands run without a shell with the workspace as cwd. Keyword/source gates still apply and `exec.bash` is audited with `auto=true`. This reduces noise, not a sandbox — `cat` can still read sensitive files inside the workspace.
 - **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are untrusted (frontmatter records `author: local agent`) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
 - **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`): registers `web_fetch(url)` and `compare_file_with_url(path, url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration; `web_fetch` is capped at 1MB/20s, `compare_file_with_url` streams the hash with a 512MB remote cap; fetched text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` and `file.compare_url` (host/size/hash only). This is a second egress, off by default.
-- **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`, BETA): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
+- **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
 
 **Always forbidden or restricted (even with all switches on)**:
 

@@ -82,15 +82,15 @@ TEXT: dict[str, dict[str, str]] = {
     "task.queued": {"zh": "已收到，将在下一个节点生效",
                     "en": "Received, will apply at the next step"},
 
-    # ---- MCP（BETA，默认关）----
+    # ---- MCP（默认关）----
     "perm.auto_readonly": {"zh": "自动放行只读命令（ls / cat / grep 等，仅 workspace）",
                            "en": "Auto-approve read-only commands (ls / cat / grep, workspace only)"},
     "perm.auto_readonly_hint": {"zh": "仅 POSIX；拒绝管道、重定向、通配符、~ 和 workspace 外路径；其余命令仍需确认。",
                                 "en": "POSIX only; pipes, redirects, globs, ~ and paths outside the workspace are refused; everything else still asks."},
-    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（BETA）（只注册你勾选的工具，每次调用都需你确认）",
-                       "en": "Allow the agent to call MCP tools (BETA) (only tools you tick are registered; every call needs your confirmation)"},
+    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（只注册你勾选的工具，每次调用都需你确认）",
+                       "en": "Allow the agent to call MCP tools (only tools you tick are registered; every call needs your confirmation)"},
     "mcp.manage": {"zh": "管理 MCP 工具…", "en": "Manage MCP tools…"},
-    "mcp.title": {"zh": "MCP 工具管理（BETA）", "en": "MCP tools (BETA)"},
+    "mcp.title": {"zh": "MCP 工具管理", "en": "MCP tools"},
     "mcp.warn": {"zh": "⚠ MCP server 是以你的账户权限运行的外部进程：工作区限制、禁区目录、"
                        "skills 只读对它都不适用。只有你勾选的工具才会注册给 agent，"
                        "每次调用仍需你确认；返回结果一律当作不可信数据。",
@@ -205,8 +205,8 @@ TEXT: dict[str, dict[str, str]] = {
     "close": {"zh": "关闭", "en": "Close"},
 
     # ---- 缓存清理 ----
-    "cache.clear": {"zh": "清理缓存（BETA）", "en": "Clear cache (BETA)"},
-    "cache.title": {"zh": "清理缓存（BETA）", "en": "Clear cache (BETA)"},
+    "cache.clear": {"zh": "清理缓存", "en": "Clear cache"},
+    "cache.title": {"zh": "清理缓存", "en": "Clear cache"},
     "cache.ask": {"zh": "清理文档缓存、旧缩略图临时文件和内存图片缓存？\n会话、审计、长期记忆、任务记录不会受影响，缓存会在需要时自动重建。",
                   "en": "Clear document cache, old thumbnail temp files and in-memory images?\nSessions, audit, memory and task records are untouched; caches rebuild on demand."},
     "cache.done": {"zh": "已清理：{disk}；内存图片 {mem} 项",
