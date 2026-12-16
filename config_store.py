@@ -8,8 +8,10 @@ config_store.py — 本地 / 云模型配置统一读写 .env
 """
 
 from __future__ import annotations
+import error_log
 
 import os
+import sys
 import hashlib
 import logging
 from pathlib import Path
@@ -52,6 +54,10 @@ DEFAULTS = {
     # 任务与超时（用户可调；秒）
     "HARNESS_JOB_TIMEOUT": "600",       # run_bash/run_python/spawn_job 的单次上限（也是默认值）
     "HARNESS_TASK_WAIT": "3600",        # 同一回合最多等后台结果多久，超出后由自动唤醒续跑
+    "HARNESS_CHILD_TIMEOUT": "1800",    # 后台子代理（spawn_child）单任务墙钟上限（秒）
+    # 关窗行为：空 = 按平台默认（macOS 转后台继续运行；Windows/Linux 直接退出）
+    # 1 = 关闭窗口后留在后台；0 = 关闭窗口即退出。任何平台都可显式设置。
+    "CLOSE_TO_BACKGROUND": "",
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
     # 媒体生成（直接生成 / 原生工具）：用户自己填接口地址与模型
@@ -71,6 +77,18 @@ DEFAULTS = {
     "MEDIA_OPENAI_STATUS_PATH": "/videos",
     "MEDIA_IMAGE_TIMEOUT": "600",       # 图片生成超时（秒）
     "MEDIA_VIDEO_TIMEOUT": "3600",      # 视频生成超时（秒）
+    # 后端控制台（设置 → 后端）：只按声明好的命令启停，不内置任何服务
+    "MEDIA_SLEEP_LLM": "0",             # 1 = 提交媒体任务前卸载本地模型，任务结束（含失败/取消）后唤醒
+    "HARNESS_ALLOW_BACKEND": "0",       # 1 = 注册 backend_control（启停 ComfyUI 等，每条需 GUI 确认）
+    "BACKEND_COMFY_ROOT": "",           # ComfyUI 目录；留空自动探测 ~/ComfyUI 等
+    "BACKEND_COMFY_START": "",          # 可选：自定义启动命令（空格分隔，不经 shell）
+    "BACKEND_COMFY_STOP": "",           # 可选：自定义停止命令
+    "BACKEND_LLM_START": "",            # 可选：默认 lms server start
+    "BACKEND_LLM_STOP": "",             # 可选：默认 lms server stop
+    "BACKEND_LLM_UNLOAD_CMD": "",       # 可选：默认 lms unload --all
+    "BACKEND_LLM_WAKE_CMD": "",         # 可选：默认不执行（LM Studio 按需加载）
+    "BACKEND_TTS_START": "",            # 可选：仅 TTS_ENGINE=openai 时生效
+    "BACKEND_TTS_STOP": "",
     # 语音合成（朗读）：外部 speech-swift CLI + CosyVoice3 MLX 模型，纯本地
     "TTS_ENGINE": "off",                # off | speech | openai | say
     "TTS_CLI": "speech",                # speech 引擎：speech-swift CLI（PATH 或绝对路径）
@@ -101,6 +119,17 @@ def env_path(path: str | None = None) -> Path:
 def enabled(values: dict[str, str], key: str) -> bool:
     """开关配置：1/true/yes/on 视为开启（大小写不敏感）。"""
     return str(values.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def close_to_background(values: dict[str, str], platform: str | None = None) -> bool:
+    """关窗行为：显式 1/0 优先；留空时 macOS 默认转后台，其它平台默认退出。"""
+    raw = str(values.get("CLOSE_TO_BACKGROUND", "")).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    plat = sys.platform if platform is None else platform
+    return str(plat) == "darwin"
 
 
 def _parse(text: str) -> dict[str, str]:
@@ -168,8 +197,8 @@ def save_values(values: dict[str, str], path: str | None = None) -> Path:
     tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
     try:
         tmp.chmod(0o600)          # API key 只有本用户可读
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("config_store.save_values", e)
     tmp.replace(p)
     for k in DEFAULTS:
         os.environ[k] = str(values.get(k, DEFAULTS[k]))

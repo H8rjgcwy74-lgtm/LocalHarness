@@ -60,6 +60,7 @@ HIDDEN_IMPORTS = [
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
     "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
+    "backends", "single_instance",
 ]
 
 

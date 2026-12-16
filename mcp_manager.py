@@ -31,6 +31,7 @@ mcp.json 结构：
 新发现的工具默认不在 allowed_tools 里 → 默认不放行，必须用户手动勾。
 """
 from __future__ import annotations
+import error_log
 
 import hashlib
 import json
@@ -85,8 +86,8 @@ def save_config(cfg: dict, path: Path | None = None) -> Path:
                    encoding="utf-8")
     try:
         tmp.chmod(0o600)
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("mcp_manager.save_config", e)
     tmp.replace(p)
     return p
 
@@ -128,16 +129,16 @@ class MCPManager:
         if self._on_log:
             try:
                 self._on_log(text)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_manager.MCPManager._emit", e)
 
     def _audit(self, event: str, data: dict):
         if self.audit is None:
             return
         try:
             self.audit.log(event, actor="system", data=data)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("mcp_manager.MCPManager._audit", e)
 
     def _defs(self) -> dict:
         with self._lock:
@@ -259,8 +260,8 @@ class MCPManager:
         for srv in servers:
             try:
                 srv.kill(reason=reason, by_user=False)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_manager.MCPManager.kill_all", e)
         self._audit("mcp.stop", {"reason": reason, "all": True})
 
     # ---------- 工具 ----------

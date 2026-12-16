@@ -4,6 +4,7 @@ error_log.py — 统一错误/降级落盘。
 分流：
   * data/logs/errors.jsonl  —— 未预期错误、带 traceback、可供排查；
   * data/logs/harness.log   —— 预期内的降级/警告（轮转）；
+  * data/logs/swallowed.jsonl —— 被 except 吞掉的异常（限流聚合、轮转，供审计）；
   * audit/events.jsonl      —— 安全与权限事件仍走 AuditLogger，不混入普通错误。
 
 原则：失败可以降级，但不能无痕。
@@ -24,6 +25,12 @@ _LOCK = threading.RLock()
 _LOGGER: logging.Logger | None = None
 _WS: Path | None = None
 _AUDIT: Any = None
+
+# swallow() 的限流状态：key -> {"bucket", "written", "suppressed", "last"}
+_SWALLOW_STATE: dict[str, dict] = {}
+_SWALLOW_QUOTA = 3          # 每个 key 每分钟最多原样写 3 条，其余只计数
+_SWALLOW_MAX_BYTES = 2 * 1024 * 1024
+_SWALLOW_BACKUPS = 2
 
 
 def _redact(text: str) -> str:
@@ -50,7 +57,7 @@ def _ensure(ws: Path):
         lg.removeHandler(h)
         try:
             h.close()
-        except Exception:
+        except Exception as e:
             pass
     fh = RotatingFileHandler(logs / "harness.log", maxBytes=2 * 1024 * 1024,
                              backupCount=3, encoding="utf-8")
@@ -61,8 +68,151 @@ def _ensure(ws: Path):
     _WS = ws
 
 
+def _swallow_file(ws: Path) -> Path:
+    return ws / "logs" / "swallowed.jsonl"
+
+
+def _append_swallowed(ws: Path, rec: dict) -> None:
+    """追加一行到 swallowed.jsonl；超过上限时轮转（.1 / .2）。"""
+    p = _swallow_file(ws)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size >= _SWALLOW_MAX_BYTES:
+            oldest = p.with_name(p.name + f".{_SWALLOW_BACKUPS}")
+            if oldest.exists():
+                oldest.unlink()
+            for i in range(_SWALLOW_BACKUPS - 1, 0, -1):
+                src = p.with_name(p.name + f".{i}")
+                if src.exists():
+                    src.replace(p.with_name(p.name + f".{i + 1}"))
+            p.replace(p.with_name(p.name + ".1"))
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        pass  # 日志设施自身的失败不能再抛给调用方
+
+
+def swallow(where: str, exc: BaseException | str | None = None, *,
+            detail: str = "") -> None:
+    """记录一处被 except 吞掉的异常（不抛出、不改变控制流）。
+
+    where 用稳定的位置名（如 "harness_gui._refresh_tasks"），不带行号，
+    这样代码改动后聚合键不变。同一位置每分钟最多写 _SWALLOW_QUOTA 条，
+    其余聚合为一条 suppressed 记录，避免刷爆磁盘。
+    """
+    ws = _WS
+    if ws is None:
+        return
+    where = str(where or "unknown")
+    if isinstance(exc, BaseException):
+        etype = type(exc).__name__
+        msg = _redact(str(exc))[:300]
+    else:
+        etype = ""
+        msg = _redact(str(exc or ""))[:300]
+    try:
+        rec = {
+            "ts": round(time.time(), 3),
+            "ts_local": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "where": where,
+            "exc_type": etype,
+            "message": msg,
+        }
+        if detail:
+            rec["detail"] = _redact(str(detail))[:300]
+        with _LOCK:
+            key = f"{where}|{etype}"
+            now = time.time()
+            bucket = int(now // 60)
+            st = _SWALLOW_STATE.get(key)
+            if st is None or st.get("bucket") != bucket:
+                if st and st.get("suppressed"):
+                    _append_swallowed(ws, {
+                        "ts": round(now, 3),
+                        "ts_local": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "where": where, "exc_type": etype,
+                        "suppressed": int(st["suppressed"]),
+                    })
+                st = {"bucket": bucket, "written": 0, "suppressed": 0}
+                _SWALLOW_STATE[key] = st
+            if st["written"] < _SWALLOW_QUOTA:
+                st["written"] += 1
+                _append_swallowed(ws, rec)
+            else:
+                st["suppressed"] += 1
+    except Exception as e:
+        pass
+
+
+def flush_swallowed() -> None:
+    """退出前把各 key 尚未写出的 suppressed 计数落盘。"""
+    ws = _WS
+    if ws is None:
+        return
+    try:
+        with _LOCK:
+            now = time.time()
+            for key, st in list(_SWALLOW_STATE.items()):
+                if st.get("suppressed"):
+                    where, _, etype = key.partition("|")
+                    _append_swallowed(ws, {
+                        "ts": round(now, 3),
+                        "ts_local": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "where": where, "exc_type": etype,
+                        "suppressed": int(st["suppressed"]),
+                    })
+                    st["suppressed"] = 0
+    except Exception as e:
+        pass
+
+
+def swallowed_summary(ws: Path | None = None, limit: int = 30) -> dict:
+    """按位置聚合 swallowed.jsonl，返回总计与最近若干条（CLI / 测试用）。"""
+    root = Path(ws) if ws is not None else _WS
+    if root is None:
+        return {"total": 0, "suppressed": 0, "by_where": [], "recent": []}
+    files = [_swallow_file(root)] + [
+        _swallow_file(root).with_name(_swallow_file(root).name + f".{i}")
+        for i in range(1, _SWALLOW_BACKUPS + 1)]
+    total = suppressed = 0
+    counts: dict[str, int] = {}
+    recent: list[dict] = []
+    for p in files:
+        if not p.is_file():
+            continue
+        try:
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                n = int(rec.get("suppressed", 0) or 0)
+                where = str(rec.get("where", ""))
+                if n:
+                    suppressed += n
+                    counts[where] = counts.get(where, 0) + n
+                    continue
+                total += 1
+                counts[where] = counts.get(where, 0) + 1
+                recent.append(rec)
+        except Exception:
+            continue
+    recent.sort(key=lambda r: r.get("ts", 0))
+    return {
+        "total": total + suppressed,
+        "suppressed": suppressed,
+        "by_where": sorted(
+            ({"where": k, "count": v} for k, v in counts.items()),
+            key=lambda x: -x["count"])[:limit],
+        "recent": recent[-limit:],
+    }
+
+
 def install_hooks(ws: Path, audit: Any = None):
-    """安装未捕获异常兜底（sys / thread）。Tk 回调在 GUI 里另装。"""
+    """安装未捕获异常兜底（sys / thread / unraisable）。Tk 回调在 GUI 里另装。"""
     global _AUDIT
     _ensure(ws)
     if audit is not None:
@@ -74,7 +224,7 @@ def install_hooks(ws: Path, audit: Any = None):
                      level="error")
         try:
             sys.__excepthook__(exc_type, exc, tb)
-        except Exception:
+        except Exception as e:
             pass
 
     def _thread_hook(args):
@@ -83,10 +233,23 @@ def install_hooks(ws: Path, audit: Any = None):
                      traceback_text="".join(traceback.format_exception(
                          args.exc_type, args.exc_value, args.exc_traceback)))
 
+    def _unraisable_hook(args):
+        try:
+            obj = getattr(args, "object", None)
+            where = "unraisable." + (type(obj).__name__ if obj is not None else "?")
+            swallow(where, args.exc_value,
+                    detail=str(getattr(args, "err_msg", "") or ""))
+        except Exception as e:
+            pass
+
     sys.excepthook = _sys_hook
     try:
         threading.excepthook = _thread_hook
-    except Exception:
+    except Exception as e:
+        pass
+    try:
+        sys.unraisablehook = _unraisable_hook
+    except Exception as e:
         pass
 
 
@@ -120,7 +283,7 @@ def report_error(component: str, operation: str, exc: BaseException | None = Non
             try:
                 with (ws / "logs" / "errors.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            except Exception:
+            except Exception as e:
                 pass
     if _LOGGER is not None:
         try:
@@ -132,7 +295,7 @@ def report_error(component: str, operation: str, exc: BaseException | None = Non
                 _LOGGER.info(text)
             else:
                 _LOGGER.warning(text)
-        except Exception:
+        except Exception as e:
             pass
     if audit_event and _AUDIT is not None:
         try:
@@ -141,6 +304,6 @@ def report_error(component: str, operation: str, exc: BaseException | None = Non
             data.setdefault("operation", operation)
             data.setdefault("error", rec["message"][:300])
             _AUDIT.log(audit_event, session_id=session_id, actor="system", data=data)
-        except Exception:
+        except Exception as e:
             pass
     return rec

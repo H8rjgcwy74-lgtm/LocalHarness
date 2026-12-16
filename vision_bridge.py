@@ -18,6 +18,7 @@ vision_bridge.py — 多模态输入适配（图片 / 视频，模型无关 + �
 """
 
 from __future__ import annotations
+import error_log
 
 import base64
 import logging
@@ -164,8 +165,8 @@ def build_content(text: str, media_paths: list[Path],
             if on_progress:
                 try:
                     on_progress(f"正在提取视频关键帧：{p.name} …")
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("vision_bridge.build_content", e)
             frames = sample_video_frames(p, ws=ws)
             added = 0
             for f in frames:

@@ -8,6 +8,7 @@ file_bridge.py — GUI 与 workspace 之间的文件桥（上传 / 另存为 / �
 """
 
 from __future__ import annotations
+import error_log
 
 import re
 import shutil
@@ -28,8 +29,8 @@ def _log(audit: Any, event: str, data: dict):
     if audit is not None:
         try:
             audit.log(event, actor="user", data=data)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("file_bridge._log", e)
 
 
 def _safe_name(name: str) -> str:

@@ -1,0 +1,834 @@
+"""backends.py — 本机媒体 / 模型后端的发现、状态与控制。
+
+原则：
+  * 不内置任何服务，也不托管子进程的去留；只按**声明好的命令**启停。
+  * 命令一律 argv 列表、不经 shell；路径来自本机配置（.env 对 agent 只读）。
+  * 状态以 HTTP 探活为准，端口监听只作辅助；「进程活着」与「模型已加载」分开报。
+  * 所有动作由调用方写审计（backend.start / stop / sleep / wake / free）。
+
+支持的三类后端：
+  * comfyui —— ComfyUI（GET /system_stats、/queue，POST /free）；
+  * llm     —— OpenAI 兼容的本地模型服务（LM Studio 等，lms CLI 可选）；
+  * http    —— 其它只读状态的服务（如 TTS），只探活不启停。
+"""
+from __future__ import annotations
+import error_log
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+COMFY_ROOTS = ("~/ComfyUI", "~/comfy", "~/ComfyUI-master", "~/Documents/ComfyUI")
+STATE_NAME = "backend_sleep.json"
+
+# 探测/扫描很贵（目录遍历、lms 子进程），短 TTL 缓存避免每次刷新都重跑
+_CACHE_LOCK = threading.RLock()
+_CACHE: dict[str, tuple[float, Any]] = {}
+_CACHE_TTL = 6.0
+
+
+def clear_cache() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def _cached(key: str, fn, ttl: float = _CACHE_TTL):
+    now = time.time()
+    with _CACHE_LOCK:
+        ent = _CACHE.get(key)
+        if ent is not None and now - ent[0] < ttl:
+            return ent[1]
+    val = fn()
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time(), val)
+    return val
+
+
+@dataclass
+class Backend:
+    name: str                 # comfyui | llm | tts
+    kind: str                 # comfyui | openai | http
+    base: str                 # http://127.0.0.1:8188
+    start: list[str] = field(default_factory=list)
+    stop: list[str] = field(default_factory=list)
+    workdir: str = ""
+    log: str = ""
+    models_dirs: list[str] = field(default_factory=list)
+    model: str = ""
+    mode: str = "process"     # process | ondemand | off（语音用）
+    engine: str = ""
+
+
+# ---------------------------------------------------------------- helpers
+def _split(cmd: str) -> list[str]:
+    try:
+        return shlex.split(cmd or "")
+    except Exception:
+        return []
+
+
+def _exists(p: str) -> bool:
+    try:
+        return bool(p) and Path(os.path.expanduser(p)).exists()
+    except Exception:
+        return False
+
+
+def _base_of(url: str, *, openai: bool = False) -> tuple[str, str]:
+    """拆成 (origin, host:port)；openai=True 时允许 /v1 前缀。"""
+    u = urllib.parse.urlsplit(url or "")
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if u.scheme == "https" else 80)
+    origin = f"{u.scheme or 'http'}://{host}:{port}"
+    return origin, f"{host}:{port}"
+
+
+def _http_json(url: str, timeout: float = 1.5, payload: dict | None = None) -> Any:
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data,
+                                 method="POST" if payload is not None else "GET")
+    req.add_header("User-Agent", "local-harness-backends")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+        return json.loads(body) if body else {}
+
+
+def _port_open(host: str, port: int, timeout: float = 0.4) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _pidfile(ws: Path, name: str) -> Path:
+    return Path(ws) / f"backend_{name}.pid"
+
+
+def _write_pid(ws: Path, name: str, pid: int) -> None:
+    try:
+        _pidfile(ws, name).write_text(str(pid), encoding="utf-8")
+    except Exception as e:
+        error_log.swallow("backends._write_pid", e)
+
+
+def _read_pid(ws: Path, name: str) -> int:
+    try:
+        return int(_pidfile(ws, name).read_text(encoding="utf-8").strip())
+    except Exception:
+        return 0
+
+
+def _alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _clear_pidfile(ws: Path, name: str) -> None:
+    try:
+        _pidfile(ws, name).unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        error_log.swallow("backends._clear_pidfile", e)
+
+
+def _pid_matches(pid: int, start: list[str]) -> bool:
+    """核对 pid 对应的进程是否还是我们启动的那个（防 PID 复用误杀）。
+
+    查不到进程信息时保守返回 False（宁可不杀）。Windows 跳过核对。
+    """
+    if not start:
+        return True
+    if os.name == "nt":
+        return True
+    want = os.path.basename(str(start[0] or ""))
+    if not want:
+        return True
+    try:
+        out = subprocess.check_output(
+            ["ps", "-p", str(pid), "-o", "command="], timeout=3,
+            stderr=subprocess.DEVNULL, text=True, errors="replace").strip()
+    except Exception:
+        return False
+    if not out:
+        return False
+    first = out.split()[0] if out.split() else ""
+    return os.path.basename(first) == want or want in out.split(" ")[0]
+
+
+# ---------------------------------------------------------------- registry
+def _lms_bin() -> str:
+    """LM Studio CLI 的位置。
+
+    打包后的 .app 从 Finder 启动时 PATH 只有系统目录，`~/.lmstudio/bin`
+    不在里面，所以不能只靠 shutil.which。
+    """
+    p = shutil.which("lms")
+    if p:
+        return p
+    for cand in (Path.home() / ".lmstudio" / "bin" / "lms",
+                 Path.home() / ".lmstudio" / "bin" / "lms.exe"):
+        try:
+            if cand.exists():
+                return str(cand)
+        except Exception as e:
+            error_log.swallow("backends._lms_bin", e)
+    return ""
+
+
+def _comfy_root(vals: dict) -> str:
+    root = (vals.get("BACKEND_COMFY_ROOT") or "").strip()
+    if root:
+        return os.path.expanduser(root)
+    for cand in COMFY_ROOTS:
+        p = Path(os.path.expanduser(cand))
+        if (p / "main.py").exists():
+            return str(p)
+    return ""
+
+
+def build(vals: dict) -> list[Backend]:
+    """按当前配置构造后端清单；不探测、不启动。"""
+    out: list[Backend] = []
+
+    # ComfyUI（图片 + 视频共用）
+    media_url = vals.get("MEDIA_BASE_URL") or "http://127.0.0.1:8188"
+    root = _comfy_root(vals)
+    start = _split(vals.get("BACKEND_COMFY_START") or "")
+    if not start and root:
+        py = Path(root) / "venv" / "bin" / "python"
+        if not py.exists():
+            py = Path(root) / "venv" / "Scripts" / "python.exe"
+        if py.exists():
+            _, hp = _base_of(media_url)
+            host, _, port = hp.partition(":")
+            start = [str(py), str(Path(root) / "main.py"),
+                     "--listen", host or "127.0.0.1", "--port", port or "8188"]
+    models = []
+    if root:
+        for sub in ("models/checkpoints", "models/diffusion_models", "models/vae",
+                    "models/text_encoders", "models/loras"):
+            models.append(os.path.join(root, sub))
+    out.append(Backend(
+        name="comfyui", kind="comfyui", base=media_url, start=start,
+        stop=_split(vals.get("BACKEND_COMFY_STOP") or ""),
+        workdir=root, log=os.path.join(root, "comfy.log") if root else "",
+        models_dirs=[m for m in models if _exists(m)],
+        model=vals.get("MEDIA_MODEL") or ""))
+
+    # 本地模型服务（LM Studio 等）
+    llm_url = vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1"
+    lms = _lms_bin()
+    out.append(Backend(
+        name="llm", kind="openai", base=llm_url,
+        start=_split(vals.get("BACKEND_LLM_START") or "")
+        or ([lms, "server", "start"] if lms else []),
+        stop=_split(vals.get("BACKEND_LLM_STOP") or "")
+        or ([lms, "server", "stop"] if lms else []),
+        log=str(Path.home() / ".lmstudio" / "server-logs") if lms else "",
+        model=vals.get("LOCAL_MODEL") or ""))
+
+    # 语音：say / speech 是按次合成（没有常驻进程），openai 引擎才是服务。
+    # 三种情况都列出来，但要标明运行方式，别让人以为「没启动」。
+    tts_url = vals.get("TTS_BASE_URL") or ""
+    tts_engine = str(vals.get("TTS_ENGINE") or "off").strip().lower()
+    if tts_engine == "say":
+        tts_mode = "ondemand"
+        tts_model = vals.get("TTS_SAY_VOICE") or "Tingting"
+    elif tts_engine == "speech":
+        tts_mode = "ondemand"
+        tts_model = (vals.get("TTS_SPEECH_MODEL")
+                     or vals.get("TTS_SPEECH_ENGINE") or "speech")
+    elif tts_engine == "openai" and tts_url:
+        tts_mode = "process"
+        tts_model = vals.get("TTS_MODEL") or ""
+    else:
+        tts_mode = "off"
+        tts_model = ""
+    out.append(Backend(
+        name="tts", kind="http", base=tts_url,
+        start=_split(vals.get("BACKEND_TTS_START") or ""),
+        stop=_split(vals.get("BACKEND_TTS_STOP") or ""),
+        model=str(tts_model or ""), mode=tts_mode, engine=tts_engine))
+    return out
+
+
+SPEECH_ENGINES = (
+    "qwen3", "cosyvoice", "voxcpm2", "pocket", "voxtral", "fish-drama3",
+    "indextts2", "f5", "higgs", "breeze", "indic-mio", "magpie",
+    "magpie-coreml", "moss-nano", "fireredtts3", "moss-voicegenerator")
+
+SAY_VOICES: list[dict] | None = None
+
+
+def say_voices() -> list[dict]:
+    """macOS say 可用嗓音：[{name, locale}]（首次调用会读系统嗓音表，之后缓存）。"""
+    global SAY_VOICES
+    if SAY_VOICES is not None:
+        return SAY_VOICES
+    rows: list[dict] = []
+    try:
+        out = subprocess.check_output(["say", "-v", "?"], timeout=8,
+                                      text=True, errors="replace")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                rows.append({"name": parts[0], "locale": parts[1]})
+    except Exception:
+        rows = []
+    SAY_VOICES = rows
+    return rows
+
+
+def _dir_size(p: Path, cap: int = 4000) -> int:
+    """目录内文件总大小（只统计前 cap 个文件，避免超大目录拖慢界面）。"""
+    total = 0
+    n = 0
+    try:
+        for f in p.rglob("*"):
+            if f.is_file():
+                try:
+                    total += f.stat().st_size
+                except Exception as e:
+                    error_log.swallow("backends._dir_size", e)
+                n += 1
+                if n >= cap:
+                    break
+    except Exception as e:
+        error_log.swallow("backends._dir_size", e)
+    return total
+
+
+def _engine_of(name: str) -> str:
+    """按模型名猜它属于哪个 speech 引擎；猜不出返回空（组件/未知）。"""
+    n = name.lower()
+    for key, eng in (("cosyvoice", "cosyvoice"), ("qwen3", "qwen3"),
+                     ("firered", "fireredtts3"), ("moss", "moss-nano"),
+                     ("pocket", "pocket"), ("voxcpm", "voxcpm2"),
+                     ("indextts", "indextts2"), ("breeze", "breeze"),
+                     ("magpie", "magpie"), ("fish", "fish-drama3"),
+                     ("voxtral", "voxtral"), ("indic", "indic-mio"),
+                     ("higgs", "higgs"), ("f5", "f5")):
+        if key in n:
+            return eng
+    return ""
+
+
+def speech_models(vals: dict | None = None) -> list[dict]:
+    """真正可用的本机语音模型：本地 bundle + speech CLI 的模型缓存。
+
+    只保留「确实有权重」的目录（空壳目录、只有 refs 的 HF 缓存、speaker 编码器
+    这类组件都会被过滤掉），避免又出现「怎么装了这么多模型」。
+    """
+    cfg_bundle = str((vals or {}).get("TTS_BUNDLE_DIR") or "").strip()
+    key = f"speech_models|{cfg_bundle}|{os.environ.get('HF_HOME', '')}|{Path.home()}"
+    return _cached(key, lambda: _scan_speech_models(cfg_bundle), ttl=8.0)
+
+
+def _scan_speech_models(cfg_bundle: str = "") -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(path: Path, kind: str, engine: str = "") -> None:
+        key = str(path.resolve())
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"name": path.name, "path": key, "kind": kind,
+                    "engine": engine or _engine_of(path.name)})
+
+    def add_hf(path: Path, kind: str, engine: str = "") -> None:
+        # HF 缓存目录名是 models--org--repo；展示时还原成 org/repo
+        key = str(path.resolve())
+        if key in seen:
+            return
+        seen.add(key)
+        disp = path.name[len("models--"):].replace("--", "/") \
+            if path.name.startswith("models--") else path.name
+        out.append({"name": disp, "path": key, "kind": kind,
+                    "engine": engine or _engine_of(disp)})
+
+    # 1) 本地 CosyVoice bundle（含 llm.safetensors 才算完整）
+    for base in (Path.home() / "ai-models", Path.home() / "models"):
+        try:
+            for p in sorted(base.glob("*")):
+                if (p / "llm.safetensors").is_file():
+                    add(p, "bundle", "cosyvoice")
+        except Exception as e:
+            error_log.swallow("backends._scan_speech_models", e)
+    if cfg_bundle:
+        p = Path(cfg_bundle).expanduser()
+        if (p / "llm.safetensors").is_file():
+            add(p, "bundle", "cosyvoice")
+
+    # 2) speech CLI 下载缓存（HF 结构：models/<org>/<repo>）
+    cache = Path.home() / "Library" / "Caches" / "qwen3-speech" / "models"
+    try:
+        for org in sorted(cache.iterdir()):
+            if not org.is_dir():
+                continue
+            for repo in sorted(org.iterdir()):
+                if not repo.is_dir():
+                    continue
+                if _dir_size(repo) < 20 * 1024 * 1024:   # 空壳/半截下载
+                    continue
+                eng = _engine_of(repo.name)
+                if not eng:                              # speaker 编码器等组件
+                    continue
+                add(repo, "cache", eng)
+    except Exception as e:
+        error_log.swallow("backends._scan_speech_models", e)
+
+    # 3) 标准 HuggingFace 缓存（refs 目录没有权重，只有 snapshot 才算）
+    hub = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")) / "hub"
+    try:
+        for repo in sorted(hub.glob("models--*")):
+            snap = repo / "snapshots"
+            if not snap.is_dir():
+                continue
+            size = _dir_size(snap)
+            if size < 20 * 1024 * 1024:
+                continue
+            eng = _engine_of(repo.name)
+            if not eng:
+                continue
+            add_hf(repo, "hf", eng)
+    except Exception as e:
+        error_log.swallow("backends._scan_speech_models", e)
+
+    return out
+
+
+def speech_bundles() -> list[str]:
+    """兼容旧调用：本机可用 bundle 目录。"""
+    return [m["path"] for m in speech_models() if m["kind"] == "bundle"]
+
+
+def get(name: str, vals: dict) -> Backend | None:
+    return next((b for b in build(vals) if b.name == name), None)
+
+
+# ---------------------------------------------------------------- status
+def _comfy_stats(b: Backend) -> dict:
+    origin, _ = _base_of(b.base)
+    st = _http_json(origin + "/system_stats", timeout=1.5)
+    queue = {}
+    try:
+        queue = _http_json(origin + "/queue", timeout=1.5)
+    except Exception as e:
+        error_log.swallow("backends._comfy_stats", e)
+    ram_free = None
+    try:
+        ram_free = (st.get("system") or {}).get("ram_free")
+    except Exception as e:
+        error_log.swallow("backends._comfy_stats", e)
+    return {
+        "running": True,
+        "version": (st.get("system") or {}).get("comfyui_version", ""),
+        "queue_running": len(queue.get("queue_running", []) or []),
+        "queue_pending": len(queue.get("queue_pending", []) or []),
+        "ram_free": ram_free,
+    }
+
+
+def _openai_stats(b: Backend) -> dict:
+    u = b.base.rstrip("/")
+    if not u.endswith("/v1"):
+        u += "/v1"
+    obj = _http_json(u + "/models", timeout=1.5)
+    ids = [m.get("id", "") for m in (obj.get("data") or []) if isinstance(m, dict)]
+    return {"running": True, "served_models": ids, "served_count": len(ids)}
+
+
+def status(b: Backend, ws: Path) -> dict:
+    _, hp = _base_of(b.base)
+    host, _, port = hp.partition(":")
+    pid = _read_pid(ws, b.name)
+    pid_ok = bool(pid and _alive(pid) and _pid_matches(pid, b.start))
+    all_models = models(b)
+    info: dict[str, Any] = {
+        "name": b.name, "kind": b.kind, "base": b.base,
+        "running": False,
+        "port_open": _port_open(host, int(port or 0)),
+        "pid": pid if pid_ok else 0,
+        "can_start": bool(b.start),
+        "can_stop": bool(b.stop) or pid_ok,
+        "models": [Path(p).name for p in all_models[:40]],
+        "current_model": b.model if b.kind == "openai" else "",
+        "mode": b.mode,
+        "engine": b.engine,
+    }
+    # 按目录分组（只有 ComfyUI 的模型是文件；LM Studio 给的是模型 key）
+    groups: dict[str, list[str]] = {}
+    if b.kind == "comfyui":
+        for p in all_models[:80]:
+            pp = Path(p)
+            groups.setdefault(pp.parent.name, []).append(pp.name)
+    info["model_groups"] = groups
+    # 按次合成的语音没有进程可探；直接报它当前用哪个声音/模型
+    if b.name == "tts" and b.mode != "process":
+        info["models"] = [b.model] if b.model else []
+        return info
+    # 端口没开 = 明确「未运行」，不是错误；只有端口开着但探活失败才算异常
+    if not info["port_open"]:
+        return info
+    try:
+        if b.kind == "comfyui":
+            info.update(_comfy_stats(b))
+        elif b.kind == "openai":
+            info.update(_openai_stats(b))
+            # lms CLI 找不到时（打包 app 的 PATH 很短），至少用 /v1/models 的列表顶上
+            if not info.get("models") and info.get("served_models"):
+                info["models"] = list(info["served_models"])
+        else:
+            info["running"] = True
+    except Exception as e:
+        info["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        info["running"] = False
+    return info
+
+
+def status_all(vals: dict, ws: Path) -> list[dict]:
+    """并行探测所有后端（每个后端的 HTTP 探活互不阻塞），结果顺序与 build 一致。"""
+    bs = build(vals)
+    if not bs:
+        return []
+    loaded = loaded_models(vals)
+    out: list[dict] = [{} for _ in bs]
+
+    def _probe(i: int, b: Backend):
+        try:
+            info = status(b, Path(ws))
+        except Exception as e:
+            info = {"name": b.name, "kind": b.kind, "running": False,
+                    "error": f"{type(e).__name__}: {str(e)[:160]}"}
+        if b.name == "llm":
+            info["loaded"] = loaded
+        out[i] = info
+
+    with ThreadPoolExecutor(max_workers=min(4, len(bs)),
+                            thread_name_prefix="backend-probe") as ex:
+        for i, b in enumerate(bs):
+            ex.submit(_probe, i, b)
+    return out
+
+
+# ---------------------------------------------------------------- models
+def _dir_sig(d: str):
+    try:
+        st = Path(d).stat()
+        return (d, st.st_mtime_ns)
+    except Exception:
+        return (d, 0)
+
+
+def models(b: Backend) -> list[str]:
+    """已安装的模型（文件 / 目录清单），不依赖后端是否在跑。带短 TTL 缓存；
+    目录 mtime 变化会自动失效，新装模型不必等缓存过期。"""
+    sig = tuple(_dir_sig(d) for d in b.models_dirs)
+
+    def _scan() -> tuple[str, ...]:
+        found: list[str] = []
+        for d in b.models_dirs:
+            try:
+                for p in sorted(Path(d).iterdir()):
+                    if p.name.startswith(("put_", ".")) or p.name == "__pycache__":
+                        continue
+                    if p.is_file() or p.is_dir():
+                        found.append(str(p))
+            except Exception as e:
+                error_log.swallow("backends.models._scan", e)
+        if b.kind == "openai" and b.name == "llm":
+            found.extend(_lms_models())
+        return tuple(found)
+
+    key = f"models|{b.name}|{b.kind}|{sig}"
+    return list(_cached(key, _scan, ttl=5.0))
+
+
+def _lms_models() -> list[str]:
+    def _run() -> tuple[str, ...]:
+        lms = _lms_bin()
+        if not lms:
+            return ()
+        try:
+            raw = subprocess.check_output([lms, "ls", "--json"], timeout=4,
+                                          stderr=subprocess.DEVNULL).decode()
+            obj = json.loads(raw)
+            if isinstance(obj, list):
+                out = []
+                for x in obj:
+                    if isinstance(x, dict):
+                        # 只要对话模型；embedding 之类不在 LM Studio 的模型页里显示
+                        if str(x.get("type") or "llm").lower() != "llm":
+                            continue
+                        out.append(str(x.get("modelKey") or x.get("path") or x))
+                    else:
+                        out.append(str(x))
+                return tuple(out)
+        except Exception as e:
+            error_log.swallow("backends._lms_models._run", e)
+        return ()
+
+    return list(_cached("lms_ls", _run, ttl=8.0))
+
+
+def loaded_models(vals: dict) -> list[str]:
+    """当前真正驻留内存的模型：LM Studio 用 lms ps，ComfyUI 无稳定接口则返回空。"""
+    def _run() -> tuple[str, ...]:
+        lms = _lms_bin()
+        if not lms:
+            return ()
+        try:
+            raw = subprocess.check_output([lms, "ps", "--json"], timeout=4,
+                                          stderr=subprocess.DEVNULL).decode().strip()
+            obj = json.loads(raw or "[]")
+            return tuple(str(x.get("identifier") or x.get("modelKey") or x)
+                         for x in obj if isinstance(x, dict))
+        except Exception:
+            return ()
+
+    return list(_cached("lms_ps", _run, ttl=4.0))
+
+
+# ---------------------------------------------------------------- control
+def _wait(b: Backend, ws: Path, want: bool, timeout: float) -> bool:
+    deadline = time.time() + max(3.0, timeout)
+    while time.time() < deadline:
+        try:
+            ok = bool(status(b, ws).get("running")) == want
+        except Exception:
+            ok = False
+        if ok:
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def start(b: Backend, ws: Path, timeout: float = 90.0) -> dict:
+    st = status(b, ws)
+    if st.get("running"):
+        return {"ok": True, "already": True, "status": st}
+    if not b.start:
+        return {"ok": False, "error": "no_start_command", "status": st}
+    clear_cache()
+    logf = None
+    try:
+        if b.log:
+            Path(b.log).parent.mkdir(parents=True, exist_ok=True)
+            logf = open(b.log, "a", encoding="utf-8", errors="replace")
+        popen_kw: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kw["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kw["start_new_session"] = True
+        proc = subprocess.Popen(b.start, cwd=b.workdir or None,
+                                stdout=logf or subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT if logf else subprocess.DEVNULL,
+                                **popen_kw)
+        _write_pid(ws, b.name, proc.pid)
+        # 守护线程及时回收子进程，避免它退出后变僵尸（Popen 对象被 GC 时也不会报警）
+        threading.Thread(target=proc.wait, daemon=True,
+                         name=f"backend-reap-{b.name}").start()
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    finally:
+        if logf is not None:
+            try:
+                logf.close()
+            except Exception as e:
+                error_log.swallow("backends.start", e)
+    ok = _wait(b, ws, True, timeout)
+    clear_cache()
+    return {"ok": ok, "pid": _read_pid(ws, b.name),
+            "error": "" if ok else "start_timeout", "status": status(b, ws)}
+
+
+def stop(b: Backend, ws: Path, timeout: float = 20.0) -> dict:
+    st = status(b, ws)
+    pid = _read_pid(ws, b.name)
+    if pid and not _alive(pid):
+        _clear_pidfile(ws, b.name)          # 陈旧 pidfile：进程早就不在了
+        pid = 0
+    if pid and _alive(pid) and b.start and not _pid_matches(pid, b.start):
+        # PID 被别的进程复用了：绝不误杀，清掉失效 pidfile
+        _clear_pidfile(ws, b.name)
+        pid = 0
+    if not st.get("running") and not st.get("pid") and not pid:
+        return {"ok": True, "already": True, "status": st}
+    if not b.stop and not pid:
+        # 外部启动、又没声明停止命令：应用只能看不能停
+        return {"ok": False, "error": "no_stop_command", "status": st}
+    clear_cache()
+    if b.stop:
+        try:
+            subprocess.run(b.stop, timeout=timeout, capture_output=True)
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    pid = _read_pid(ws, b.name)
+    if pid and _alive(pid):
+        if b.start and not _pid_matches(pid, b.start):
+            _clear_pidfile(ws, b.name)
+            pid = 0
+    if pid and _alive(pid):
+        if os.name == "nt":
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=10)
+            except Exception as e:
+                error_log.swallow("backends.stop", e)
+        else:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception as e:
+                    error_log.swallow("backends.stop", e)
+        if not _wait(b, ws, False, 8):
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except Exception as e:
+                        error_log.swallow("backends.stop", e)
+    ok = _wait(b, ws, False, timeout)
+    _clear_pidfile(ws, b.name)
+    clear_cache()
+    return {"ok": ok, "error": "" if ok else "stop_timeout", "status": status(b, ws)}
+
+
+def free_comfy(vals: dict) -> dict:
+    """让 ComfyUI 释放已加载模型（任务结束后腾内存）。"""
+    b = get("comfyui", vals)
+    if b is None:
+        return {"ok": False, "error": "no_backend"}
+    origin, _ = _base_of(b.base)
+    try:
+        _http_json(origin + "/free", timeout=5,
+                   payload={"unload_models": True, "free_memory": True})
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+
+
+# ---------------------------------------------------------------- sleep / wake
+def state_path(ws: Path) -> Path:
+    return Path(ws) / STATE_NAME
+
+
+def read_state(ws: Path) -> dict:
+    try:
+        return json.loads(state_path(ws).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_state(ws: Path, obj: dict) -> None:
+    try:
+        state_path(ws).write_text(json.dumps(obj, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+    except Exception as e:
+        error_log.swallow("backends._write_state", e)
+
+
+def _unload_cmd(vals: dict) -> list[str]:
+    custom = _split(vals.get("BACKEND_LLM_UNLOAD_CMD") or "")
+    if custom:
+        return custom
+    lms = _lms_bin()
+    return [lms, "unload", "--all"] if lms else []
+
+
+def _wake_cmd(vals: dict) -> list[str]:
+    """唤醒命令；默认留空 —— LM Studio 会在下一次请求时按需加载。"""
+    return _split(vals.get("BACKEND_LLM_WAKE_CMD") or "")
+
+
+def sleep_llm(ws: Path, vals: dict, *, reason: str = "media",
+              run_id: str = "") -> dict:
+    """卸载本地模型以腾内存；失败不阻塞调用方（返回 ok=False 供上层提示）。"""
+    cmd = _unload_cmd(vals)
+    if not cmd:
+        return {"ok": False, "error": "no_unload_command"}
+    try:
+        proc = subprocess.run(cmd, timeout=45, capture_output=True, text=True)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        ok = proc.returncode == 0
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    _write_state(ws, {"ts": round(time.time(), 3), "reason": reason,
+                      "run_id": run_id, "cmd": cmd,
+                      "model": vals.get("LOCAL_MODEL") or ""})
+    clear_cache()
+    return {"ok": ok, "cmd": cmd, "output": out[-400:],
+            "loaded": loaded_models(vals)}
+
+
+def wake_llm(ws: Path, vals: dict) -> dict:
+    """唤醒：有显式命令就执行，否则靠服务按需加载；成功后才清状态。
+
+    不在这里自动 `lms server start`：休眠只卸载模型，从不停止服务；
+    服务本来就没起的话说明它之前就是停的，交给用户在面板里启。
+    唤醒失败时保留状态文件（记 wake_attempts），下次还能重试/提示。
+    """
+    cmd = _wake_cmd(vals)
+    out = ""
+    rc = 0
+    if cmd:
+        try:
+            proc = subprocess.run(cmd, timeout=90, capture_output=True, text=True)
+            rc = int(proc.returncode or 0)
+            out = ((proc.stdout or "") + (proc.stderr or ""))[-400:]
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+    b = get("llm", vals)
+    ok = True
+    if b is not None:
+        try:
+            ok = bool(status(b, ws).get("running"))
+        except Exception:
+            ok = False
+    if cmd and rc != 0 and ok:
+        # 自定义唤醒命令失败但服务本来就在跑：仍视为服务可用
+        pass
+    clear_cache()
+    if not ok:
+        st = read_state(ws)
+        if st:
+            st["wake_attempts"] = int(st.get("wake_attempts", 0)) + 1
+            st["last_wake_ts"] = round(time.time(), 3)
+            _write_state(ws, st)
+        return {"ok": False, "cmd": cmd, "output": out,
+                "error": "backends.wake.llm_not_running"}
+    try:
+        state_path(ws).unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        error_log.swallow("backends.wake_llm", e)
+    return {"ok": True, "cmd": cmd, "output": out}

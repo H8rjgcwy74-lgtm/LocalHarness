@@ -9,6 +9,7 @@ i18n.py — Local Harness 界面双语字典（中文 / English）。
 """
 
 from __future__ import annotations
+import error_log
 
 import os
 from pathlib import Path
@@ -23,6 +24,11 @@ TEXT: dict[str, dict[str, str]] = {
     "splash.starting": {"zh": "正在启动本地工作区…", "en": "Starting local workspace…"},
     "app.title": {"zh": "Local Harness — 本地运行 · 私密工作区",
                   "en": "Local Harness — Local only · Private workspace"},
+    "app.close_background": {"zh": "关闭窗口时留在后台继续运行（后台任务不中断）",
+                             "en": "Keep running in the background when the window closes (tasks continue)"},
+    "app.quit_confirm_title": {"zh": "退出 Local Harness", "en": "Quit Local Harness"},
+    "app.quit_confirm_body": {"zh": "还有后台任务或回复正在进行（{n} 个任务）。退出会取消它们，确定退出吗？",
+                              "en": "Background tasks or a reply are still running ({n} task(s)). Quitting will cancel them. Quit anyway?"},
     "brand.sub": {"zh": "本地运行 · 私密工作区",
                   "en": "Local only · Private workspace"},
     "sessions": {"zh": "会 话", "en": "SESSIONS"},
@@ -73,8 +79,8 @@ TEXT: dict[str, dict[str, str]] = {
                            "en": "Auto-approve read-only commands (ls / cat / grep, workspace only)"},
     "perm.auto_readonly_hint": {"zh": "仅 POSIX；拒绝管道、重定向、通配符、~ 和 workspace 外路径；其余命令仍需确认。",
                                 "en": "POSIX only; pipes, redirects, globs, ~ and paths outside the workspace are refused; everything else still asks."},
-    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（只注册你勾选的工具，每次调用都需你确认）",
-                       "en": "Allow the agent to call MCP tools (only tools you tick are registered; every call needs your confirmation)"},
+    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（BETA）（只注册你勾选的工具，每次调用都需你确认）",
+                       "en": "Allow the agent to call MCP tools (BETA) (only tools you tick are registered; every call needs your confirmation)"},
     "mcp.manage": {"zh": "管理 MCP 工具…", "en": "Manage MCP tools…"},
     "mcp.title": {"zh": "MCP 工具管理（BETA）", "en": "MCP tools (BETA)"},
     "mcp.warn": {"zh": "⚠ MCP server 是以你的账户权限运行的外部进程：工作区限制、禁区目录、"
@@ -191,8 +197,8 @@ TEXT: dict[str, dict[str, str]] = {
     "close": {"zh": "关闭", "en": "Close"},
 
     # ---- 缓存清理 ----
-    "cache.clear": {"zh": "清理缓存", "en": "Clear cache"},
-    "cache.title": {"zh": "清理缓存", "en": "Clear cache"},
+    "cache.clear": {"zh": "清理缓存（BETA）", "en": "Clear cache (BETA)"},
+    "cache.title": {"zh": "清理缓存（BETA）", "en": "Clear cache (BETA)"},
     "cache.ask": {"zh": "清理文档缓存、旧缩略图临时文件和内存图片缓存？\n会话、审计、长期记忆、任务记录不会受影响，缓存会在需要时自动重建。",
                   "en": "Clear document cache, old thumbnail temp files and in-memory images?\nSessions, audit, memory and task records are untouched; caches rebuild on demand."},
     "cache.done": {"zh": "已清理：{disk}；内存图片 {mem} 项",
@@ -269,6 +275,103 @@ TEXT: dict[str, dict[str, str]] = {
     "settings.sub.media": {"zh": "媒体", "en": "Media"},
     "settings.sub.task": {"zh": "任务与超时", "en": "Tasks & timeouts"},
     "settings.sub.tts": {"zh": "语音", "en": "Voice"},
+    "settings.sub.backend": {"zh": "后端", "en": "Backends"},
+    # ---- 后端控制台 ----
+    "backend.title": {"zh": "后端与模型", "en": "Backends & models"},
+    "backend.refresh": {"zh": "刷新", "en": "Refresh"},
+    "backend.start": {"zh": "启动", "en": "Start"},
+    "backend.stop": {"zh": "停止", "en": "Stop"},
+    "backend.log": {"zh": "日志", "en": "Logs"},
+    "backend.free": {"zh": "释放内存", "en": "Free memory"},
+    "backend.status.running": {"zh": "运行中", "en": "Running"},
+    "backend.status.stopped": {"zh": "未运行", "en": "Stopped"},
+    "backend.status.unknown": {"zh": "状态未知", "en": "Unknown"},
+    "backend.status.ondemand": {"zh": "按次合成", "en": "On demand"},
+    "backend.status.off": {"zh": "未启用", "en": "Disabled"},
+    "backend.status.starting": {"zh": "启动中…", "en": "Starting…"},
+    "backend.status.stopping": {"zh": "停止中…", "en": "Stopping…"},
+    "backend.models": {"zh": "{n} 个模型", "en": "{n} models"},
+    "backend.served": {"zh": "服务 {n} 个", "en": "served {n}"},
+    "backend.role.comfyui": {"zh": "图片 / 视频生成 · ComfyUI",
+                             "en": "Image / video · ComfyUI"},
+    "backend.role.llm": {"zh": "本地语言模型 · LM Studio / OpenAI 兼容",
+                         "en": "Local model · LM Studio / OpenAI-compatible"},
+    "backend.role.tts": {"zh": "语音合成", "en": "Speech synthesis"},
+    "backend.queue": {"zh": "队列 {r} 运行 / {p} 等待",
+                      "en": "queue {r} running / {p} waiting"},
+    "backend.ram_free": {"zh": "可用内存 {g} GB", "en": "{g} GB free"},
+    "backend.installed": {"zh": "已安装 {n} 个", "en": "{n} installed"},
+    "backend.loaded_count": {"zh": "已加载 {n} 个", "en": "{n} loaded"},
+    "backend.ondemand": {"zh": "ComfyUI 按需加载：进程在跑即可，无需常驻",
+                         "en": "ComfyUI loads models on demand; the process only needs to be up"},
+    "backend.no_models": {"zh": "没有发现模型文件", "en": "No model files found"},
+    "backend.models_label": {"zh": "模型", "en": "Models"},
+    "backend.loaded_none": {"zh": "当前没有模型驻留内存", "en": "No model is loaded right now"},
+    "backend.only_supported": {"zh": "只列出需要常驻进程的本机后端（ComfyUI / 模型服务 / OpenAI 兼容语音）；say 与 speech CLI 直接合成，不需要后台进程，因此不在此列。",
+                               "en": "Only local backends that need a resident process are listed (ComfyUI / model server / OpenAI-compatible speech); the say and speech CLIs synthesise directly and need no process."},
+    "backend.more": {"zh": "还有 {n} 个…", "en": "+{n} more"},
+    "backend.models_summary": {"zh": "模型：{x}", "en": "Models: {x}"},
+    "backend.models_n": {"zh": "模型 {n} 个", "en": "{n} models"},
+    "backend.loaded_none_short": {"zh": "未加载", "en": "none loaded"},
+    "backend.view_models": {"zh": "查看模型…", "en": "View models…"},
+    "backend.dialog.title": {"zh": "{name} · 模型", "en": "{name} · models"},
+    "backend.dialog.model": {"zh": "模型", "en": "Model"},
+    "backend.dialog.target": {"zh": "填到哪", "en": "Paste into"},
+    "backend.dialog.copy_hint": {"zh": "双击复制模型名", "en": "Double-click to copy"},
+    "backend.target.image": {"zh": "媒体·模型", "en": "Media · Model"},
+    "backend.target.chroma": {"zh": "媒体·模型", "en": "Media · Model"},
+    "backend.target.diffusion": {"zh": "媒体·模型", "en": "Media · Model"},
+    "backend.target.video": {"zh": "媒体·视频模型", "en": "Media · Video model"},
+    "backend.target.i2v": {"zh": "媒体·图生视频模型", "en": "Media · I2V model"},
+    "backend.target.vae": {"zh": "媒体·视频 VAE", "en": "Media · Video VAE"},
+    "backend.target.clip": {"zh": "媒体·视频 CLIP", "en": "Media · Video CLIP"},
+    "backend.target.auto": {"zh": "", "en": ""},
+    "backend.target.llm": {"zh": "设置·模型", "en": "Settings · Model"},
+    "backend.target.llm_current": {"zh": "设置·模型 · 当前", "en": "Settings · Model · current"},
+    "backend.target.tts": {"zh": "设置·语音", "en": "Settings · Voice"},
+    "backend.target.tts_voice": {"zh": "语音·声音", "en": "Voice · Speaker"},
+    "backend.target.tts_engine": {"zh": "语音·引擎", "en": "Voice · Engine"},
+    "tts.catalog_hint": {"zh": "只列本机已安装且可用的语音模型（空目录会自动忽略）；其它引擎在「设置 → 语音」里选，首次使用时才下载。",
+                         "en": "Only speech models that are installed and usable are listed (empty folders are ignored); other engines are chosen in Settings → Voice and download on first use."},
+    "backend.target.tts_model": {"zh": "语音·模型", "en": "Voice · Model"},
+    "backend.target.tts_bundle": {"zh": "本地模型 · 自动使用",
+                                  "en": "Local model · used automatically"},
+    "backend.current_short": {"zh": "当前", "en": "current"},
+    "backend.tts_available": {"zh": "未启用 · 本机已安装 {n} 个语音模型",
+                              "en": "Disabled · {n} speech models installed"},
+    "backend.no_fillable": {"zh": "没有需要填写的模型", "en": "No models to fill in"},
+    "backend.click_copy": {"zh": "点击模型名复制，直接填到「媒体」配置里",
+                           "en": "Click a model name to copy it into the media settings"},
+    "backend.copied": {"zh": "已复制：{name}", "en": "Copied: {name}"},
+    "backend.loaded": {"zh": "已加载：{x}", "en": "Loaded: {x}"},
+    "backend.sleep.label": {"zh": "媒体任务期间休眠本地模型",
+                            "en": "Suspend the local model during media tasks"},
+    "backend.sleep.hint": {"zh": "提交前卸载（lms unload --all），任务结束、失败或取消后都会唤醒；唤醒依赖服务按需加载。",
+                           "en": "Unloads before submitting (lms unload --all) and wakes when the task ends, fails or is cancelled; wake-up relies on on-demand loading."},
+    "backend.allow.label": {"zh": "允许 agent 启停后端（每条需你确认）",
+                            "en": "Allow the agent to start/stop backends (each call needs your confirmation)"},
+    "backend.allow.hint": {"zh": "agent 不能启停它自己正在用的模型；模型的启动只能由你点。",
+                           "en": "The agent cannot start or stop the model it is running on; starting the model is yours to click."},
+    "backend.started": {"zh": "已启动", "en": "Started"},
+    "backend.stopped": {"zh": "已停止", "en": "Stopped"},
+    "backend.fail": {"zh": "操作失败：{e}", "en": "Failed: {e}"},
+    "backend.sleep.ok": {"zh": "已卸载本地模型，媒体结束后自动唤醒",
+                         "en": "Local model unloaded; it will wake after the media task"},
+    "backend.sleep.fail": {"zh": "卸载失败：{e}", "en": "Unload failed: {e}"},
+    "backend.wake.ok": {"zh": "已唤醒本地模型", "en": "Local model is back"},
+    "backend.wake.fail": {"zh": "唤醒失败：{e}", "en": "Wake failed: {e}"},
+    "backend.wake.llm_off": {"zh": "本地模型服务未运行：请先在「后端」页启动，模型会按需加载",
+                             "en": "The local model server is not running: start it in Backends; the model loads on demand"},
+    "backend.freed": {"zh": "已请求 ComfyUI 释放模型内存", "en": "Asked ComfyUI to free model memory"},
+    "backend.no_cmd": {"zh": "没有可用的启动命令", "en": "No start command available"},
+    "backend.err.no_stop_command": {"zh": "该进程是外部启动的，且没有配置停止命令",
+                                    "en": "This process was started outside the app and has no stop command"},
+    "backend.err.no_start_command": {"zh": "没有可用的启动命令",
+                                     "en": "No start command available"},
+    "backend.err.start_timeout": {"zh": "启动超时", "en": "Start timed out"},
+    "backend.err.stop_timeout": {"zh": "停止超时", "en": "Stop timed out"},
+    "backend.agent_llm_denied": {"zh": "agent 不能启停自己正在使用的模型",
+                                 "en": "The agent cannot start or stop the model it is running on"},
     "section.local": {"zh": "本地模型", "en": "Local model"},
     "section.cloud": {"zh": "云模型（仅用于搜索功能）",
                       "en": "Cloud model (search only)"},
@@ -281,8 +384,8 @@ TEXT: dict[str, dict[str, str]] = {
                         "en": "Allow agent to run code and shell commands (Bash / cmd, every command needs your confirmation)"},
     "perm.allow_skill_write": {"zh": "允许 agent 新建技能（只能新建、不可覆盖、不可改可信标记）",
                                "en": "Allow agent to create new skills (new only, no overwrite, cannot change trust)"},
-    "perm.allow_web_fetch": {"zh": "允许 agent 抓取网页（仅公网 http(s)，禁内网，每条需你确认）",
-                             "en": "Allow agent to fetch web pages (public http(s) only, no intranet, each call needs confirmation)"},
+    "perm.allow_web_fetch": {"zh": "允许 agent 抓取网页（BETA）（仅公网 http(s)，禁内网，每条需你确认）",
+                             "en": "Allow agent to fetch web pages (BETA) (public http(s) only, no intranet, each call needs confirmation)"},
     "perm.keywords": {"zh": "拦截关键词", "en": "Blocked keywords"},
     "perm.keywords_hint": {"zh": "逗号分隔，大小写不敏感。命令含任一关键词时在执行前直接拒绝、不弹确认。留空则恢复默认 .env,sk-。",
                            "en": "Comma-separated, case-insensitive. Commands containing any keyword are rejected before execution, without a confirmation prompt. Leave empty to restore the default .env,sk-."},
@@ -296,6 +399,10 @@ TEXT: dict[str, dict[str, str]] = {
     "tts.auto_read": {"zh": "自动朗读新回复", "en": "Auto-read new replies"},
     "field.tts_engine": {"zh": "引擎", "en": "Engine"},
     "tts.engine.off": {"zh": "关闭（不朗读）", "en": "Off (no speech)"},
+    "tts.model_hint": {"zh": "仅 qwen3 引擎生效：留空 = 默认模型 aufklarer/Qwen3-TTS-CoreML；也可填其它 Hugging Face 模型 ID。cosyvoice 等引擎忽略此字段（它们用模型目录 + 参考音色）。",
+                       "en": "Only used by the qwen3 engine: empty = default model aufklarer/Qwen3-TTS-CoreML; you may enter another Hugging Face model ID. Other engines such as cosyvoice ignore this field (they use a model directory plus a reference voice)."},
+    "tts.openai_hint": {"zh": "模型与音色由你的语音服务决定（常见如 tts-1 / alloy）；留空则用服务默认值。",
+                        "en": "Model and voice are defined by your speech service (e.g. tts-1 / alloy); leave empty to use the service defaults."},
     "tts.engine.speech": {"zh": "speech-swift（本地）", "en": "speech-swift (local)"},
     "tts.engine.openai": {"zh": "OpenAI 兼容接口（/v1/audio/speech）",
                           "en": "OpenAI-compatible (/v1/audio/speech)"},
@@ -335,6 +442,8 @@ TEXT: dict[str, dict[str, str]] = {
                           "en": "Background command timeout in seconds (also the cap)"},
     "field.task_wait": {"zh": "同回合等待上限（秒）",
                         "en": "Same-turn wait budget (seconds)"},
+    "field.child_timeout": {"zh": "后台子代理超时（秒）",
+                            "en": "Background child agent timeout (seconds)"},
     "field.media_image_timeout": {"zh": "图片生成超时（秒）",
                                   "en": "Image generation timeout (s)"},
     "field.media_video_timeout": {"zh": "视频生成超时（秒）",
@@ -605,8 +714,8 @@ def set_lang(lang: str, env_path: str | Path | None = None, persist: bool = True
     if persist and env_path:
         try:
             _write_env(Path(env_path), lang)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("i18n.set_lang", e)
     return _current
 
 
@@ -620,8 +729,8 @@ def load_from_env(env_path: str | Path | None = None) -> str:
                 if line.strip().startswith("HARNESS_LANG="):
                     val = line.split("=", 1)[1].strip().strip('"\'')
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("i18n.load_from_env", e)
     if val.strip().lower() in SUPPORTED:
         _current = val.strip().lower()
     return _current
@@ -645,8 +754,8 @@ def _write_env(path: Path, lang: str) -> None:
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
     try:
         path.chmod(0o600)
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("i18n._write_env", e)
 
 
 def t(key: str, **kwargs: Any) -> str:

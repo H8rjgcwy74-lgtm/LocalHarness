@@ -25,6 +25,7 @@ mcp_client.py — 极简 MCP stdio 客户端（零第三方依赖）
 治理（确认 / 关键词闸门 / 结果包裹 / 审计）在 harness_core 的工具工厂里。
 """
 from __future__ import annotations
+import error_log
 
 import json
 import os
@@ -152,13 +153,13 @@ class MCPServer:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 with p.open("a", encoding="utf-8", errors="replace") as f:
                     f.write(line + "\n")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_client.MCPServer._log", e)
         if self._on_log:
             try:
                 self._on_log(f"[mcp {self.name}] {text}\n")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_client.MCPServer._log", e)
 
     def _prepare_log(self):
         if self.log_dir is None:
@@ -169,8 +170,8 @@ class MCPServer:
         try:
             if p.exists() and p.stat().st_size > LOG_ROTATE_BYTES:
                 p.replace(p.with_suffix(".log.1"))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("mcp_client.MCPServer._prepare_log", e)
         self._log_path = p
 
     # ---------- 生命周期 ----------
@@ -251,18 +252,18 @@ class MCPServer:
             except Exception:
                 try:
                     proc.kill()
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("mcp_client.MCPServer.kill", e)
             try:
                 proc.wait(timeout=5)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_client.MCPServer.kill", e)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 try:
                     if stream is not None:
                         stream.close()
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("mcp_client.MCPServer.kill", e)
         self._fail_pending(MCPServerKilled(f"server '{self.name}' was killed ({reason})"))
         with self._lock:
             self._proc = None
@@ -423,8 +424,8 @@ class MCPServer:
                 line = raw.rstrip("\n")
                 if line:
                     self._log(f"stderr: {line[:500]}")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("mcp_client.MCPServer._stderr_loop", e)
 
     def _on_eof(self):
         """stdout 关闭：进程退出或被杀。"""
@@ -435,8 +436,8 @@ class MCPServer:
         if proc is not None:
             try:
                 proc.wait(timeout=2)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("mcp_client.MCPServer._on_eof", e)
         self._fail_pending(MCPError(f"server '{self.name}' exited"))
         with self._lock:
             if state in (_STATE_READY, _STATE_STARTING):

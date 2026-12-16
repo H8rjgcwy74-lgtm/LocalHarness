@@ -142,9 +142,9 @@
 | 允许新建技能 | `create_skill` | 只能新建，不能覆盖已有 skill、不能写 `.trusted` |
 | 允许抓取网页 | `web_fetch` | 仅公网 http(s)，防护见「技术细节 → 配置参考」 |
 | 允许调用 MCP | `mcp_<server>_<tool>` | 只含你在管理窗勾选的工具 |
-| BETA 后台 | `spawn_child` / `spawn_job` / `ask_user` | 后台子代理、后台纯命令、决策卡 |
-| BETA 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |
-| BETA 历史 | `search_history` / `read_history` | 只读回查会话记录 |
+| 后台 | `spawn_child` / `spawn_job` / `ask_user` | 后台子代理、后台纯命令、决策卡 |
+| 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |
+| 历史 | `search_history` / `read_history` | 只读回查会话记录 |
 
 工具返回**不静默截断**：`read_file`、`run_bash` / `run_cmd` / `run_python`、`spawn_job`、`list_dir`、`search_files`、`load_skill`、`load_memory` 都返回完整内容。唯一例外是历史遗留的不可读二进制（旧版误把图片等当文本读入）：喂给模型或摘要前会替换成带格式的占位符（如 `[unreadable binary content omitted; format: PNG image (.png); file: [name](path)]`），原始 jsonl 不变。
 
@@ -160,16 +160,16 @@
 
 启用 web-fetch 后额外注册 `compare_file_with_url(path, url, algo="sha256")`：流式下载公网文件并计算哈希，不落盘、不返回内容，直接返回本地/远端的大小与哈希以及 `same`；远端上限 512MB，受 SSRF、禁重定向、禁 URL 凭据、关键词闸门和逐次 GUI 确认约束，审计记 `file.compare_url`（只记域名、大小、哈希）。
 
-## 后台任务与编排（BETA）
+## 后台任务与编排
 
-agent 可发起的两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时上限在「设置 → 任务与超时」里配（agent 可传更小的值，0 = 默认），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；任务运行期间**同一回合会等待**（默认预算 3600 秒，`HARNESS_TASK_WAIT` 可调）：结果或用户中途插话一到就继续推理，不必新起对话；超出预算才先收尾，任务完成后再自动唤醒补送。「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤；Windows 用 `taskkill /T` 杀进程树）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态持久化在 `data/task_runs/`，只在开始/结束/取消三个点写盘。另有第三类 `MEDIA` 媒体任务，由用户在对话页直接提交，不走 agent/收件箱，完成即上屏。审计新增 `task.start/finish/fail/cancel/decision` 与 `exec.bash/exec.cmd/exec.python`（带 run_id 字段，hash 链覆盖）。
+agent 可发起的两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时上限在「设置 → 任务与超时」里配（agent 可传更小的值，0 = 默认），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；任务运行期间**同一回合会等待**（默认预算 3600 秒，`HARNESS_TASK_WAIT` 可调）：结果或用户中途插话一到就继续推理，不必新起对话；超出预算才先收尾，任务完成后再自动唤醒补送。「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤；Windows 用 `taskkill /T` 杀进程树）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态与完整结果持久化在 `data/task_runs/`（`index.json` + `<id>.json` + `<id>.out.txt`）：重启后已结束但未投递的结果补写回**发起时的会话**，运行中的标 `interrupted`；索引损坏会从逐条文件重建。结果按会话路由：当前会话的结果注入上下文并触发汇总；完成时已切到别的会话则直接写回原会话记录（不串台、不在错误会话触发模型回合）；自动汇总时模型不可用会先把注入结果落盘到会话记录。运行中的任务只能取消（结束后才能删）；取消、超时、退出都杀整个进程组。子代理单任务墙钟超时 `HARNESS_CHILD_TIMEOUT`（默认 1800 秒）。另有第三类 `MEDIA` 媒体任务，由用户在对话页直接提交，不走 agent/收件箱，完成即上屏。审计新增 `task.start/finish/fail/cancel/decision` 与 `exec.bash/exec.cmd/exec.python`（带 run_id 字段，hash 链覆盖）。
 
 ## 跨会话长期记忆 v2
 
-`data/memory/` 下分 `main.md`（用户级，**每次对话全文注入**，软上限 40 条 / 3000 字符）、`project-*.md`（工作项目）、`topic-*.md`（分类）；后两者只在注入块里给一行「名称 · 描述 · 条目数」的索引，全文用 `load_memory(name)` 取。条目格式 `- [id:7f3a][2026-12-11][agent][pref] 文本`（id 全局唯一、稳定不变；kind ∈ pref / project / pitfall / fact），解析容错：**不符合格式的手写行不再被静默丢弃**，作为自由行照常注入，面板标黄并提供「规范化」。
+`data/memory/` 下分 `main.md`（用户级，**每次对话全文注入**，软上限 40 条 / 3000 字符）、`project-*.md`（工作项目）、`topic-*.md`（分类）；后两者只在注入块里给一行「名称 · 描述 · 条目数」的索引，全文用 `load_memory(name)` 取。条目格式 `- [id:7f3a1c][2026-12-11][agent][pref] 文本`（新条目 6 位 hex、兼容旧 4 位；id 全局唯一、稳定不变；kind ∈ pref / project / pitfall / fact），解析容错：**不符合格式的手写行不再被静默丢弃**，作为自由行照常注入，面板标黄并提供「规范化」。
 
 - 工具：`save_memory(content, kind, file)` / `update_memory(id, content, kind)` / `forget_memory(id)` / `load_memory(name)` / `search_memory(query)`。新增时做相似检测（词/二元字 Jaccard ≥ 0.6），命中就提示改用 `update_memory`，避免矛盾越堆越多。
-- 门槛：关键词闸门 → **主 agent 弹确认**后落盘；**子代理一律进 `_pending.md` 队列**（带 run_id + 目标文件），面板批量批准/拒绝；设置 `HARNESS_MEMORY_CONFIRM=always 或 pending` 可让主 agent 也走队列。批准前队列内容不进注入，agent 会被告知「有 N 条待批准」。
+- 门槛：关键词闸门 → **主 agent 弹确认**后落盘；**子代理一律进 `_pending.md` 队列**（带 run_id + 目标文件），面板批量批准/拒绝；设置 `HARNESS_MEMORY_CONFIRM=always 或 pending` 可让主 agent 也走队列。批准前队列内容不进注入，agent 会被告知「有 N 条待批准」。同一操作重复入队会去重，队列上限 200 条；记忆文件写入均为原子替换，`main.md` 手工编辑超长时注入会截断并在面板提示。
 - 治理：`data/memory/` 已列入 `PROTECTED`（文件工具只读），**唯一写入口是记忆工具与面板**——否则开了全文件访问就能绕过闸门直接改记忆，等于长期投毒口；文件名校验只认 `main` / `project-*` / `topic-*`（无点号无斜杠），杜绝写到仓库别处。删除是软删除，进 `audit/memory_trash/` 可恢复。
 - 生命周期：文件级统计（条目数 / 最近更新 / `loads` / `last_loaded`）写在 `_stats.json`；超过 90 天既没被 `load_memory` 取过也没更新过的文件在面板标「沉睡」（`main` 每次都注入，永不算沉睡），可**一键整文件归档**到 `audit/memory_trash/`——原文逐字保留，恢复时同名文件已存在就拒绝覆盖，id 与现有条目冲突时自动重编号。
 - 审计：`memory.save/update/forget/load/search/cancelled` + `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`，带 file / id / 字符数 / sha，**不记正文**。
@@ -193,14 +193,14 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `harness.db` | SQLite 主库：消息、审计事件（WAL）；JSONL 作为导出/兼容快照 | 保护，agent 不可读 |
 | `audit/` | 审计事件 `events.jsonl`（导出/兼容） / `warnings.log` / `session_trash/` | 保护，agent 不可读 |
 | `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容） | 保护，agent 不可读 |
-| `logs/` | `errors.jsonl`（未预期错误 + traceback）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
+| `logs/` | `errors.jsonl`（未预期错误 + traceback）、`swallowed.jsonl`（被 except 吞掉的异常，限流聚合、轮转）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
 | `memory/` | 长期记忆：`main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **只读**；唯一写入口是记忆工具与面板 |
 | `workspace/sessions/<sid>/` | 每会话独立目录（`workspace/` + `uploads/`），组织约定 | 读写（不是权限边界） |
 | `task_runs/` | 后台任务记录 | 内部，agent 不可见 |
 | `cloud_cache/` | 云调用缓存 | 内部 |
 | `doc_cache/` | 文档解析缓存 | 内部 |
 
-`harness.db` 是消息与审计事件的主存储（SQLite WAL）；`sessions/*.jsonl` 与 `audit/events.jsonl` 保留为导出/兼容快照，首次启动会自动导入旧记录。普通运行错误写 `logs/errors.jsonl`（带 traceback），预期降级写 `logs/harness.log`；安全/权限事件仍只进审计链。
+`harness.db` 是消息与审计事件的主存储（SQLite WAL）；`sessions/*.jsonl` 与 `audit/events.jsonl` 保留为导出/兼容快照，首次启动会自动导入旧记录。普通运行错误写 `logs/errors.jsonl`（带 traceback），预期降级写 `logs/harness.log`；被 `except` 吞掉的异常统一记到 `logs/swallowed.jsonl`（同一位置每分钟最多原样 3 条、其余聚合计数）；安全/权限事件仍只进审计链。
 
 路径 `resolve()` 后校验在 workspace 内；`../` 和 symlink 逃逸拒绝。`audit/`、`sessions/` 和 `logs/` 对 agent 连读都不开放（防篡改、防止历史与内部错误外带）。`mcp_logs/`（以及 `mcp.json`、`.env`）与用户数据目录同级，不在 workspace 内，对 agent 不可读写。
 
@@ -399,13 +399,28 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - 目前只有对话页开关能直接调媒体，agent 还不能自己发起生成。
 - **安全**：Base URL 若填远程服务，提示词会发到那台机器。这是你自己配置的出网请求，不受 `ask_cloud` 闸门约束——只填你信任的地址。
 
+### 后端与模型（「设置 → 后端」）
+
+ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用只负责**探活、看库存、按命令启停**：
+
+- 列表显示每个后端的运行状态、ComfyUI 队列、可用内存与 PID；「启动 / 停止 / 释放内存 / 日志」执行本机声明好的命令（argv，不经 shell）。启动不需要开终端；应用启动的进程记 PID 可直接「停止」，停止前核对命令行，避免 PID 复用误杀。
+- 点每行的「查看模型…」打开清单：只列需要填写到设置里的模型并标出目标字段（如 `媒体·模型`、`媒体·视频模型`），双击复制；页面固定高度不需要滚动。
+- 外部启动且未配置停止命令的进程只能看不能停；状态靠探活，「进程活着」与「模型已加载」分开显示。
+- **语音默认不需要后台进程**：`say` / `speech` 按次合成，这一行显示「按次合成」与当前声音/模型；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
+- ComfyUI 目录默认自动探测 `~/ComfyUI`，可用 `BACKEND_COMFY_ROOT` 指定；模型服务默认用 `lms server start/stop`。探测与模型扫描带短 TTL 缓存。
+- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：提交前 `lms unload --all`，任务结束/失败/取消后自动唤醒（先 `/free` 释放 ComfyUI）；唤醒失败保留状态，服务启动后补唤醒。
+- **允许 agent 启停后端**（`HARNESS_ALLOW_BACKEND=1`）：注册 `backend_control`，每条需确认；agent 不能启停自己正在用的模型。`backend_status` 只读常驻。
+- 可选覆盖（空格分隔 argv）：`BACKEND_COMFY_START` / `BACKEND_COMFY_STOP` / `BACKEND_LLM_START` / `BACKEND_LLM_STOP` / `BACKEND_LLM_UNLOAD_CMD` / `BACKEND_LLM_WAKE_CMD`。
+
 ### 任务与超时（「设置 → 任务与超时」）
 
-四个值都可自己改，保存后立即生效（秒，1–86400）：
+以下配置都可自己改，保存后立即生效（超时单位秒，1–86400）：
 
 - **后台命令超时**（`HARNESS_JOB_TIMEOUT`，默认 600）：`run_bash` / `run_cmd` / `run_python` 的单次上限；也是 `spawn_job` 的默认值与上限（agent 传 0 用默认，传正数不得超过它）。
 - **同回合等待上限**（`HARNESS_TASK_WAIT`，默认 3600）：agent 一轮里最多等后台结果多久；超时先收尾，剩余结果由自动唤醒在下一轮补送。
+- **后台子代理超时**（`HARNESS_CHILD_TIMEOUT`，默认 1800）：`spawn_child` 单个子任务的墙钟上限。
 - **图片生成超时**（`MEDIA_IMAGE_TIMEOUT`，默认 600）与**视频生成超时**（`MEDIA_VIDEO_TIMEOUT`，默认 3600）：媒体任务的运行上限，超时任务标为失败并把原因上屏。
+- **关闭窗口时留在后台继续运行**（`CLOSE_TO_BACKGROUND`）：macOS 默认开启、Windows/Linux 默认关闭，任何平台都可设置（留空 = 平台默认）。留在后台时任务、自动唤醒与模型休眠看门狗继续工作；点 Dock 图标或再次启动应用恢复窗口（单实例锁）；真正退出用 Cmd+Q / 退出菜单（有任务先确认），关闭该选项后关窗即退出。
 
 ### 语音朗读（「设置 → 语音」）
 

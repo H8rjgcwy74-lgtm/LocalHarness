@@ -99,8 +99,8 @@ class AuditLogger:
         self._lock = threading.RLock()
         try:
             error_log.install_hooks(self.ws)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger.__init__", e)
         try:
             self.db = lh_db.connect(self.ws)
             lh_db.import_audit(self.db, self.path)
@@ -214,8 +214,8 @@ def read_events(ws: Path, limit: int = 200) -> list[dict]:
                     out.append(json.loads(line))
                 except Exception:
                     out.append({"event": "CORRUPT_LINE", "raw": line[:200]})
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("audit_log.read_events", e)
     return list(out)
 
 
@@ -289,15 +289,15 @@ class _AuditLogHandler(logging.Handler):
             with (self.audit.ws / "audit" / "warnings.log").open(
                     "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("audit_log._AuditLogHandler.emit", e)
         try:
             self.audit.log("warning", actor=record.name, data={
                 "level": record.levelname,
                 "message": record.getMessage()[:300],
             })
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("audit_log._AuditLogHandler.emit", e)
 
 
 _HANDLER: _AuditLogHandler | None = None

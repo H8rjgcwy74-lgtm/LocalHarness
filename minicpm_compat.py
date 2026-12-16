@@ -31,6 +31,7 @@ finish_reason=stop，于是 LangChain 的 create_agent 收不到工具调用，
 """
 
 from __future__ import annotations
+import error_log
 
 import json
 import re
@@ -158,8 +159,8 @@ def _set(msg: Any, attr: str, value: Any) -> None:
     except Exception:
         try:
             object.__setattr__(msg, attr, value)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("minicpm_compat._set", e)
 
 
 def _patch_message(msg: Any) -> None:
@@ -185,8 +186,8 @@ def _patch_message(msg: Any) -> None:
             meta = dict(getattr(msg, "response_metadata", None) or {})
             meta["finish_reason"] = "tool_calls"
             _set(msg, "response_metadata", meta)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("minicpm_compat._patch_message", e)
     except Exception:
         return
 
@@ -201,10 +202,10 @@ def _patch_result(result: Any) -> Any:
                 if getattr(gen, "message", None) is not None and \
                    getattr(gen.message, "tool_calls", None):
                     gen.finish_reason = "tool_calls"
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as e:
+                error_log.swallow("minicpm_compat._patch_result", e)
+    except Exception as e:
+        error_log.swallow("minicpm_compat._patch_result", e)
     return result
 
 
@@ -213,8 +214,8 @@ def _patch_chunk(chunk: Any) -> Any:
     MiniCPM XML 时补一次；多数流式场景由 _stream 的聚合兜底处理。"""
     try:
         _patch_message(chunk)
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("minicpm_compat._patch_chunk", e)
     return chunk
 
 
@@ -320,8 +321,8 @@ class ChatOpenAI(_BaseChatOpenAI):
             if hold:
                 try:
                     yield _clone_chunk(last, hold)
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("minicpm_compat.ChatOpenAI._stream", e)
             return
 
     # ---------- 异步非流式 ----------

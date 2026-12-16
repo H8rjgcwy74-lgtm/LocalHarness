@@ -8,6 +8,7 @@ GUI 内存缓存（PhotoImage）由 harness_gui 侧单独清空，本模块不�
 所有删除操作都有 try/except，任何单项失败不影响其它项、不抛异常打断 UI。
 """
 from __future__ import annotations
+import error_log
 
 import shutil
 import tempfile
@@ -50,8 +51,8 @@ def _count_tree(path: Path) -> tuple[int, int, int]:
                     size += p.stat().st_size
                 except OSError:
                     pass
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("cache_cleanup._count_tree", e)
     return files, dirs, size
 
 

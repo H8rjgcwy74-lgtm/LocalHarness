@@ -17,6 +17,7 @@ import tempfile
 import argparse
 import threading
 import queue
+import subprocess
 import webbrowser
 import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, simpledialog, messagebox, font as tkfont
@@ -28,6 +29,7 @@ from harness_core import (
 )
 import config_store
 import error_log
+import backends as _backends
 import skill_manager
 import tts
 import file_bridge
@@ -346,8 +348,8 @@ def _open_path(p: Path):
     try:
         webbrowser.open(p.resolve().as_uri())
         return
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("harness_gui._open_path", e)
     try:
         if sys.platform == "darwin":
             os.system(f'open "{p}"')
@@ -355,8 +357,8 @@ def _open_path(p: Path):
             os.startfile(str(p))  # type: ignore[attr-defined]
         else:
             os.system(f'xdg-open "{p}"')
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("harness_gui._open_path", e)
 
 
 def _round_points(x1, y1, x2, y2, r):
@@ -670,12 +672,16 @@ class HarnessGUI:
         self._resize_job = None
         try:
             self.agent.set_wake_callback(self._on_agent_wake)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI.__init__", e)
         try:
             self.agent.set_media_callback(self._on_media_event)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI.__init__", e)
+        try:
+            self.agent.set_backend_callback(self._on_backend_event)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI.__init__", e)
         self.session_sids: list[str] = []
         self._setting_sessions = False
         self._pending_action = None
@@ -697,8 +703,8 @@ class HarnessGUI:
         if _DND_AVAILABLE:
             try:
                 tkinterdnd2.TkinterDnD.require(root)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI.__init__", e)
         self._setup_style()
         self._build_ui()
         root.report_callback_exception = self._tk_exception
@@ -752,8 +758,8 @@ class HarnessGUI:
             if _w is not None:
                 try:
                     _w.bind("<MouseWheel>", self._on_focus_wheel, add="+")
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._build_ui", e)
 
         self._refresh_sessions()
         if self._ui_no_session:
@@ -897,15 +903,15 @@ class HarnessGUI:
                     ("selected", on_img), ("disabled", off_img),
                     ("selected disabled", on_img), width=16, height=16)
             indicator = "LHcheck.ind"
-        except Exception:
-            pass  # 图标不可用（PIL 缺失等）时退回 clam 原生指示框
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._setup_style", e)  # 图标不可用（PIL 缺失等）时退回 clam 原生指示框
         try:
             s.layout("TCheckbutton", [
                 ("Checkbutton.padding", {"sticky": "nswe", "children": [
                     (indicator, {"side": "left", "sticky": ""}),
                     ("Checkbutton.label", {"side": "left", "sticky": "w"})]})])
-        except Exception:
-            pass  # 布局覆盖失败时退回 clam 原生样式，不影响功能
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._setup_style", e)  # 布局覆盖失败时退回 clam 原生样式，不影响功能
 
         s.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, rowheight=29, borderwidth=0)
@@ -997,7 +1003,7 @@ class HarnessGUI:
         tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 9)).pack(anchor="w", pady=(3, 0))
         # 版本号（logo 标题下方）
-        tk.Label(txt, text="v1.0.5-BETA", bg=SIDE_BG, fg=SIDE_MUTED,
+        tk.Label(txt, text="v1.0.5", bg=SIDE_BG, fg=SIDE_MUTED,
                  font=("PingFang SC", 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
@@ -1207,12 +1213,12 @@ class HarnessGUI:
                             lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=self.task_list, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
         try:
             self._update_memory_badge()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._build_tasks_tab", e)
 
     def _clean_caches(self):
         """清理可重建缓存：磁盘 doc_cache + 旧缩略图临时目录 + 内存 PhotoImage 缓存。
@@ -1234,12 +1240,12 @@ class HarnessGUI:
         # 重建当前对话（缩略图/胶囊图会重新生成），并刷新任务列表
         try:
             self._reload_chat()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._clean_caches", e)
         try:
             self._refresh_tasks()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._clean_caches", e)
         self._toast(t("cache.done").format(
             disk=res.summary(), mem=n_mem))
 
@@ -1261,8 +1267,8 @@ class HarnessGUI:
             label += f" · {t('memory.badge_dormant', n=st['dormant'])}"
         try:
             btn.set_text(label)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._update_memory_badge", e)
 
     def _memory_search_pill(self, parent, var, hint, width=300, height=28):
         """记忆面板的搜索框：圆角胶囊 + 放大镜；聚焦只描一圈青色边，不整块变色。"""
@@ -1317,12 +1323,12 @@ class HarnessGUI:
             try:
                 if "combobox" in str(w.winfo_class()).lower():
                     return
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._memory_search_pill.click_outside", e)
             try:
                 cv.winfo_toplevel().focus_set()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._memory_search_pill.click_outside", e)
 
         ent.bind("<FocusIn>", focus_in)
         ent.bind("<FocusOut>", focus_out)
@@ -1432,8 +1438,8 @@ class HarnessGUI:
                      lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=listbox, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
 
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill="x", padx=16, pady=10)
@@ -1474,16 +1480,16 @@ class HarnessGUI:
                 norm_btn.pack_forget()
                 if st["file"] not in ("__pending__",) and store.issues(st["file"]):
                     norm_btn.pack(side="right", padx=(0, 6))
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._open_memory.render", e)
             try:
                 arch_btn.pack_forget()
                 n_dormant = sum(1 for f in files if f["dormant"] and f["name"] != "main")
                 if n_dormant:
                     arch_btn.set_text(t("memory.archive", n=n_dormant))
                     arch_btn.pack(side="right", padx=(0, 6))
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._open_memory.render", e)
             # ---- 左列：文件 ----
             tk.Label(left, text=t("memory.files"), bg=BG, fg=MUTED, anchor="w",
                      font=("PingFang SC", 9)).pack(fill="x", pady=(0, 4))
@@ -1801,8 +1807,8 @@ class HarnessGUI:
                  lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=box, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
 
         def render():
             for w in list(box.winfo_children()):
@@ -1832,8 +1838,8 @@ class HarnessGUI:
             if outer is not None:       # 恢复后让主面板的文件列表也跟着刷新
                 try:
                     outer()
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._memory_trash.refresh", e)
 
         render()
 
@@ -1933,10 +1939,11 @@ class HarnessGUI:
                           lambda rid=r.get("id"): (self.agent.runner.cancel(rid),
                                                    self._refresh_tasks()),
                           parent_bg=CARD, radius=8, padx=8).pack(side="left", padx=(0, 6))
-            self._btn(btns, t("task.delete"),
-                      lambda rid=r.get("id"): (self.agent.runner.delete(rid),
-                                               self._refresh_tasks()),
-                      parent_bg=CARD, radius=8, padx=8).pack(side="left")
+            else:
+                self._btn(btns, t("task.delete"),
+                          lambda rid=r.get("id"): (self.agent.runner.delete(rid),
+                                                   self._refresh_tasks()),
+                          parent_bg=CARD, radius=8, padx=8).pack(side="left")
         active = sum(1 for r in runs if r.get("status") in ("pending", "running"))
         summary = t("task.summary").format(total=len(runs), active=active)
         if mgr is not None:
@@ -1956,8 +1963,8 @@ class HarnessGUI:
             try:
                 self.root.after(0, self._after_mcp_change)
                 self.root.after(0, self._refresh_tasks)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._mcp_bg.worker", e)
         threading.Thread(target=worker, daemon=True).start()
 
     def _build_chat_tab(self, tab: tk.Frame):
@@ -1981,8 +1988,8 @@ class HarnessGUI:
                     w.dnd_bind("<<Drop>>", self._on_files_drop)
                     w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
                     w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         self.chat = scrolledtext.ScrolledText(
             self.chat_wrap, wrap="word", font=("PingFang SC", 12), bg=CARD, fg=TEXT,
             insertbackground=HEADING_FG, relief="flat", borderwidth=0, padx=18, pady=14,
@@ -2007,8 +2014,8 @@ class HarnessGUI:
                                 lambda e: setattr(self, "_chat_follow",
                                                   self._chat_at_bottom()),
                                 add="+")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         # 右侧消息导航：滑过原生滚动条弹出历史指令浮层（不额外占位，避免与滑块重合）
         self._nav_items = []          # [(mark_name, summary_text)]，按发送顺序
         self._nav_popup = None
@@ -2018,8 +2025,8 @@ class HarnessGUI:
             sb = self.chat.vbar  # ScrolledText 内建滚动条（3.12 起为 vbar）
             sb.bind("<Enter>", self._nav_show_popup)
             sb.bind("<Leave>", self._nav_schedule_hide)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         for tag, color, fnt in (
             ("you", CHAT_YOU, ("PingFang SC", 12, "bold")),
             ("agent", HEADING_FG, ("PingFang SC", 12)),
@@ -2058,8 +2065,8 @@ class HarnessGUI:
                                 lmargin1=52, lmargin2=52, rmargin=80)
         try:
             self.chat.tag_raise("tool_detail_indent")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         # ---- Markdown 内联样式 ----
         self.chat.tag_configure("md_bold", font=("PingFang SC", 12, "bold"))
         self.chat.tag_configure("md_italic", font=("PingFang SC", 12, "italic"))
@@ -2223,8 +2230,8 @@ class HarnessGUI:
                     # 光标在块内，或紧邻块首
                     if sn <= pos_n < en:
                         return (s_mark, e_mark)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._link_block_at_cursor", e)
         return None
 
     def _entry_delete_link_block(self, blk):
@@ -2243,8 +2250,8 @@ class HarnessGUI:
                 self.entry.delete(a, b)
             self.entry.delete(blk[0], blk[1])   # 用 mark 名删整块文本
             self.root.after_idle(self._entry_render_links)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._entry_delete_link_block", e)
 
     def _entry_link_backspace(self, event=None):
         blk = self._link_block_at_cursor("BackSpace")
@@ -2336,27 +2343,36 @@ class HarnessGUI:
         media_page = tk.Frame(body, bg=BG)
         task_page = tk.Frame(body, bg=BG)
         tts_page = tk.Frame(body, bg=BG)
-        for p in (model_page, perm_page, ctx_page, media_page, task_page, tts_page):
+        backend_page = tk.Frame(body, bg=BG)
+        for p in (model_page, perm_page, ctx_page, media_page, task_page,
+                  tts_page, backend_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)   # 叠放，靠 tkraise 切换
 
         sub_buttons = {}
         sub_pages = {"model": model_page, "perm": perm_page,
                      "context": ctx_page, "media": media_page,
-                     "task": task_page, "tts": tts_page}
+                     "task": task_page, "tts": tts_page,
+                     "backend": backend_page}
         def show_sub(key):
             sub_pages[key].tkraise()
+            self._settings_sub = key
             for k, b in sub_buttons.items():
                 b.configure(style=("Settings.SubActive.TButton" if k == key
                                    else "Settings.Sub.TButton"))
-        for key, label in (("model", t("settings.sub.model")),
-                           ("perm", t("settings.sub.perm")),
-                           ("context", t("settings.sub.context")),
-                           ("media", t("settings.sub.media")),
-                           ("task", t("settings.sub.task")),
-                           ("tts", t("settings.sub.tts"))):
+            if key == "backend":
+                self._refresh_backends(silent=True)
+        for i, (key, label) in enumerate((("model", t("settings.sub.model")),
+                                          ("perm", t("settings.sub.perm")),
+                                          ("context", t("settings.sub.context")),
+                                          ("media", t("settings.sub.media")),
+                                          ("task", t("settings.sub.task")),
+                                          ("tts", t("settings.sub.tts")),
+                                          ("backend", t("settings.sub.backend")))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sub(k))
-            b.pack(side="left", fill="y", padx=(0, 6))
+            # 七个页签等宽平分：grid + uniform，避免「后端」这种短词只占一小截
+            b.grid(row=0, column=i, sticky="ew", padx=(0, 6))
+            sub_bar.columnconfigure(i, weight=1, uniform="settings-sub")
             sub_buttons[key] = b
         show_sub("model")
 
@@ -2478,8 +2494,8 @@ class HarnessGUI:
                               width=10, bg=BG, troughcolor=BG, relief="flat",
                               bd=0, highlightthickness=0)
         tts_canvas.configure(yscrollcommand=tts_sb.set)
-        tts_canvas.pack(side="left", fill="both", expand=True)
         tts_sb.pack(side="right", fill="y")
+        tts_canvas.pack(side="left", fill="both", expand=True)
         tts_card = tk.Frame(tts_canvas, bg=CARD)
         tts_win = tts_canvas.create_window((0, 0), window=tts_card, anchor="nw")
         def _tts_scroll_update(*_):
@@ -2487,11 +2503,11 @@ class HarnessGUI:
                 bbox = tts_canvas.bbox("all")
                 need = bool(bbox and bbox[3] > tts_canvas.winfo_height() + 1)
                 if need and not tts_sb.winfo_manager():
-                    tts_sb.pack(side="right", fill="y")
+                    tts_sb.pack(side="right", fill="y", before=tts_canvas)
                 elif not need and tts_sb.winfo_manager():
                     tts_sb.pack_forget()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._build_settings_tab._tts_scroll_update", e)
 
         def _tts_card_cfg(e=None):
             tts_canvas.configure(scrollregion=tts_canvas.bbox("all"))
@@ -2543,11 +2559,19 @@ class HarnessGUI:
         secT(t("section.task_limits"))
         fldT(t("field.job_timeout"), "HARNESS_JOB_TIMEOUT")
         fldT(t("field.task_wait"), "HARNESS_TASK_WAIT")
+        fldT(t("field.child_timeout"), "HARNESS_CHILD_TIMEOUT")
         fldT(t("field.media_image_timeout"), "MEDIA_IMAGE_TIMEOUT")
         fldT(t("field.media_video_timeout"), "MEDIA_VIDEO_TIMEOUT")
         fullT(tk.Label(task_card, text=t("task.limits_hint"), bg=CARD, fg=MUTED,
                        font=("PingFang SC", 9), wraplength=900, justify="left"),
               pady="hint_y")
+        # 关窗行为（macOS 默认转后台，其它平台默认退出；任何平台都可显式设置）
+        close_bg = tk.StringVar(
+            value="1" if config_store.close_to_background({}) else "0")
+        self.setting_vars["CLOSE_TO_BACKGROUND"] = close_bg
+        fullT(ttk.Checkbutton(task_card, text=t("app.close_background"),
+                              variable=close_bg, onvalue="1", offvalue="0",
+                              style="Settings.TCheckbutton"))
 
         # ---- 语音朗读（多引擎：speech / openai / say）----
         secV(t("section.tts"))
@@ -2609,8 +2633,7 @@ class HarnessGUI:
         secVS(t("section.tts_speech"))
         sp_engine = tk.StringVar(value=config_store.DEFAULTS["TTS_SPEECH_ENGINE"])
         self.setting_vars["TTS_SPEECH_ENGINE"] = sp_engine
-        _sp_opts = ("cosyvoice", "qwen3", "kokoro", "f5", "higgs",
-                    "voxcpm2", "indextts2", "magpie", "moss-nano")
+        _sp_opts = tuple(_backends.SPEECH_ENGINES)
         _sr = rVS[0]
         ttk.Label(speech_frame, text=t("field.tts_speech_engine"),
                   style="Settings.Field.TLabel").grid(
@@ -2649,6 +2672,9 @@ class HarnessGUI:
         for _k in ("TTS_CLI", "TTS_BUNDLE_DIR", "TTS_TOKENIZER", "TTS_SPEECH_ARGS"):
             self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
         fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL")
+        fullVS(tk.Label(speech_frame, text=t("tts.model_hint"), bg=CARD, fg=MUTED,
+                        font=("PingFang SC", 9), wraplength=880, justify="left"),
+               pady="hint_y")
         fldVS(t("field.tts_ref"), "TTS_REF_AUDIO")
         fldVS(t("field.tts_ref_text"), "TTS_REF_TEXT")
         fldVS(t("field.tts_language"), "TTS_LANGUAGE")
@@ -2659,6 +2685,9 @@ class HarnessGUI:
         fldVO(t("field.tts_base"), "TTS_BASE_URL")
         fldVO(t("field.tts_model"), "TTS_MODEL")
         fldVO(t("field.tts_voice"), "TTS_VOICE")
+        fullVO(tk.Label(openai_frame, text=t("tts.openai_hint"), bg=CARD, fg=MUTED,
+                        font=("PingFang SC", 9), wraplength=880, justify="left"),
+               pady="hint_y")
         fldVO(t("field.tts_key"), "TTS_API_KEY", secret=True)
 
         say_frame = tk.Frame(prov_holder, bg=CARD)
@@ -2682,8 +2711,8 @@ class HarnessGUI:
             try:
                 tts_canvas.configure(scrollregion=tts_canvas.bbox("all"))
                 _tts_scroll_update()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._build_settings_tab._tts_sync", e)
             self._tts_active_frame = chosen
 
         def _on_code(*_):
@@ -2817,8 +2846,8 @@ class HarnessGUI:
                     if tok_x:
                         kw["padx"] = _px(M[tok_x], f)
                     w.grid_configure(**kw)
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._build_settings_tab._apply_scale", e)
             _style.configure("Settings.TEntry",
                              padding=(_px(M["entry_pad"][0], f),
                                       _px(M["entry_pad"][1], f)),
@@ -2854,12 +2883,512 @@ class HarnessGUI:
         # 首次显示时页面还没映射，reqheight 可能不准；稍后再强制算一次
         self.root.after(300, _auto_scale)
 
+        # 后端页：状态是探活出来的，切换/点击都会异步刷新
+        self._build_backend_page(backend_page)
+
         # 保存按钮：内容区下方的固定条，切到任何子页都可见可点
         save_bar = tk.Frame(tab, bg=BG)
         save_bar.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
         self._btn(save_bar, t("save.apply"), self._save_settings, kind="accent",
                   parent_bg=BG, radius=11, padx=20, pady=9,
                   font=("PingFang SC", 11, "bold")).pack(side="right")
+
+    # ---------------- 后端控制台（设置 → 后端） ----------------
+    def _build_backend_page(self, page: tk.Frame):
+        """本机后端：探活状态 + 模型库存 + 启停 / 释放内存 / 看日志。
+
+        内容高度随模型数量变化，整页放进 Canvas 滚动，避免撑出窗口被保存条挡住。
+        """
+        shell = tk.Frame(page, bg=BG)
+        shell.pack(fill="both", expand=True)
+        # 与对话区/TTS 页同款：原生 tk.Scrollbar（macOS 上是细条、无箭头），
+        # 内容不超长时自动隐藏。
+        canvas = tk.Canvas(shell, bg=CARD, highlightthickness=0, bd=0)
+        vsb = tk.Scrollbar(shell, orient="vertical", command=canvas.yview,
+                           width=10, bg=BG, troughcolor=BG, relief="flat",
+                           bd=0, highlightthickness=0)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        card = tk.Frame(canvas, bg=CARD)
+        win = canvas.create_window((0, 0), window=card, anchor="nw")
+        self._backend_canvas = canvas
+
+        def _wheel(e):
+            step = -1 if getattr(e, "delta", 0) > 0 else 1
+            canvas.yview_scroll(step, "units")   # 与对话区一致：一次一格
+            return "break"
+
+        self._backend_wheel = _wheel
+
+        def _update_sb(*_):
+            try:
+                bbox = canvas.bbox("all")
+                need = bool(bbox and bbox[3] > canvas.winfo_height() + 1)
+                if need and not vsb.winfo_manager():
+                    vsb.pack(side="right", fill="y", before=canvas)
+                elif not need and vsb.winfo_manager():
+                    vsb.pack_forget()
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._build_backend_page._update_sb", e)
+
+        def _card_cfg(_e=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            _update_sb()
+
+        canvas.bind("<Configure>",
+                    lambda e: (canvas.itemconfigure(win, width=max(1, e.width)),
+                               _update_sb()))
+        card.bind("<Configure>", _card_cfg)
+        canvas.bind("<MouseWheel>", _wheel)
+        card.bind("<MouseWheel>", _wheel)
+        vsb.bind("<MouseWheel>", _wheel)
+
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x", padx=18, pady=(14, 4))
+        tk.Label(head, text=t("backend.title"), bg=CARD, fg=HEADING_FG,
+                 font=("PingFang SC", 13, "bold")).pack(side="left")
+        self._btn(head, t("backend.refresh"), lambda: self._refresh_backends(),
+                  parent_bg=CARD, radius=9, padx=12).pack(side="right")
+        self._backend_list = tk.Frame(card, bg=CARD)
+        self._backend_list.pack(fill="x", padx=18, pady=(8, 4))
+        # 行容器与页脚分开：刷新时只重建变化的行，页脚不动
+        self._backend_rows_frame = tk.Frame(self._backend_list, bg=CARD)
+        self._backend_rows_frame.pack(fill="x", anchor="n")
+        self._backend_rows = {}
+        self._backend_sigs = {}
+        self._backend_order = []
+        opt = tk.Frame(card, bg=CARD)
+        opt.pack(fill="x", padx=18, pady=(8, 12))
+        for key, label, hint in (
+                ("MEDIA_SLEEP_LLM", t("backend.sleep.label"), t("backend.sleep.hint")),
+                ("HARNESS_ALLOW_BACKEND", t("backend.allow.label"),
+                 t("backend.allow.hint"))):
+            row = tk.Frame(opt, bg=CARD)
+            row.pack(fill="x", pady=3)
+            var = tk.StringVar(value=config_store.DEFAULTS.get(key, "0"))
+            self.setting_vars[key] = var
+            ttk.Checkbutton(row, style="Settings.TCheckbutton", text=label,
+                            variable=var, onvalue="1",
+                            offvalue="0").pack(side="left")
+            tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=("PingFang SC", 9),
+                     anchor="w", justify="left",
+                     wraplength=680).pack(side="left", padx=(10, 0))
+        self._bind_backend_wheel(head)
+        self._bind_backend_wheel(opt)
+        # 可选命令等配置不在界面里改（.env 手填），但必须有变量供保存遍历
+        for _k in ("BACKEND_COMFY_ROOT", "BACKEND_COMFY_START", "BACKEND_COMFY_STOP",
+                   "BACKEND_LLM_START", "BACKEND_LLM_STOP",
+                   "BACKEND_LLM_UNLOAD_CMD", "BACKEND_LLM_WAKE_CMD",
+                   "BACKEND_TTS_START", "BACKEND_TTS_STOP"):
+            if _k not in self.setting_vars:
+                self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
+
+    def _bind_backend_wheel(self, widget):
+        """把滚轮绑到滚动区里的每个子控件：鼠标停在任意一行都能滚。"""
+        try:
+            widget.bind("<MouseWheel>", self._backend_wheel, add="+")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._bind_backend_wheel", e)
+        for c in widget.winfo_children():
+            self._bind_backend_wheel(c)
+
+    def _refresh_backends(self, silent: bool = False):
+        # 防重入：上一次探测还没回来就跳过这次，避免后台线程堆积
+        if getattr(self, "_backend_probing", False):
+            return
+        self._backend_probing = True
+
+        def _run():
+            try:
+                import backends
+                vals = config_store.read_values(self.env_path)
+                st = backends.status_all(vals, self.ws)
+                # 上次为媒体休眠、现在 LLM 服务已在跑：补一次唤醒并清状态
+                try:
+                    llm_up = any(x.get("name") == "llm" and x.get("running")
+                                 for x in (st or []))
+                    if llm_up and backends.read_state(self.ws):
+                        res = backends.wake_llm(self.ws, vals)
+                        try:
+                            self.agent.audit.log(
+                                "backend.wake", actor="system",
+                                data={"reason": "panel_retry",
+                                      "ok": bool(res.get("ok"))})
+                        except Exception as e:
+                            error_log.swallow("harness_gui.HarnessGUI._refresh_backends._run", e)
+                except Exception as e:
+                    error_log.swallow("harness_gui._refresh_backends", e)
+            except Exception as e:
+                st = [{"name": "error", "running": False,
+                       "error": f"{type(e).__name__}: {str(e)[:160]}"}]
+            self.q.put(("backend_ui", ("probe", st)))
+
+        threading.Thread(target=_run, daemon=True, name="backend-probe").start()
+
+    def _media_target(self, folder: str, name: str) -> str:
+        """告诉用户这个文件该复制到「媒体」的哪个字段。"""
+        low = str(name).lower()
+        f = str(folder or "")
+        if f == "checkpoints":
+            return t("backend.target.chroma" if "chroma" in low
+                     else "backend.target.image")
+        if f == "diffusion_models":
+            if "vace" in low:
+                return t("backend.target.i2v")
+            if "t2v" in low or "wan" in low:
+                return t("backend.target.video")
+            if "chroma" in low:
+                return t("backend.target.chroma")
+            return t("backend.target.diffusion")
+        if f == "vae":
+            return t("backend.target.vae" if "wan" in low
+                     else "backend.target.auto")
+        if f == "text_encoders":
+            return t("backend.target.clip" if "umt5" in low
+                     else "backend.target.auto")
+        if "wan" in low:
+            return t("backend.target.video")
+        return t("backend.target.auto")
+
+    def _open_model_dialog(self, name: str, info: dict):
+        """模型清单：名字 + 该填到哪个媒体字段；双击一行复制名字。"""
+        win = tk.Toplevel(self.root)
+        win.title(t("backend.dialog.title", name=name))
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.geometry("780x470")
+        top = tk.Frame(win, bg=CARD)
+        top.pack(fill="x", padx=14, pady=10)
+        tk.Label(top, text=t("backend.dialog.title", name=name), bg=CARD,
+                 fg=HEADING_FG, font=("PingFang SC", 12, "bold")).pack(side="left")
+        self._btn(top, t("close"), win.destroy, parent_bg=CARD,
+                  radius=8, padx=12).pack(side="right")
+        tk.Label(win, text=t("backend.dialog.copy_hint"), bg=CARD, fg=MUTED,
+                 font=("PingFang SC", 9), anchor="w").pack(fill="x", padx=14)
+        if name == "tts":
+            tk.Label(win, text=t("tts.catalog_hint"), bg=CARD, fg=MUTED,
+                     font=("PingFang SC", 9), anchor="w", justify="left",
+                     wraplength=700).pack(fill="x", padx=14)
+        wrap = tk.Frame(win, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=14, pady=(6, 12))
+        tv = ttk.Treeview(wrap, columns=("model", "target"),
+                          show="headings", height=14)
+        tv.heading("model", text=t("backend.dialog.model"))
+        tv.heading("target", text=t("backend.dialog.target"))
+        tv.column("model", width=430, anchor="w")
+        tv.column("target", width=210, anchor="w")
+        sb = tk.Scrollbar(wrap, orient="vertical", command=tv.yview,
+                          width=10, bg=CARD, troughcolor=CARD, relief="flat",
+                          bd=0, highlightthickness=0)
+        tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True)
+
+        current = str(info.get("current_model") or "")
+        engine = str(info.get("engine") or "off")
+        groups = info.get("model_groups") or {}
+        rows: list[tuple[str, str]] = []
+        if name == "tts":
+            if engine == "say":
+                cur_voice = str(info.get("model") or "")
+                for v in _backends.say_voices():
+                    note = f"{v['locale']} · {t('backend.target.tts_voice')}"
+                    if v["name"] == cur_voice:
+                        note += " · " + t("backend.current_short")
+                    rows.append((v["name"], note))
+            elif engine == "openai":
+                for m in info.get("models") or []:
+                    rows.append((str(m), t("backend.target.tts_model")))
+            else:
+                # speech / off：只列本机真正可用的模型（bundle + CLI 缓存），
+                # 空目录与 speaker 编码器之类的组件会被过滤掉
+                vals = config_store.read_values(self.env_path)
+                for m in _backends.speech_models(vals):
+                    target = (t("backend.target.tts_model")
+                              if m.get("engine") == "qwen3"
+                              else t("backend.target.tts_bundle"))
+                    rows.append((m["name"], target))
+        elif groups:
+            for folder in sorted(groups):
+                for n in groups[folder]:
+                    rows.append((str(n), self._media_target(folder, n)))
+        else:
+            for n in info.get("models") or []:
+                n = str(n)
+                if name == "llm":
+                    rows.append((n, t("backend.target.llm_current" if n == current
+                                      else "backend.target.llm")))
+                elif name == "tts":
+                    rows.append((n, t("backend.target.tts")))
+                else:
+                    rows.append((n, t("backend.target.auto")))
+        shown = 0
+        for model, target in rows:
+            if not target:          # 自动使用、无需填写的组件不显示
+                continue
+            tv.insert("", "end", values=(model, target))
+            shown += 1
+        if not shown:
+            tv.insert("", "end", values=(t("backend.no_fillable"), ""))
+
+        def _copy(_e=None):
+            sel = tv.selection()
+            if not sel:
+                return
+            model = str(tv.item(sel[0], "values")[0])
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(model)
+                self._toast(t("backend.copied", name=model))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._open_model_dialog._copy", e)
+
+        tv.bind("<Double-1>", _copy)
+
+    @staticmethod
+    def _backend_sig(info: dict) -> str:
+        """只把会影响显示结果的字段算进签名，用来判断某一行要不要重画。"""
+        import json as _json
+        ram = info.get("ram_free")
+        try:
+            ram_gb = int(ram) // (1024 ** 3) if ram else None
+        except Exception:
+            ram_gb = None
+        keys = ("running", "error", "queue_running", "queue_pending",
+                "pid", "models", "loaded", "mode")
+        payload = {k: info.get(k) for k in keys}
+        payload["ram_gb"] = ram_gb      # 只按 GB 比较，避免每次探活都重画
+        return _json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                           default=str)
+
+    def _build_backend_card(self, info: dict) -> tk.Frame:
+        name = str(info.get("name") or "")
+        running = bool(info.get("running"))
+        err = info.get("error")
+        card = tk.Frame(self._backend_rows_frame, bg=CARD)
+        head = tk.Frame(card, bg=CARD)
+        head.pack(fill="x")
+
+        if name in ("comfyui", "tts", "llm"):
+            controllable = (name != "tts") or str(info.get("mode")) == "process"
+        else:
+            controllable = False
+        if controllable:
+            if info.get("can_stop"):
+                self._btn(head, t("backend.stop"),
+                          lambda n=name: self._backend_action("stop", n),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+            if info.get("can_start") and not running:
+                self._btn(head, t("backend.start"),
+                          lambda n=name: self._backend_action("start", n),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+        if name == "comfyui" and running:
+            self._btn(head, t("backend.free"),
+                      lambda: self._backend_action("free", "comfyui"),
+                      parent_bg=CARD, radius=8, padx=10,
+                      pady=4).pack(side="right", padx=(6, 0))
+        if name == "comfyui":
+            self._btn(head, t("backend.log"),
+                      lambda n=name: self._open_backend_log(n),
+                      parent_bg=CARD, radius=8, padx=10,
+                      pady=4).pack(side="right", padx=(6, 0))
+
+        title = tk.Frame(head, bg=CARD)
+        title.pack(side="left", anchor="w")
+        tk.Label(title, text=name, bg=CARD, fg=TEXT,
+                 font=("PingFang SC", 12, "bold")).pack(side="left")
+        mode = str(info.get("mode") or "process")
+        if err:
+            state, fg = t("backend.status.unknown"), MUTED
+        elif name == "tts" and mode == "ondemand":
+            state, fg = "● " + t("backend.status.ondemand"), CYAN_DARK
+        elif name == "tts" and mode == "off":
+            state, fg = "● " + t("backend.status.off"), MUTED
+        elif running:
+            state, fg = "● " + t("backend.status.running"), CYAN_DARK
+        else:
+            state, fg = "● " + t("backend.status.stopped"), MUTED
+        tk.Label(title, text=state, bg=CARD, fg=fg,
+                 font=("PingFang SC", 10, "bold")).pack(side="left", padx=(10, 0))
+
+        roles = {"comfyui": t("backend.role.comfyui"),
+                 "llm": t("backend.role.llm"),
+                 "tts": t("backend.role.tts")}
+        if roles.get(name):
+            tk.Label(card, text=roles[name], bg=CARD, fg=MUTED,
+                     font=("PingFang SC", 9)).pack(anchor="w", pady=(1, 0))
+
+        bits = []
+        if running and (info.get("queue_running") or info.get("queue_pending")):
+            bits.append(t("backend.queue", r=info.get("queue_running") or 0,
+                          p=info.get("queue_pending") or 0))
+        loaded = info.get("loaded") or []
+        if info.get("ram_free"):
+            try:
+                bits.append(t("backend.ram_free",
+                              g=int(info["ram_free"]) // (1024 ** 3)))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._build_backend_card", e)
+        if info.get("pid"):
+            bits.append(f"pid {info['pid']}")
+        if bits:
+            tk.Label(card, text=" · ".join(bits), bg=CARD, fg=MUTED,
+                     font=("PingFang SC", 9)).pack(anchor="w", pady=(1, 0))
+
+        groups = info.get("model_groups") or {}
+        names = info.get("models") or []
+        summary = ""
+        if name == "comfyui":
+            if groups:
+                summary = t("backend.models_summary", x=" · ".join(
+                    f"{k} {len(v)}" for k, v in sorted(groups.items())))
+            else:
+                summary = t("backend.no_models")
+        elif name == "tts":
+            if names:
+                summary = t("backend.models_summary",
+                            x=", ".join(str(n) for n in names))
+            elif str(info.get("engine") or "off") == "off":
+                try:
+                    _n = len(_backends.speech_models(
+                        config_store.read_values(self.env_path)))
+                except Exception:
+                    _n = 0
+                summary = t("backend.tts_available", n=_n)
+        elif name == "llm":
+            if names:
+                summary = t("backend.models_n", n=len(names))
+                summary += " · " + (
+                    t("backend.loaded",
+                      x=", ".join(str(x) for x in loaded)[:50])
+                    if loaded else t("backend.loaded_none_short"))
+            else:
+                summary = t("backend.no_models")
+        if summary:
+            line = tk.Frame(card, bg=CARD)
+            line.pack(fill="x", pady=(4, 0))
+            tk.Label(line, text=summary, bg=CARD, fg=MUTED,
+                     font=("PingFang SC", 9), anchor="w").pack(side="left")
+            show_btn = bool(groups or names)
+            if name == "tts":
+                show_btn = True     # 未启用时也要能看到「有什么可选」
+            if show_btn:
+                self._btn(line, t("backend.view_models"),
+                          lambda n=name, i=info: self._open_model_dialog(n, i),
+                          parent_bg=CARD, radius=7, padx=8,
+                          pady=2).pack(side="right")
+        return card
+
+    def _render_backends(self, items: list):
+        if not hasattr(self, "_backend_rows_frame"):
+            return
+        items = list(items or [])
+        self._backend_items = items
+        names = [str(i.get("name") or "") for i in items]
+        if names != getattr(self, "_backend_order", None):
+            # 后端集合变了：整页重建一次
+            for w in list(self._backend_rows_frame.winfo_children()):
+                try:
+                    w.destroy()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._render_backends", e)
+            self._backend_rows = {}
+            self._backend_sigs = {}
+            self._backend_order = names
+            if not items:
+                tk.Label(self._backend_rows_frame,
+                         text=t("backend.status.unknown"), bg=CARD, fg=MUTED,
+                         font=("PingFang SC", 9)).pack(anchor="w")
+                return
+            for info in items:
+                card = self._build_backend_card(info)
+                card.pack(fill="x", pady=(0, 12))
+                n = str(info.get("name") or "")
+                self._backend_rows[n] = card
+                self._backend_sigs[n] = self._backend_sig(info)
+            self._bind_backend_wheel(self._backend_list)
+            return
+        # 结构没变：只重画状态有变化的那一行，其余不动
+        changed = False
+        for i, info in enumerate(items):
+            name = names[i]
+            sig = self._backend_sig(info)
+            if sig == self._backend_sigs.get(name):
+                continue
+            anchor = (self._backend_rows.get(names[i + 1])
+                      if i + 1 < len(names) else None)
+            old = self._backend_rows.get(name)
+            if old is not None:
+                try:
+                    old.destroy()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._render_backends", e)
+            card = self._build_backend_card(info)
+            if anchor is not None and anchor.winfo_exists():
+                card.pack(fill="x", pady=(0, 12), before=anchor)
+            else:
+                card.pack(fill="x", pady=(0, 12))
+            self._backend_rows[name] = card
+            self._backend_sigs[name] = sig
+            changed = True
+        if changed:
+            self._bind_backend_wheel(self._backend_list)
+
+    def _backend_action(self, action: str, name: str):
+        if name == "llm" and action in ("start", "stop") and self.busy:
+            self._toast(t("busy"), error=True)
+            return
+        self._toast(t("backend.status.starting") if action == "start"
+                    else t("backend.status.stopping") if action == "stop"
+                    else t("backend.freed"))
+
+        def _run():
+            import backends
+            res: dict = {"ok": False, "error": "unknown"}
+            try:
+                vals = config_store.read_values(self.env_path)
+                if action == "free":
+                    res = backends.free_comfy(vals)
+                else:
+                    b = backends.get(name, vals)
+                    if b is None:
+                        res = {"ok": False, "error": f"unknown backend {name}"}
+                    elif action == "start":
+                        res = backends.start(b, self.ws)
+                    else:
+                        res = backends.stop(b, self.ws)
+            except Exception as e:
+                res = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+            try:
+                self.agent.audit.log(f"backend.{action}", actor="user",
+                                     data={"name": name, "ok": bool(res.get("ok"))})
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._backend_action._run", e)
+            self.q.put(("backend_ui", ("done", action, name, res)))
+
+        threading.Thread(target=_run, daemon=True, name="backend-action").start()
+
+    def _open_backend_log(self, name: str):
+        try:
+            import backends
+            vals = config_store.read_values(self.env_path)
+            b = backends.get(name, vals)
+            path = b.log if b is not None else ""
+            if not path or not Path(path).exists():
+                self._toast(t("backend.fail", e="no log file"), error=True)
+                return
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            elif os.name == "nt":
+                os.startfile(path)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as e:
+            self._toast(t("backend.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
 
     # ---------------- 日志 ----------------
     def _build_audit_tab(self, tab: tk.Frame):
@@ -2989,8 +3518,8 @@ class HarnessGUI:
         for w in getattr(self, "_choice_btns", []):
             try:
                 w.destroy()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._show_choice", e)
         self._choice_btns = []
         self.choice_lbl.configure(text=f"? {question[:160]}")
         for opt in options:
@@ -3010,8 +3539,8 @@ class HarnessGUI:
         for w in getattr(self, "_choice_btns", []):
             try:
                 w.destroy()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._pick_choice", e)
         self._choice_btns = []
         self.choice_bar.pack_forget()
         ev.set()
@@ -3062,14 +3591,14 @@ class HarnessGUI:
             try:
                 if self.chat.get("end-2c", "end-1c") != "\n":
                     self.chat.insert("end", "\n")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._ctx_chat_status", e)
             self.chat.insert("end", line + "\n",
                              (tag, "ctxstatus", "bubble_sys", "system"))
             self._chat_see_end()
             self.chat.configure(state="disabled")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._ctx_chat_status", e)
 
     def _maybe_auto_compress(self) -> bool:
         """只在“用户刚发消息 / 后台任务回来”时调用；回合中间绝不触发。"""
@@ -3114,8 +3643,8 @@ class HarnessGUI:
         try:
             self.ctx_compress_btn.set_enabled(False)
             self.ctx_compress_btn.set_text(t("ctx.compressing"))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._compress_context", e)
         self._toast(t("ctx.compressing"))
         target = float(st.get("target", 0.20) or 0.20)
         threading.Thread(target=self._compress_worker, args=(target,),
@@ -3164,8 +3693,8 @@ class HarnessGUI:
             if entry is not None and entry.winfo_exists() and \
                     self.root.focus_get() == entry:
                 self.root.focus_set()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_chat_click", e)
 
     def _chat_wheel_scroll(self, event):
         try:
@@ -3177,8 +3706,8 @@ class HarnessGUI:
             # 对话是自动换行，任何滚轮都不应该产生横向位移。
             try:
                 self.chat.xview_moveto(0.0)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._chat_wheel_scroll", e)
             # 用户主动往上翻后，流式输出不再把视口拽回底部；
             # 往下滚到接近底部时才重新跟随。
             if delta > 0:
@@ -3204,6 +3733,10 @@ class HarnessGUI:
 
     def _wheel_over_chat(self, event=None):
         """用对话区矩形判断指针位置，避免每次滚轮都做 winfo_containing。"""
+        # 不是对话页时直接否掉：对话 Text 可能仍被上层页签盖着（mapped=True），
+        # 只按矩形判断会把设置页里的滚轮全部劫走。
+        if getattr(self, "current_tab", "chat") != "chat":
+            return False
         x = y = 0
         if event is not None:
             x = int(getattr(event, "x_root", 0) or 0)
@@ -3216,6 +3749,13 @@ class HarnessGUI:
         chat = getattr(self, "chat", None)
         if chat is None:
             return False
+        # 对话页不在前台时几何是陈旧的，不能拿它判断指针位置——否则会把
+        # 设置页里的滚轮全部劫持走（后端页滚不动就是这个原因）。
+        try:
+            if not chat.winfo_exists() or not chat.winfo_ismapped():
+                return False
+        except Exception:
+            return False
         try:
             cx, cy = chat.winfo_rootx(), chat.winfo_rooty()
             cw, ch = chat.winfo_width(), chat.winfo_height()
@@ -3226,13 +3766,61 @@ class HarnessGUI:
     def _on_focus_wheel(self, event):
         """焦点控件（Treeview/Text 等）先于 class 绑定截获滚轮。
 
-        macOS 上滚轮有时发给焦点控件；class 绑定一旦处理，bind_all 就轮不到。
-        指针在对话区时在这里直接滚对话并 break，避免侧栏抢走滚轮。
+        macOS 上滚轮有时发给焦点控件；class 绑定一旦处理（Treeview 会滚动自己
+        并 break），bind_all 就轮不到。所以这里先按指针位置判断：在对话区滚对话，
+        在后端页滚后端页，然后 break。
         """
         if self._wheel_over_chat(event):
             self._chat_wheel_scroll(event)
             return "break"
+        if self._wheel_over_backend(event):
+            try:
+                delta = int(getattr(event, "delta", 0) or 0)
+            except Exception:
+                delta = 0
+            if delta:
+                self._backend_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+            return "break"
         return None
+
+    def _wheel_over_backend(self, event=None):
+        """指针是否落在后端页的滚动区里（决定滚轮要不要接管）。"""
+        if getattr(self, "current_tab", "") != "settings":
+            return False
+        # 设置页的子页是叠放切换的，所有子页都 mapped；必须用当前子页判断，
+        # 否则在「媒体/任务」页滚轮会去滚动看不见的后端页。
+        if getattr(self, "_settings_sub", "") != "backend":
+            return False
+        c = getattr(self, "_backend_canvas", None)
+        if c is None:
+            return False
+        try:
+            if not c.winfo_exists() or not c.winfo_ismapped():
+                return False
+        except Exception:
+            return False
+        x = y = 0
+        if event is not None:
+            x = int(getattr(event, "x_root", 0) or 0)
+            y = int(getattr(event, "y_root", 0) or 0)
+        if not x and not y:
+            try:
+                x, y = self.root.winfo_pointerxy()
+            except Exception:
+                return False
+        # 指针在弹出窗口（模型清单等）里时不要接管：Treeview 自己有原生滚轮
+        try:
+            w = self.root.winfo_containing(x, y)
+            if w is not None and w.winfo_toplevel() is not self.root:
+                return False
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._wheel_over_backend", e)
+        try:
+            cx, cy = c.winfo_rootx(), c.winfo_rooty()
+            cw, ch = c.winfo_width(), c.winfo_height()
+        except Exception:
+            return False
+        return cx <= x < cx + cw and cy <= y < cy + ch
 
     def _on_global_wheel(self, event):
         """按指针位置路由滚轮，解决点过侧栏后焦点不在对话区的问题。"""
@@ -3305,8 +3893,8 @@ class HarnessGUI:
                 if target != focused_s:
                     self.root.focus_set()
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_global_click", e)
 
     def _readonly_key(self, event):
         """只读展示区：拦截一切键盘编辑，仅放行复制/全选与浏览键。
@@ -3325,8 +3913,8 @@ class HarnessGUI:
         延迟到 idle 执行，确保 Tk 的默认焦点处理完成后再覆盖。"""
         try:
             self.root.after_idle(self.root.focus_set)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._no_focus", e)
 
     def _on_window_resize(self, event=None):
         """窗口尺寸变化后延迟重算；全屏切换会有多次过渡 Configure。"""
@@ -3335,8 +3923,8 @@ class HarnessGUI:
         if getattr(self, "_resize_job", None):
             try:
                 self.root.after_cancel(self._resize_job)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._on_window_resize", e)
         self._resize_job = self.root.after(
             120, lambda: self._apply_responsive_sizes(settle=True))
 
@@ -3352,8 +3940,8 @@ class HarnessGUI:
                 if getattr(self, "_sidebar_w", None) != new_w:
                     side.configure(width=new_w)
                     self._sidebar_w = new_w
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._apply_responsive_sizes", e)
         if settle:
             # macOS 全屏/退出全屏的 Configure 可能只发一次中间值，再兜底算一次。
             self._resize_job = self.root.after(
@@ -3381,8 +3969,8 @@ class HarnessGUI:
             if q == self.SEARCH_HINT:
                 return   # placeholder 不当作搜索词
             self._refresh_sessions()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_search_changed", e)
 
     def _refresh_sessions(self):
         self._setting_sessions = True
@@ -3463,13 +4051,13 @@ class HarnessGUI:
             if w is not None:
                 try:
                     w.set_enabled(bool(enabled))
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
         if not enabled:
             try:
                 self._hide_stop()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
 
     def _chat_cancel_render(self):
         """取消正在进行的窗口化渲染。"""
@@ -3478,8 +4066,8 @@ class HarnessGUI:
         if job is not None:
             try:
                 self.root.after_cancel(job)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._chat_cancel_render", e)
         self._chat_render_job = None
         self._chat_loading = False
 
@@ -3499,8 +4087,8 @@ class HarnessGUI:
         try:
             self.chat.see("end")
             self.chat.xview_moveto(0.0)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._chat_see_end", e)
 
     @staticmethod
     def _align_turn_start(msgs, start):
@@ -3558,8 +4146,8 @@ class HarnessGUI:
         try:
             self.chat.mark_set("chat_anchor", "end")
             self.chat.mark_gravity("chat_anchor", "left")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._reload_chat", e)
         self._chat_render_anchor = (anchor_idx if anchor_idx is not None and
                                     start <= anchor_idx < len(msgs) else None)
         self._chat_render_pending = {}
@@ -3591,8 +4179,8 @@ class HarnessGUI:
                     try:
                         self.chat.configure(state="normal")
                         self.chat.mark_set("chat_anchor", "end")
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._render_chat_batch", e)
                 self._render_history_message(msgs[i], self._chat_render_pending)
                 self._chat_render_index = i + 1
                 n += 1
@@ -3601,8 +4189,8 @@ class HarnessGUI:
             self._chat_render_job = None
             try:
                 self.chat.configure(state="disabled")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_chat_batch", e)
             return
         if self._chat_render_index < end:
             self._chat_render_job = self.root.after(
@@ -3619,8 +4207,8 @@ class HarnessGUI:
             else:
                 self.chat.see("end")
                 self._chat_follow = True
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._render_chat_batch", e)
         self._chat_render_anchor = None
         self.chat.configure(state="disabled")
 
@@ -3685,8 +4273,8 @@ class HarnessGUI:
                 if xs - 2 <= event.x <= xe + 2 and ys - 2 <= event.y <= ye + 2:
                     self._open_link(url)
                     return
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._link_click", e)
 
     def _open_link(self, url: str):
         """Markdown 链接点击：网址用浏览器，本地路径用系统默认程序打开。"""
@@ -4002,16 +4590,16 @@ class HarnessGUI:
         if self._nav_hide_job:
             try:
                 self.root.after_cancel(self._nav_hide_job)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._nav_close_popup", e)
             self._nav_hide_job = None
 
     def _nav_cancel_hide(self, event=None):
         if self._nav_hide_job:
             try:
                 self.root.after_cancel(self._nav_hide_job)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._nav_cancel_hide", e)
             self._nav_hide_job = None
 
     def _nav_schedule_hide(self, event=None):
@@ -4330,15 +4918,15 @@ class HarnessGUI:
         try:
             if self.chat.get("end-2c", "end-1c") != "\n":
                 self.chat.insert("end", "\n")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._ensure_tool_group", e)
         self.chat.insert("end", f"{TOOL_ARROW_CLOSED} ⚙ {t('tool.group', n=0)}\n",
                          (hdr, "bubble_tool", "md_tool", "msg_gap"))
         try:
             self.chat.mark_set(pos, "end")
             self.chat.mark_gravity(pos, "right")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._ensure_tool_group", e)
         self.chat.tag_configure(det, elide=True)
         info = {"hdr": hdr, "det": det, "pos": pos, "open": False,
                 "count": 0, "last": ""}
@@ -4372,8 +4960,8 @@ class HarnessGUI:
                 try:
                     self.chat.mark_set(info["pos"], f"{start}+{len(text)}c")
                     self.chat.mark_gravity(info["pos"], "right")
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._refresh_tool_group", e)
         self.chat.configure(state="disabled")
 
     def _insert_tool_child_header(self, key: str, child: dict, group: dict):
@@ -4393,8 +4981,8 @@ class HarnessGUI:
         try:
             self.chat.mark_set(pos, f"{at}+{len(text)}c")
             self.chat.mark_gravity(pos, "right")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._insert_tool_child_header", e)
         self.chat.tag_bind(child["hdr"], "<Button-1>",
                            lambda e, k=key: self._toggle_tool_block(k))
         self.chat.tag_bind(child["hdr"], "<Enter>",
@@ -4408,8 +4996,8 @@ class HarnessGUI:
             try:
                 self.chat.mark_set(group["pos"], ranges[-1])
                 self.chat.mark_gravity(group["pos"], "right")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._materialize_group", e)
         for ckey, child in list(self._tool_blocks.items()):
             if child.get("group_det") == group["det"]:
                 self._insert_tool_child_header(ckey, child, group)
@@ -4429,28 +5017,28 @@ class HarnessGUI:
             try:
                 self.chat.mark_set(group["pos"], ranges[-1])
                 self.chat.mark_gravity(group["pos"], "right")
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._dematerialize_group", e)
 
     def _chat_toggle_anchor(self):
         """展开/折叠前记住视口顶部，避免插入/删除详情时整段内容跳走。"""
         try:
             self.chat.mark_set("toggle_anchor", "@0,0")
             self.chat.mark_gravity("toggle_anchor", "left")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._chat_toggle_anchor", e)
 
     def _chat_toggle_restore(self):
         try:
             self.chat.yview("toggle_anchor")
             self.chat.mark_unset("toggle_anchor")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._chat_toggle_restore", e)
         # 长路径/长 token 可能把 Text 横向滚动；对话是自动换行，xview 应始终归零。
         try:
             self.chat.xview_moveto(0.0)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._chat_toggle_restore", e)
 
     def _toggle_tool_group(self, info=None):
         info = info or self._tool_group
@@ -4553,8 +5141,8 @@ class HarnessGUI:
         try:
             self.chat.tag_raise("tool_detail_indent")
             self.chat.xview_moveto(0.0)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._insert_tool_detail", e)
 
     def _update_tool_block(self, key: str, result: str):
         info = self._tool_blocks.get(key)
@@ -4612,8 +5200,8 @@ class HarnessGUI:
                 ranges = self.chat.tag_ranges(tag)
                 if ranges:
                     self.chat.delete(ranges[0], ranges[-1])
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._clear_stream_bubbles", e)
         self._stream_tags = []
         self._stream_tag = None
         self._stream_pending = ""
@@ -4636,22 +5224,22 @@ class HarnessGUI:
             self._drop_card = event.widget
             event.widget.configure(highlightbackground=CYAN,
                                    highlightcolor=CYAN, highlightthickness=2)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_drop_enter", e)
 
     def _on_drop_leave(self, event):
         """拖文件离开对话区：恢复边框。"""
         try:
             event.widget.configure(highlightthickness=0)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_drop_leave", e)
 
     def _on_files_drop(self, event):
         """拖文件到对话区：解析拖放事件里的文件路径并上传。"""
         try:
             event.widget.configure(highlightthickness=0)   # 恢复边框
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_files_drop", e)
         try:
             # tkdnd 的 data 用空格分隔、带花括号包裹含空格的路径
             import re
@@ -4833,8 +5421,8 @@ class HarnessGUI:
             if active in tv.get_children():
                 tv.selection_set(active)
                 tv.see(active)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._sync_session_selection", e)
 
     def _on_tv_dblclick(self, event):
         """双击 Treeview 会话：改名。"""
@@ -4884,8 +5472,8 @@ class HarnessGUI:
         try:
             self.chat.focus_set()
             self.chat.tag_add("sel", sel[0], sel[1])
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._restore_chat_selection", e)
 
     def _start_rename(self):
         """用 Tk 原生模态对话框改名：确定/取消/关闭按钮都是系统级处理，可靠。"""
@@ -5050,6 +5638,12 @@ class HarnessGUI:
         vals = config_store.read_values(self.env_path)
         for k, var in self.setting_vars.items():
             var.set(vals.get(k, config_store.DEFAULTS[k]))
+        # 关窗行为留空 = 按平台默认；界面显示实际生效值，保存时写明确的 1/0
+        cb = self.setting_vars.get("CLOSE_TO_BACKGROUND")
+        if cb is not None:
+            raw = str(vals.get("CLOSE_TO_BACKGROUND", "")).strip().lower()
+            if raw not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+                cb.set("1" if config_store.close_to_background(vals) else "0")
 
     def _save_settings(self):
         if self._busy_guard():
@@ -5069,6 +5663,7 @@ class HarnessGUI:
                 allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
                 allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
+                allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             # 上下文窗口 / 自动折叠 / 历史回查开关热更新
             self.agent.apply_context_settings(new)
@@ -5136,8 +5731,8 @@ class HarnessGUI:
                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=body, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill="x", padx=16, pady=10)
 
@@ -5151,8 +5746,8 @@ class HarnessGUI:
                 try:
                     self.root.after(0, self._after_mcp_change)
                     win.after(0, render)
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._open_mcp_window.run_bg.worker", e)
             threading.Thread(target=worker, daemon=True).start()
 
         def render():
@@ -5257,8 +5852,8 @@ class HarnessGUI:
             ranges = self.entry.tag_ranges("chipimg")
             for i in range(len(ranges) - 2, -1, -2):
                 self.entry.delete(ranges[i], ranges[i + 1])
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._clear_entry_chip_images", e)
 
     def _entry_clear_link_render(self):
         """清除输入框链接渲染 tag / 边界 mark / 嵌入胶囊图（重新渲染前调用）。"""
@@ -5269,8 +5864,8 @@ class HarnessGUI:
             for m in list(self.entry.mark_names()):
                 if m.startswith("link_blk_"):
                     self.entry.mark_unset(m)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._entry_clear_link_render", e)
 
     def _entry_render_links(self):
         """输入框：把 [name](url) 渲染成内联圆角胶囊（原文 elide 隐藏，
@@ -5307,8 +5902,8 @@ class HarnessGUI:
                     s_idx = self.entry.index(f"link_blk_{i}_s")
                     self.entry.tag_add("chipimg", s_idx, f"{s_idx}+1c")
                     self._chip_img_refs.append(chip)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._entry_render_links", e)
 
     def _setting_entry_focus_out(self, event=None):
         """设置 tab 的 ttk.Entry 失焦时取消文字选中，避免留下高亮块。
@@ -5316,8 +5911,8 @@ class HarnessGUI:
         try:
             w = event.widget
             w.tk.call(w._w, "selection", "clear")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._setting_entry_focus_out", e)
 
     def _entry_focus_in(self, event=None):
         # 链接渲染始终保留（用户无需编辑原始 markdown）
@@ -5358,8 +5953,8 @@ class HarnessGUI:
                                      data={"name": p.name, "path": rel,
                                            "bytes": len(text.encode("utf-8")),
                                            "source": "paste"})
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._entry_paste_long", e)
         except Exception as e:
             self._toast(t("toast.upload_fail",
                           e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
@@ -5444,15 +6039,15 @@ class HarnessGUI:
             self.stop_btn.set_text(t("chat.stop"))
             self.stop_btn.set_enabled(True)
             self.stop_btn.pack(side="right", padx=(0, 6), pady=8)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._show_stop", e)
 
     def _hide_stop(self):
         self._stopping = False
         try:
             self.stop_btn.pack_forget()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._hide_stop", e)
 
     def _stop_agent(self):
         if not self.busy or self._stopping:
@@ -5462,8 +6057,8 @@ class HarnessGUI:
         try:
             self.stop_btn.set_text(t("chat.stopping"))
             self.stop_btn.set_enabled(False)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._stop_agent", e)
         self._toast(t("chat.stopping"))
 
     def _toggle_media_mode(self):
@@ -5473,8 +6068,8 @@ class HarnessGUI:
                                     after=self._tools_frame)
             else:
                 self.media_row.pack_forget()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._toggle_media_mode", e)
 
     # 各类型的推荐步数：图 = SDXL Lightning 的 4 步；视频 = Wan 的 12 步
     MEDIA_DEFAULT_STEPS = {"image": 4, "i2i": 26, "video": 12, "i2v": 12}
@@ -5487,8 +6082,8 @@ class HarnessGUI:
             if cur in ("", "4", "12", "26"):
                 self.media_steps.delete(0, "end")
                 self.media_steps.insert(0, str(self.MEDIA_DEFAULT_STEPS.get(kind, 4)))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_media_kind_change", e)
 
     def _send_media(self, text):
         """直接生成：提交一个后台媒体任务（任务页可取消），不经过语言模型。"""
@@ -5529,7 +6124,8 @@ class HarnessGUI:
             timeout = 0
         try:
             rec = self.agent.submit_media(text, kind=kind, steps=steps, seed=seed,
-                                          image=str(image or ""), timeout=timeout)
+                                          image=str(image or ""), timeout=timeout,
+                                          sleep=not self.busy)
         except Exception as e:
             self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
             return
@@ -5544,6 +6140,10 @@ class HarnessGUI:
     def _on_media_event(self, info):
         """媒体任务收尾回调（任务线程）：只投队列，上屏留在主线程。"""
         self.q.put(("media_done", info or {}))
+
+    def _on_backend_event(self, info):
+        """后端休眠 / 唤醒回调（后台线程）：投队列，主线程刷新面板。"""
+        self.q.put(("backend", info or {}))
 
     def _speak_async(self, text):
         """点击「朗读」/ 自动朗读：后台合成，主线程播放；可随时停止。"""
@@ -5567,8 +6167,8 @@ class HarnessGUI:
         try:
             self.tts_stop_btn.set_enabled(True)
             self.tts_stop_btn.pack(side="right", padx=(0, 8), pady=8)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._speak_async", e)
 
         def worker():
             try:
@@ -5592,13 +6192,13 @@ class HarnessGUI:
         if proc is not None:
             try:
                 proc.terminate()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._stop_tts", e)
             self._tts_proc = None
         try:
             self.tts_stop_btn.pack_forget()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._stop_tts", e)
         if not quiet:
             self._toast(t("tts.stop"))
 
@@ -5675,20 +6275,140 @@ class HarnessGUI:
         finally:
             self.q.put(("done", ""))
 
+    # ---------------- 关窗 / 转后台 / 真正退出 ----------------
+    def _close_to_background_enabled(self) -> bool:
+        try:
+            vals = config_store.read_values(self.env_path)
+        except Exception:
+            vals = {}
+        return config_store.close_to_background(vals)
+
+    def enter_background(self):
+        """关窗但进程留在后台：隐藏窗口，后台任务/自动唤醒/看门狗继续工作。"""
+        if getattr(self, "_background", False) or getattr(self, "_quitting", False):
+            return
+        self._background = True
+        try:
+            self.root.withdraw()
+        except Exception as e:
+            error_log.swallow("harness_gui.enter_background", e)
+        try:
+            self.agent.audit.log("app.background", actor="user", data={})
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI.enter_background", e)
+
+    def reopen_from_background(self):
+        """从后台恢复窗口（点 Dock 图标 / 再次启动应用触发）。"""
+        if getattr(self, "_quitting", False):
+            return
+        self._background = False
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            self._refresh_sessions()
+            self._render_audit()
+            self._update_ctx_status()
+        except Exception as e:
+            error_log.swallow("harness_gui.reopen_from_background", e)
+
+    def on_window_close(self):
+        """关闭窗口（红叉 / Cmd+W）：按设置转后台或真正退出。"""
+        if getattr(self, "_quitting", False):
+            return
+        if self._close_to_background_enabled():
+            self.enter_background()
+        else:
+            self.request_quit(ask=True)
+
+    def _has_active_work(self) -> tuple[bool, int]:
+        """是否还有进行中的对话/后台任务（退出前确认用）。"""
+        n = 0
+        try:
+            runner = getattr(self.agent, "runner", None)
+            if runner is not None:
+                n = sum(1 for r in runner.list_runs(limit=200)
+                        if r.get("status") in ("pending", "running"))
+        except Exception:
+            n = 0
+        return (bool(self.busy) or n > 0), n
+
+    def request_quit(self, ask: bool = True):
+        """真正退出（Cmd+Q / 菜单退出 / 关闭且未开转后台）。"""
+        if getattr(self, "_quitting", False):
+            return
+        if ask:
+            active, n = self._has_active_work()
+            if active:
+                try:
+                    ok = messagebox.askyesno(
+                        t("app.quit_confirm_title"),
+                        t("app.quit_confirm_body", n=n),
+                        parent=self.root)
+                except Exception:
+                    ok = False
+                if not ok:
+                    return
+        self._quitting = True
+        self._background = False
+        try:
+            self.root.withdraw()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI.request_quit", e)
+        self._teardown_and_destroy()
+
+    def _teardown_and_destroy(self):
+        # 退出前：停朗读、杀 MCP 进程组、取消/杀后台任务、冲刷日志与锁
+        try:
+            self._stop_tts(quiet=True)
+        except Exception as e:
+            error_log.swallow("harness_gui.quit", e)
+        try:
+            self.agent.audit.log("app.quit", actor="user", data={})
+        except Exception as e:
+            error_log.swallow("harness_gui.quit", e)
+        try:
+            self.agent.shutdown()
+        except Exception as e:
+            error_log.swallow("harness_gui.quit", e)
+        try:
+            error_log.flush_swallowed()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
+        lock = getattr(self, "instance_lock", None)
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
+        try:
+            self.root.destroy()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
+
     def _poll(self):
+        if getattr(self, "_quitting", False):
+            return
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
+        bg = bool(getattr(self, "_background", False))
+        # 单实例：后启动的实例留下「显示窗口」请求 → 隐藏中的实例自己回来（约 0.5s 内）
+        if self._poll_tick % 5 == 0:
+            lock = getattr(self, "instance_lock", None)
+            if lock is not None and lock.consume_show_request():
+                self.reopen_from_background()
+                bg = False
         # 每 5 秒检查系统深浅色（约 50 次 × 100ms），未手动覆盖时自动跟随
-        if not self.busy and self._poll_tick % 50 == 0:
+        if not bg and not self.busy and self._poll_tick % 50 == 0:
             self._check_system_theme()
-        if not self.busy and self._poll_tick % 20 == 0:
+        if not bg and not self.busy and self._poll_tick % 20 == 0:
             self._refresh_sessions()
         # 「任务」页自动轮询（约 1s 一次，内容没变不重建）——不需要手动点刷新
-        if self._poll_tick % 10 == 0 and \
+        if not bg and self._poll_tick % 10 == 0 and \
                 getattr(self, "_current_tab_key", "") == "tasks":
             try:
                 self._refresh_tasks()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._poll", e)
         try:
             while True:
                 kind, payload = self.q.get_nowait()
@@ -5703,15 +6423,15 @@ class HarnessGUI:
                     i, n = payload
                     try:
                         self.ctx_compress_btn.set_text(t("ctx.progress", i=i, n=n))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
                 elif kind == "ctx_done":
                     self._compressing = False
                     try:
                         self.ctx_compress_btn.set_enabled(True)
                         self.ctx_compress_btn.set_text(t("ctx.compress"))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
                     res = payload or {}
                     if res.get("ok"):
                         self._ctx_chat_status("ctx.chat_done")
@@ -5751,8 +6471,8 @@ class HarnessGUI:
                         if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
                                 and not payload.startswith(t("media.done"))):
                             self._speak_async(payload)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
                 elif kind == "tts_state":
                     state, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
@@ -5762,16 +6482,52 @@ class HarnessGUI:
                             self._tts_proc = None
                             try:
                                 self.tts_stop_btn.pack_forget()
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                error_log.swallow("harness_gui.HarnessGUI._poll", e)
                 elif kind == "tts_error":
                     msg, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
                         try:
                             self.tts_stop_btn.pack_forget()
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            error_log.swallow("harness_gui.HarnessGUI._poll", e)
                         self._toast(f"{t('tts.failed')}: {str(msg)[:160]}", error=True)
+                elif kind == "backend_ui":
+                    payload = payload or ()
+                    act = payload[0] if payload else ""
+                    if act == "probe":
+                        self._backend_probing = False
+                        self._render_backends(payload[1] if len(payload) > 1 else [])
+                    elif act == "done":
+                        _, action, name, res = payload
+                        res = res or {}
+                        if not res.get("ok"):
+                            err = str(res.get("error", ""))
+                            if err in ("no_stop_command", "no_start_command",
+                                       "start_timeout", "stop_timeout"):
+                                err = t(f"backend.err.{err}")
+                            self._toast(t("backend.fail", e=err[:160]),
+                                        error=True)
+                        elif action == "start":
+                            self._toast(t("backend.started"))
+                        elif action == "stop":
+                            self._toast(t("backend.stopped"))
+                        else:
+                            self._toast(t("backend.freed"))
+                        self._refresh_backends(silent=True)
+                elif kind == "backend":
+                    info = payload or {}
+                    if info.get("action") == "wake":
+                        if info.get("ok"):
+                            self._toast(t("backend.wake.ok"))
+                        else:
+                            e = str(info.get("error") or "")
+                            if e == "backends.wake.llm_not_running":
+                                self._toast(t("backend.wake.llm_off"), error=True)
+                            else:
+                                self._toast(t("backend.wake.fail", e=e[:120]),
+                                            error=True)
+                    self._refresh_backends(silent=True)
                 elif kind == "media_done":
                     info = payload or {}
                     active = self.agent.sessions.active_id() or ""
@@ -5811,6 +6567,8 @@ class HarnessGUI:
                         self._start_auto_turn()
         except queue.Empty:
             pass
+        if getattr(self, "_quitting", False):
+            return
         self.root.after(100, self._poll)
 
 
@@ -5822,6 +6580,21 @@ def main(splash=None):
     ap.add_argument("--env", default=None)
     args = ap.parse_args()
 
+    # 单实例：同一用户数据目录只跑一个 GUI；后启动的实例请已有实例显示窗口后退出
+    from single_instance import InstanceLock
+    inst_lock = InstanceLock()
+    if not inst_lock.acquire():
+        try:
+            inst_lock.request_show()
+        except Exception as e:
+            error_log.swallow("harness_gui.main", e)
+        if splash is not None:
+            try:
+                splash.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui.main", e)
+        return
+
     # 打包后默认 env 指向用户数据目录；显式 --env 仍优先
     if args.env is None:
         args.env = str(config_store.env_path())
@@ -5832,8 +6605,8 @@ def main(splash=None):
                 ep.parent.mkdir(parents=True, exist_ok=True)
                 ep.write_text("", encoding="utf-8")
                 ep.chmod(0o600)
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("harness_gui.main", e)
 
     ws = init_workspace(args.workspace)
     for sub in SUBDIRS:
@@ -5853,6 +6626,7 @@ def main(splash=None):
     allow_skill_write = config_store.enabled(vals, "HARNESS_ALLOW_SKILL_WRITE")
     allow_web_fetch = config_store.enabled(vals, "HARNESS_ALLOW_WEB_FETCH")
     allow_mcp = config_store.enabled(vals, "HARNESS_ALLOW_MCP")
+    allow_backend = config_store.enabled(vals, "HARNESS_ALLOW_BACKEND")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
@@ -5870,6 +6644,7 @@ def main(splash=None):
                   allow_skill_write=allow_skill_write,
                   allow_web_fetch=allow_web_fetch,
                   allow_mcp=allow_mcp,
+                  allow_backend=allow_backend,
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
@@ -5883,24 +6658,59 @@ def main(splash=None):
         root = tk.Tk()
     app = HarnessGUI(root, agent, ws, env_path=args.env)
     app.q = q
+    app.instance_lock = inst_lock
     app_holder["app"] = app
 
-    def _on_close():
-        # 退出前杀掉所有 MCP server 进程组 + 收掉后台任务线程池，不留孤儿进程
+    # 关窗默认（macOS）：退到后台继续运行；显式退出走 request_quit
+    root.protocol("WM_DELETE_WINDOW", app.on_window_close)
+    try:
+        root.bind_all("<Command-w>",
+                      lambda e: (app.on_window_close(), "break")[1])
+    except Exception as e:
+        error_log.swallow("harness_gui.main", e)
+    if sys.platform == "darwin":
+        # Cmd+Q / 菜单「退出 Local Harness」/ Dock 退出：必须走统一清理流程，
+        # 否则 Tk 默认终止会绕过 MCP 子进程回收与后台任务收尾
         try:
-            agent.shutdown()
-        except Exception:
-            pass
+            root.createcommand("::tk::mac::Quit",
+                               lambda: app.request_quit(ask=True))
+        except Exception as e:
+            error_log.swallow("harness_gui.main", e)
+        # 点 Dock 图标：把后台隐藏的窗口叫回来
         try:
-            root.destroy()
-        except Exception:
-            pass
-
-    root.protocol("WM_DELETE_WINDOW", _on_close)
+            root.createcommand("::tk::mac::ReopenApplication",
+                               lambda: app.reopen_from_background())
+        except Exception as e:
+            error_log.swallow("harness_gui.main", e)
     root.lift()
     root.attributes("-topmost", True)
     root.after(300, lambda: root.attributes("-topmost", False))
     root.mainloop()
+    # mainloop 返回后的兜底收尾
+    try:
+        error_log.flush_swallowed()
+    except Exception as e:
+        error_log.swallow("harness_gui.main", e)
+    try:
+        inst_lock.release()
+    except Exception as e:
+        error_log.swallow("harness_gui.main", e)
+    try:
+        alive = [t for t in threading.enumerate()
+                 if t is not threading.current_thread() and not t.daemon]
+        if alive:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception as e:
+                error_log.swallow("harness_gui.main", e)
+            import logging as _logging
+            _logging.shutdown()
+            # 还有阻塞中的非守护线程（如卡在模型 HTTP 调用的子任务）→ 直接退出，
+            # 不让解释器在 atexit 里无限等 join
+            os._exit(0)
+    except Exception as e:
+        error_log.swallow("harness_gui.main", e)
 
 
 if __name__ == "__main__":

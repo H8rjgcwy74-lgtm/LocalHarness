@@ -11,6 +11,7 @@ bootstrap.py — 跨平台依赖安装器（Mac / Linux / Windows 通用）
 """
 
 from __future__ import annotations
+import error_log
 
 import os
 import sys
@@ -123,8 +124,8 @@ def find_python() -> str | None:
                     a, b = out.decode().strip().split()
                     if (int(a), int(b)) >= MIN:
                         return exe + (" -3" if flag else "")
-                except Exception:
-                    pass
+                except Exception as e:
+                    error_log.swallow("bootstrap.find_python", e)
             continue
         v = _py_version(exe)
         if v and v >= MIN:
@@ -184,8 +185,8 @@ def main() -> int:
         _warn_tk(target)
         try:
             (VENV / ".deps_ok").write_text("ok\n", encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("bootstrap.main", e)
         return 0
 
     if VENV.exists():
@@ -221,8 +222,8 @@ def main() -> int:
     # 标记依赖已自检，启动器就不用每次 import 一堆重型库
     try:
         (VENV / ".deps_ok").write_text("ok\n", encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("bootstrap.main", e)
     print("✅ 依赖安装完成。")
     if sys.platform == "win32":
         print("以后双击 start.bat 启动（不用选解释器）。")

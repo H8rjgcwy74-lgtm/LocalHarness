@@ -112,8 +112,8 @@ def _record_hay(r: dict) -> str:
         try:
             parts.append(json.dumps(c.get("args", {}), ensure_ascii=False,
                                     sort_keys=True, default=str))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store._record_hay", e)
     return " ".join(parts).lower()
 
 
@@ -149,8 +149,8 @@ class SessionStore:
         self._lock = threading.RLock()
         try:
             error_log.install_hooks(self.ws, audit)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore.__init__", e)
         try:
             self.db = lh_db.connect(self.ws)
         except Exception as e:
@@ -159,6 +159,8 @@ class SessionStore:
         # sid -> (file_signature, records, trigram_index_or_None)
         self._cache: dict[str, tuple[tuple[int, int], list[dict], dict | None]] = {}
         self._cache_limit = 6
+        # sid -> 上次与 SQLite 对齐时的 JSONL 文件签名（避免每次全量对账）
+        self._db_synced: dict[str, tuple[int, int]] = {}
         self.index = self._load_index()
         if not self.index["sessions"]:
             self.create_session("会话 1", activate=True, _bootstrap=True)
@@ -181,8 +183,8 @@ class SessionStore:
             ids = {s["id"] for s in base["sessions"]}
             if base.get("active") not in ids:
                 base["active"] = base["sessions"][0]["id"] if base["sessions"] else None
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore._load_index", e)
         return base
 
     def _save_index(self):
@@ -201,8 +203,8 @@ class SessionStore:
         if self.audit is not None:
             try:
                 self.audit.log(event, session_id=sid, actor="user", data=data or {})
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("session_store.SessionStore._log", e)
 
     # ---------- 会话 CRUD ----------
     def list_sessions(self) -> list[dict]:
@@ -247,8 +249,8 @@ class SessionStore:
         sid = sid or self.active_id()
         try:
             self.summary_path(sid).unlink(missing_ok=True)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore.clear_summary", e)
 
     def create_session(self, title: str | None = None, *, activate: bool = True,
                        _bootstrap: bool = False) -> dict:
@@ -295,8 +297,8 @@ class SessionStore:
             sp = self.summary_path(sid)
             if sp.exists():
                 sp.replace(self.trash / f"{sid}_{stamp}.summary.json")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore.delete", e)
         self.index["sessions"] = [s for s in self.index["sessions"] if s["id"] != sid]
         if self.index.get("active") == sid:
             self.index["active"] = (self.index["sessions"][0]["id"]
@@ -345,8 +347,8 @@ class SessionStore:
             sp = self.summary_path(sid)
             if sp.exists():
                 sp.replace(self.trash / f"{sid}_clear_{stamp}.summary.json")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore.clear_messages", e)
         src.write_text("", encoding="utf-8")
         meta["message_count"] = 0
         meta["updated_at"] = _now()
@@ -396,63 +398,71 @@ class SessionStore:
 
     def append_messages(self, messages: list[Any], sid: str | None = None) -> list[int]:
         """追加消息（每条带 seq/ts/hash 链），并更新元数据。返回本次分配到的 seq 列表。"""
-        sid = sid or self.index.get("active")
-        if not sid or not messages:
-            return []
-        path = self.dir / f"{sid}.jsonl"
-        self._ensure_session_import(sid, path if path.exists() else None)
-        old_sig = None
-        try:
-            st = path.stat()
-            old_sig = (st.st_mtime_ns, st.st_size)
-        except Exception:
-            pass
-        seq, prev = self._tail(path)
-        assigned: list[int] = []
-        new_views: list[dict] = []
-        try:
-            with path.open("a", encoding="utf-8") as f:
-                for m in messages:
-                    rec = {
-                        "seq": seq + 1,
-                        "ts": time.time(),
-                        "ts_local": _now(),
-                        "type": getattr(m, "type", "message"),
-                        "data": message_to_dict(m),
-                        "prev_hash": prev,
-                    }
-                    payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
-                                         separators=(",", ":"))
-                    h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-                    rec["hash"] = h
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    view = _record_view(rec)
-                    new_views.append(view)
-                    if self.db is not None and not lh_db.insert_message(
-                            self.db, sid, rec, view):
-                        error_log.report_error("session_store", "insert_message_db",
-                                               level="error", session_id=sid,
-                                               extra={"seq": rec.get("seq")})
-                    seq, prev = seq + 1, h
-                    assigned.append(seq)
-                f.flush()
-        except Exception as e:
-            error_log.report_error("session_store", "append_jsonl", e,
-                                   level="error", session_id=sid)
-        if self.db is not None:
-            lh_db.commit(self.db)
-        meta = self._meta(sid)
-        if meta is not None:
-            meta["message_count"] = seq
-            meta["updated_at"] = _now()
-            self._save_index()
-        try:
-            st = path.stat()
-            new_sig = (st.st_mtime_ns, st.st_size)
-            self._cache_append(sid, old_sig, new_sig, new_views)
-        except Exception:
-            self._invalidate(sid)
-        return assigned
+        with self._lock:
+            sid = sid or self.index.get("active")
+            if not sid or not messages:
+                return []
+            path = self.dir / f"{sid}.jsonl"
+            self._ensure_session_import(sid, path if path.exists() else None)
+            old_sig = None
+            try:
+                st = path.stat()
+                old_sig = (st.st_mtime_ns, st.st_size)
+            except Exception as e:
+                error_log.swallow("session_store.SessionStore.append_messages", e)
+            seq, prev = self._tail(path)
+            assigned: list[int] = []
+            new_views: list[dict] = []
+            db_failed = False
+            try:
+                with path.open("a", encoding="utf-8") as f:
+                    for m in messages:
+                        rec = {
+                            "seq": seq + 1,
+                            "ts": time.time(),
+                            "ts_local": _now(),
+                            "type": getattr(m, "type", "message"),
+                            "data": message_to_dict(m),
+                            "prev_hash": prev,
+                        }
+                        payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                                             separators=(",", ":"))
+                        h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                        rec["hash"] = h
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        view = _record_view(rec)
+                        new_views.append(view)
+                        if self.db is not None and not lh_db.insert_message(
+                                self.db, sid, rec, view):
+                            db_failed = True
+                            error_log.report_error("session_store", "insert_message_db",
+                                                   level="error", session_id=sid,
+                                                   extra={"seq": rec.get("seq")})
+                        seq, prev = seq + 1, h
+                        assigned.append(seq)
+                    f.flush()
+            except Exception as e:
+                error_log.report_error("session_store", "append_jsonl", e,
+                                       level="error", session_id=sid)
+            if self.db is not None:
+                lh_db.commit(self.db)
+            meta = self._meta(sid)
+            if meta is not None:
+                meta["message_count"] = seq
+                meta["updated_at"] = _now()
+                self._save_index()
+            try:
+                st = path.stat()
+                new_sig = (st.st_mtime_ns, st.st_size)
+                if self.db is not None and not db_failed:
+                    self._db_synced[sid] = new_sig
+                elif db_failed:
+                    # 写库失败：标记失效，下次读取时从 JSONL 对账补回
+                    self._db_synced.pop(sid, None)
+                self._cache_append(sid, old_sig, new_sig, new_views)
+            except Exception:
+                self._invalidate(sid)
+            return assigned
 
     def _tail(self, path: Path) -> tuple[int, str]:
         if not path.exists():
@@ -467,8 +477,8 @@ class SessionStore:
                     rec = json.loads(line)
                     seq = int(rec.get("seq", seq))
                     prev = str(rec.get("hash", prev))
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("session_store.SessionStore._tail", e)
         return seq, prev
 
     def verify(self, sid: str | None = None) -> dict:
@@ -514,6 +524,7 @@ class SessionStore:
     def _invalidate(self, sid: str):
         with self._lock:
             self._cache.pop(sid, None)
+            self._db_synced.pop(sid, None)
 
     def _cache_put(self, sid: str, sig: tuple[int, int],
                    records: list[dict], index: dict | None):
@@ -553,18 +564,29 @@ class SessionStore:
             self._cache[sid] = (new_sig, records, idx)
 
     def _ensure_session_import(self, sid: str, path: Path | None):
-        """首次访问时把旧 JSONL 导入 SQLite；之后 SQLite 是读取主源。"""
+        """让 SQLite 与 JSONL 对齐：把库里缺的消息按 seq 补进来。
+
+        不只是「首次导入」——写库失败、外部增补、部分导入都会在这里补齐。
+        用文件签名缓存对齐结果：文件没变时不重复全文扫描。
+        """
         if self.db is None or path is None:
             return
         try:
-            if lh_db.count_messages(self.db, sid) == 0:
-                n = lh_db.import_messages(self.db, sid, path, _record_view)
-                if n:
-                    error_log.report_error(
-                        "session_store", "migrate_jsonl", level="info",
-                        session_id=sid, extra={"messages": n})
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except Exception:
+            return
+        if self._db_synced.get(sid) == sig:
+            return
+        try:
+            n = lh_db.sync_messages(self.db, sid, path, _record_view)
+            self._db_synced[sid] = sig
+            if n:
+                error_log.report_error(
+                    "session_store", "sync_jsonl_to_db", level="info",
+                    session_id=sid, extra={"messages": n})
         except Exception as e:
-            error_log.report_error("session_store", "migrate_jsonl", e,
+            error_log.report_error("session_store", "sync_jsonl_to_db", e,
                                    level="error", session_id=sid)
 
     def _load_records_cached(self, sid: str | None) -> list[dict]:
@@ -686,20 +708,27 @@ class SessionStore:
         except Exception:
             lim = 20
         records, idx = self._get_trigram_index(sid or "")
+        hits: list[dict] = []
         if len(q) >= 3:
             candidates = None
             for i in range(len(q) - 2):
                 s = idx.get(q[i:i + 3])
                 if not s:
                     return []
-                candidates = s if candidates is None else candidates & s
+                candidates = set(s) if candidates is None else candidates & s
                 if not candidates:
                     return []
-            positions = sorted(candidates) if candidates else []
+            # 从最新往旧扫，够 limit 条即停（结果仍按时间升序返回）
+            for i in sorted(candidates, reverse=True):
+                if q in _record_hay(records[i]):
+                    hits.append(records[i])
+                    if len(hits) >= lim:
+                        break
         else:
-            positions = range(len(records))
-        hits: list[dict] = []
-        for i in positions:
-            if q in _record_hay(records[i]):
-                hits.append(records[i])
-        return hits[-lim:]
+            for i in range(len(records) - 1, -1, -1):
+                if q in _record_hay(records[i]):
+                    hits.append(records[i])
+                    if len(hits) >= lim:
+                        break
+        hits.reverse()
+        return hits

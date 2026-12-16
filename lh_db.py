@@ -7,6 +7,7 @@ workspace 里的实际文件、上传、媒体仍留在磁盘，数据库只存�
 JSONL 仍保留为导出/快照格式；数据库是主读取源，缺失时从 JSONL 导入。
 """
 from __future__ import annotations
+import error_log
 
 import json
 import sqlite3
@@ -68,8 +69,8 @@ def connect(ws: Path) -> sqlite3.Connection:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_events)")}
         if "raw_json" not in cols:
             conn.execute("ALTER TABLE audit_events ADD COLUMN raw_json TEXT")
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("lh_db.connect", e)
     conn.commit()
     return conn
 
@@ -107,8 +108,8 @@ def insert_message(conn: sqlite3.Connection, sid: str, rec: dict,
 def commit(conn: sqlite3.Connection):
     try:
         conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("lh_db.commit", e)
 
 
 def delete_messages(conn: sqlite3.Connection, sid: str) -> bool:
@@ -141,8 +142,8 @@ def load_records(conn: sqlite3.Connection, sid: str) -> list[dict]:
             calls = json.loads(r["tool_calls_json"] or "[]")
             if calls:
                 item["tool_calls"] = calls
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("lh_db.load_records", e)
         if r["tool_call_id"]:
             item["tool_call_id"] = str(r["tool_call_id"])
         if r["tool_name"]:
@@ -167,6 +168,22 @@ def import_messages(conn: sqlite3.Connection, sid: str, path: Path,
     """把 JSONL 导入 SQLite；返回导入条数。已有数据库行时不重复导入。"""
     if not path.exists() or count_messages(conn, sid) > 0:
         return 0
+    return sync_messages(conn, sid, path, view_builder)
+
+
+def sync_messages(conn: sqlite3.Connection, sid: str, path: Path,
+                  view_builder, *, force: bool = False) -> int:
+    """把 JSONL 中 SQLite 缺失的消息补进库（按 seq 对齐，支持部分导入/写库失败后修复）。
+
+    返回补入条数。调用方按文件签名缓存结果，不会每次读取都全量扫描。
+    """
+    if not path.exists():
+        return 0
+    try:
+        existing = {int(r[0]) for r in conn.execute(
+            "SELECT seq FROM messages WHERE session_id=?", (sid,)).fetchall()}
+    except Exception:
+        return 0
     n = 0
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -176,14 +193,19 @@ def import_messages(conn: sqlite3.Connection, sid: str, path: Path,
                     continue
                 try:
                     rec = json.loads(line)
+                    seq = int(rec.get("seq", 0) or 0)
+                    if seq in existing:
+                        continue
                     view = view_builder(rec)
                     if insert_message(conn, sid, rec, view):
                         n += 1
+                        existing.add(seq)
                 except Exception:
                     continue
-        commit(conn)
-    except Exception:
-        pass
+        if n:
+            commit(conn)
+    except Exception as e:
+        error_log.swallow("lh_db.sync_messages", e)
     return n
 
 
@@ -203,8 +225,8 @@ def max_audit(conn: sqlite3.Connection) -> tuple[int, str]:
         ).fetchone()
         if r:
             return int(r["seq"]), str(r["hash"] or "")
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("lh_db.max_audit", e)
     return 0, "0" * 64
 
 
@@ -243,8 +265,8 @@ def import_audit(conn: sqlite3.Connection, path: Path) -> int:
                 except Exception:
                     continue
         commit(conn)
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("lh_db.import_audit", e)
     return n
 
 
@@ -258,8 +280,8 @@ def _audit_row_rec(r: sqlite3.Row) -> dict | None:
             rec = json.loads(raw)
             if isinstance(rec, dict):
                 return rec
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("lh_db._audit_row_rec", e)
     rec = {
         "seq": int(r["seq"]), "ts": float(r["ts"] or 0),
         "ts_local": str(r["ts_local"] or ""),
@@ -273,8 +295,8 @@ def _audit_row_rec(r: sqlite3.Row) -> dict | None:
     }
     try:
         rec["data"] = json.loads(r["data_json"] or "{}")
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("lh_db._audit_row_rec", e)
     return rec
 
 

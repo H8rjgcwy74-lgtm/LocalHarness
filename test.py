@@ -15,7 +15,11 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import socket
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -141,6 +145,343 @@ class ErrorRouteTests(Base):
         self.assertNotIn('"operation": "info"', errors)
         self.assertTrue((self.ws / "logs/harness.log").exists())
 
+    def test_swallow_is_rate_limited_and_aggregated(self):
+        where = "unit.swallow_rate_limit"
+        for i in range(7):
+            error_log.swallow(where, ValueError(f"boom-{i}"))
+        error_log.flush_swallowed()
+        p = self.ws / "logs" / "swallowed.jsonl"
+        self.assertTrue(p.exists())
+        rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()
+                if x.strip()]
+        direct = [r for r in rows if r.get("where") == where
+                  and not r.get("suppressed")]
+        self.assertEqual(len(direct), error_log._SWALLOW_QUOTA)
+        self.assertIn("boom-0", direct[0]["message"])
+        summary = error_log.swallowed_summary(self.ws)
+        self.assertGreaterEqual(summary["total"], 7)
+        self.assertTrue(any(x["where"] == where for x in summary["by_where"]))
+
+    def test_swallow_redacts_secrets(self):
+        error_log.swallow("unit.swallow_redact", "token=sk-ABCDEFGHIJKLMNOP")
+        rows = [json.loads(x) for x in
+                (self.ws / "logs" / "swallowed.jsonl").read_text(
+                    encoding="utf-8").splitlines() if x.strip()]
+        blob = json.dumps(rows)
+        self.assertNotIn("sk-ABCDEFGHIJKLMNOP", blob)
+        self.assertIn("REDACTED", blob)
+
+
+class BackendTests(Base):
+    """后端控制台：命令构造、探活、模型清单、休眠状态机（全部离线）。"""
+
+    @staticmethod
+    def _serve(body_fn):
+        import http.server
+        import threading as _th
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _reply(self):
+                code, obj = body_fn(self.path)
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self._reply()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                self._reply()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def test_build_detects_comfy_and_llm(self):
+        import backends
+        root = self.ws / "ComfyUI"
+        (root / "venv" / "bin").mkdir(parents=True)
+        (root / "main.py").write_text("print('x')", encoding="utf-8")
+        py = root / "venv" / "bin" / "python"
+        py.write_text("", encoding="utf-8")
+        py.chmod(0o755)
+        ckpt = root / "models" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "a.safetensors").write_text("x", encoding="utf-8")
+        specs = {b.name: b for b in backends.build({
+            "BACKEND_COMFY_ROOT": str(root),
+            "MEDIA_BASE_URL": "http://127.0.0.1:8188",
+            "LOCAL_BASE_URL": "http://127.0.0.1:1235/v1",
+            "LOCAL_MODEL": "test-model"})}
+        self.assertIn("comfyui", specs)
+        self.assertIn("llm", specs)
+        self.assertTrue(any(a.endswith("main.py") for a in specs["comfyui"].start))
+        self.assertIn("--port", specs["comfyui"].start)
+        names = [pathlib.Path(p).name for p in backends.models(specs["comfyui"])]
+        self.assertIn("a.safetensors", names)
+
+    def test_status_probes_comfy_and_openai(self):
+        import backends
+
+        def body(path):
+            if path == "/system_stats":
+                return 200, {"system": {"comfyui_version": "t",
+                                        "ram_free": 2 * 1024 ** 3}}
+            if path == "/queue":
+                return 200, {"queue_running": [1, 2], "queue_pending": [3]}
+            if path.endswith("/models"):
+                return 200, {"data": [{"id": "m1"}, {"id": "m2"}]}
+            return 404, {}
+
+        srv, port = self._serve(body)
+        try:
+            comfy = backends.Backend(name="comfyui", kind="comfyui",
+                                     base=f"http://127.0.0.1:{port}")
+            st = backends.status(comfy, self.ws)
+            self.assertTrue(st["running"])
+            self.assertEqual(st["queue_running"], 2)
+            self.assertEqual(st["queue_pending"], 1)
+            llm = backends.Backend(name="llm", kind="openai",
+                                   base=f"http://127.0.0.1:{port}/v1")
+            st2 = backends.status(llm, self.ws)
+            self.assertTrue(st2["running"])
+            self.assertEqual(st2["served_count"], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_sleep_wake_state_file(self):
+        import backends
+        vals = {"BACKEND_LLM_UNLOAD_CMD": f"{sys.executable} -c pass",
+                "LOCAL_BASE_URL": "http://127.0.0.1:1/v1"}
+        res = backends.sleep_llm(self.ws, vals, reason="test", run_id="r1")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(backends.state_path(self.ws).exists())
+        self.assertEqual(backends.read_state(self.ws)["run_id"], "r1")
+        # 服务没起：唤醒失败时保留状态文件并记次数（便于后续重试/提示）
+        w1 = backends.wake_llm(self.ws, vals)
+        self.assertFalse(w1["ok"])
+        self.assertTrue(backends.state_path(self.ws).exists())
+        self.assertEqual(backends.read_state(self.ws)["wake_attempts"], 1)
+        # 服务起来后唤醒成功 → 清状态
+        def body(path):
+            if path.endswith("/models"):
+                return 200, {"data": [{"id": "m"}]}
+            return 404, {}
+        srv, port = self._serve(body)
+        try:
+            vals2 = dict(vals, LOCAL_BASE_URL=f"http://127.0.0.1:{port}/v1")
+            w2 = backends.wake_llm(self.ws, vals2)
+            self.assertTrue(w2["ok"])
+            self.assertFalse(backends.state_path(self.ws).exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_start_and_stop_manage_process(self):
+        import backends
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        b = backends.Backend(
+            name="dummy", kind="http", base=f"http://127.0.0.1:{port}",
+            start=[sys.executable, "-m", "http.server", str(port),
+                   "--bind", "127.0.0.1"],
+            workdir=str(self.ws), log=str(self.ws / "dummy.log"))
+        try:
+            st = backends.status(b, self.ws)
+            self.assertFalse(st["running"])
+            self.assertFalse(st["error"] if "error" in st else False)
+            res = backends.start(b, self.ws, timeout=15)
+            self.assertTrue(res["ok"], res)
+            st = backends.status(b, self.ws)
+            self.assertTrue(st["running"])
+            self.assertGreater(st["pid"], 0)
+            res2 = backends.stop(b, self.ws, timeout=15)
+            self.assertTrue(res2["ok"], res2)
+            self.assertFalse(backends.status(b, self.ws)["port_open"])
+            self.assertFalse(backends._pidfile(self.ws, "dummy").exists())
+        finally:
+            try:
+                backends.stop(b, self.ws, timeout=5)
+            except Exception as e:
+                error_log.swallow("test.BackendTests.cleanup", e)
+
+    def test_stale_pidfile_and_pid_reuse_not_killed(self):
+        import backends
+        pidf = backends._pidfile(self.ws, "dummy")
+        pidf.write_text("999999", encoding="utf-8")
+        b = backends.Backend(name="dummy", kind="http",
+                             base="http://127.0.0.1:1")
+        st = backends.status(b, self.ws)
+        self.assertEqual(st["pid"], 0)
+        res = backends.stop(b, self.ws, timeout=2)
+        self.assertTrue(res.get("ok"))
+        self.assertFalse(pidf.exists())
+        # PID 被别的进程复用：声明命令不匹配 → 不杀、只清 pidfile
+        unrelated = subprocess.Popen([sys.executable, "-c",
+                                      "import time; time.sleep(30)"],
+                                     start_new_session=True)
+        try:
+            pidf.write_text(str(unrelated.pid), encoding="utf-8")
+            b2 = backends.Backend(name="dummy", kind="http",
+                                  base="http://127.0.0.1:1",
+                                  start=["/nonexistent/not-the-same-binary"])
+            st2 = backends.status(b2, self.ws)
+            self.assertEqual(st2["pid"], 0)
+            backends.stop(b2, self.ws, timeout=2)
+            self.assertIsNone(unrelated.poll())
+            self.assertFalse(pidf.exists())
+        finally:
+            try:
+                unrelated.terminate()
+                unrelated.wait(timeout=5)
+            except Exception as e:
+                error_log.swallow("test.BackendTests.cleanup", e)
+
+    def test_free_comfy_posts_payload(self):
+        import backends
+        seen = {}
+
+        def body(path):
+            if path == "/free":
+                seen["path"] = path
+                return 200, {"ok": True}
+            return 404, {}
+
+        # 记录 POST 包体
+        import http.server
+        import threading as _th
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                seen["payload"] = json.loads(self.rfile.read(n) or b"{}")
+                data = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            vals = {"MEDIA_BASE_URL": f"http://127.0.0.1:{port}",
+                    "BACKEND_COMFY_ROOT": ""}
+            res = backends.free_comfy(vals)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(seen.get("payload"),
+                             {"unload_models": True, "free_memory": True})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_models_list_updates_and_cache(self):
+        import backends
+        d = self.ws / "models_x"
+        d.mkdir()
+        (d / "a.safetensors").write_text("x", encoding="utf-8")
+        b = backends.Backend(name="x", kind="x", base="http://127.0.0.1:1",
+                             models_dirs=[str(d)])
+        self.assertEqual(len(backends.models(b)), 1)
+        (d / "b.safetensors").write_text("y", encoding="utf-8")
+        self.assertEqual(len(backends.models(b)), 2)
+        backends.clear_cache()
+
+    def test_speech_model_scan_filters_and_engines(self):
+        import backends
+        old_home = os.environ.get("HOME")
+        old_hf = os.environ.get("HF_HOME")
+        home = self.ws / "fakehome"
+        home.mkdir()
+        try:
+            os.environ["HOME"] = str(home)
+            os.environ["HF_HOME"] = str(home / ".cache" / "huggingface")
+            # 本地 bundle
+            bundle = home / "ai-models" / "CosyVoice3"
+            bundle.mkdir(parents=True)
+            (bundle / "llm.safetensors").write_text("w", encoding="utf-8")
+            # speech 缓存
+            cache = home / "Library" / "Caches" / "qwen3-speech" / "models"
+            good = cache / "org" / "Qwen3-TTS-Small"
+            good.mkdir(parents=True)
+            with open(good / "weights.bin", "wb") as f:
+                f.truncate(21 * 1024 * 1024)
+            tiny = cache / "org" / "Qwen3-TTS-Tiny"
+            tiny.mkdir(parents=True)
+            with open(tiny / "weights.bin", "wb") as f:
+                f.truncate(1024)
+            speaker = cache / "org" / "speaker_encoder"
+            speaker.mkdir(parents=True)
+            with open(speaker / "weights.bin", "wb") as f:
+                f.truncate(21 * 1024 * 1024)
+            # HF hub snapshot
+            hub = home / ".cache" / "huggingface" / "hub"
+            snap = hub / "models--org--Qwen3-TTS-Big" / "snapshots" / "abc"
+            snap.mkdir(parents=True)
+            with open(snap / "weights.bin", "wb") as f:
+                f.truncate(21 * 1024 * 1024)
+            # refs 目录不算
+            (hub / "models--org--Qwen3-TTS-Big" / "refs").mkdir(parents=True)
+            backends.clear_cache()
+            models = backends.speech_models({})
+            names = {m["name"]: m for m in models}
+            self.assertIn("CosyVoice3", names)
+            self.assertEqual(names["CosyVoice3"]["engine"], "cosyvoice")
+            self.assertIn("Qwen3-TTS-Small", names)
+            self.assertEqual(names["Qwen3-TTS-Small"]["engine"], "qwen3")
+            self.assertIn("org/Qwen3-TTS-Big", names)
+            self.assertEqual(names["org/Qwen3-TTS-Big"]["kind"], "hf")
+            self.assertNotIn("Qwen3-TTS-Tiny", names)
+            self.assertNotIn("speaker_encoder", names)
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_hf is None:
+                os.environ.pop("HF_HOME", None)
+            else:
+                os.environ["HF_HOME"] = old_hf
+            backends.clear_cache()
+
+    def test_status_all_returns_all_backends(self):
+        import backends
+        vals = {"MEDIA_BASE_URL": "http://127.0.0.1:1",
+                "LOCAL_BASE_URL": "http://127.0.0.1:1/v1",
+                "LOCAL_MODEL": "m", "TTS_ENGINE": "off",
+                "BACKEND_COMFY_ROOT": ""}
+        st = backends.status_all(vals, self.ws)
+        names = [x.get("name") for x in st]
+        self.assertIn("comfyui", names)
+        self.assertIn("llm", names)
+        llm = next(x for x in st if x.get("name") == "llm")
+        self.assertIn("loaded", llm)
+        self.assertFalse(any(x.get("running") for x in st))
+
+    def test_backend_tools_are_gated(self):
+        import harness_core as hc
+        names = lambda ts: {getattr(t, "name", "") for t in ts}
+        basic = names(hc.build_tools(self.ws, hc.CloudBridge(self.ws)))
+        self.assertIn("backend_status", basic)
+        self.assertNotIn("backend_control", basic)
+        allowed = names(hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                                       allow_backend=True))
+        self.assertIn("backend_control", allowed)
+
 
 class ContextHelperTests(unittest.TestCase):
     def test_safe_tail_start_aligns_tool_group(self):
@@ -171,6 +512,563 @@ class ContextHelperTests(unittest.TestCase):
         self.assertIn("hits: 1", text)
         self.assertIn("bundle", text)
         self.assertNotIn("\\u0000", text)
+
+
+class TaskRunnerTests(Base):
+    """后台任务调度：持久化恢复、取消竞态、幂等、收件箱条件变量、退出收尾。"""
+
+    def test_result_persisted_and_recovered_after_restart(self):
+        from task_runner import TaskRunner
+        r1 = TaskRunner(self.ws)
+        r1.set_executor(lambda p, rid, ev: "child result")
+        rec = r1.submit("do it", session_id="sess-A")
+        self.assertTrue(r1.wait_for_inbox(3))
+        self.assertEqual(r1.running_count(), 0)
+        # 不 drain（模拟进程崩溃/退出）；新实例恢复未投递结果
+        r2 = TaskRunner(self.ws)
+        items = r2.recover_undelivered()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["run_id"], rec["id"])
+        self.assertEqual(items[0]["session_id"], "sess-A")
+        self.assertEqual(items[0]["text"], "child result")
+        # 未标记投递前重复查询仍返回（写回失败可重试）；标记后不再重复
+        r2.mark_delivered(items[0]["run_id"])
+        self.assertEqual(r2.recover_undelivered(), [])
+        r1.shutdown()
+        r2.shutdown()
+
+    def test_running_marked_interrupted_on_restart(self):
+        from task_runner import TaskRunner
+        gate = threading.Event()
+        started = threading.Event()
+
+        def ex(p, rid, ev):
+            started.set()
+            gate.wait(5)
+            return "late"
+
+        r1 = TaskRunner(self.ws)
+        r1.set_executor(ex)
+        rec = r1.submit("block")
+        self.assertTrue(started.wait(3))
+        r2 = TaskRunner(self.ws)
+        st = {r["id"]: r["status"] for r in r2.list_runs()}
+        self.assertEqual(st.get(rec["id"]), "interrupted")
+        gate.set()
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            d = r1.detail(rec["id"]) or {}
+            if d.get("status") in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+        r1.shutdown()
+        r2.shutdown()
+
+    def test_cancel_kills_process_group(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        procs = []
+
+        def ex(p, rid, ev, payload):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True)
+            procs.append(proc)
+            r.register_proc(rid, proc)
+            try:
+                proc.wait(timeout=10)
+            except Exception as e:
+                error_log.swallow("test.task_runner.wait", e)
+            finally:
+                r.unregister_proc(rid)
+            return "exit"
+
+        r.set_exec_executor(ex)
+        rec = r.submit("job", kind="exec", payload={"command": "x"})
+        deadline = time.time() + 3
+        while time.time() < deadline and not procs:
+            time.sleep(0.02)
+        self.assertTrue(procs)
+        self.assertTrue(r.cancel(rec["id"]))
+        deadline = time.time() + 5
+        while time.time() < deadline and procs[0].poll() is None:
+            time.sleep(0.02)
+        self.assertIsNotNone(procs[0].poll())
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if (r.detail(rec["id"]) or {}).get("status") == "cancelled":
+                break
+            time.sleep(0.02)
+        self.assertEqual(r.detail(rec["id"])["status"], "cancelled")
+        # 已结束任务 cancel 返回 False
+        self.assertFalse(r.cancel(rec["id"]))
+        r.shutdown()
+
+    def test_cancel_before_register_kills_spawned_proc(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        started = threading.Event()
+        gate = threading.Event()
+        procs = []
+
+        def ex(p, rid, ev, payload):
+            started.set()
+            gate.wait(3)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True)
+            procs.append(proc)
+            r.register_proc(rid, proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception as e:
+                error_log.swallow("test.task_runner.wait", e)
+            return "exit"
+
+        r.set_exec_executor(ex)
+        rec = r.submit("job", kind="exec", payload={})
+        self.assertTrue(started.wait(2))
+        self.assertTrue(r.cancel(rec["id"]))       # 子进程尚未登记
+        gate.set()
+        deadline = time.time() + 4
+        while time.time() < deadline and not procs:
+            time.sleep(0.02)
+        self.assertTrue(procs)
+        deadline = time.time() + 4
+        while time.time() < deadline and procs[0].poll() is None:
+            time.sleep(0.02)
+        self.assertIsNotNone(procs[0].poll())
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if (r.detail(rec["id"]) or {}).get("status") == "cancelled":
+                break
+            time.sleep(0.02)
+        self.assertEqual(r.detail(rec["id"])["status"], "cancelled")
+        r.shutdown()
+
+    def test_delete_refuses_active_and_inbox_is_idempotent(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        gate = threading.Event()
+
+        def ex(p, rid, ev):
+            gate.wait(5)
+            return "ok"
+
+        r.set_executor(ex)
+        rec = r.submit("x")
+        time.sleep(0.1)
+        self.assertFalse(r.delete(rec["id"]))
+        self.assertTrue(r.cancel(rec["id"]))
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if (r.detail(rec["id"]) or {}).get("status") == "cancelled":
+                break
+            time.sleep(0.02)
+        # 幂等：重复 finish 不再入箱
+        r._finish(rec["id"], "again", ok=True)
+        items = r.drain_inbox()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items[0]), 5)
+        self.assertEqual(items[0][4], "")         # session_id 字段存在
+        self.assertFalse(r.has_inbox())
+        self.assertFalse(r.wait_for_inbox(0.05))
+        # 已结束任务可删，文件同步清理
+        self.assertTrue(r.delete(rec["id"]))
+        self.assertIsNone(r.detail(rec["id"]))
+        self.assertFalse(r._out_path(rec["id"]).exists())
+        gate.set()
+        r.shutdown()
+
+    def test_corrupt_index_rebuilt_from_run_files(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        r.set_executor(lambda p, rid, ev: "ok")
+        rec = r.submit("x")
+        self.assertTrue(r.wait_for_inbox(3))
+        r.shutdown()
+        (self.ws / "task_runs" / "index.json").write_text("{bad", encoding="utf-8")
+        r2 = TaskRunner(self.ws)
+        ids = [x["id"] for x in r2.list_runs()]
+        self.assertIn(rec["id"], ids)
+        self.assertEqual(r2.detail(rec["id"])["status"], "succeeded")
+        r2.shutdown()
+
+    def test_shutdown_now_marks_cancelled(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        gate = threading.Event()
+
+        def ex(p, rid, ev):
+            gate.wait(5)
+            return "late"
+
+        r.set_executor(ex)
+        rec = r.submit("long")
+        time.sleep(0.15)
+        res = r.shutdown_now(timeout=0.3)
+        self.assertGreaterEqual(res["cancelled"], 1)
+        st = (r.detail(rec["id"]) or {}).get("status")
+        self.assertIn(st, ("cancelled", "failed", "succeeded"))
+        self.assertNotIn(st, ("pending", "running"))
+        gate.set()
+
+
+class TaskRoutingTests(Base):
+    """后台结果路由：按发起会话投递，与当前会话界面/模型回合解耦。"""
+
+    def _agent_stub(self):
+        ag = object.__new__(hc.Agent)
+        ag.ws = self.ws
+        ag.sessions = self.store
+        ag.history = []
+        ag._seq_of = []
+        ag._injected_run_ids = []
+        ag._on_log = None
+        ag._cancel_event = threading.Event()
+        ag.audit = get_audit(self.ws)
+        return ag
+
+    def test_result_goes_to_origin_session_after_switch(self):
+        from task_runner import TaskRunner
+        ag = self._agent_stub()
+        sid_a = self.store.active_id()
+        sid_b = self.store.create_session("B", activate=False)["id"]
+        r = TaskRunner(self.ws, audit=ag.audit)
+        ag.runner = r
+        r.set_executor(lambda p, rid, ev: "answer for B")
+        rec = r.submit("task", session_id=sid_b)
+        self.assertTrue(r.wait_for_inbox(3))
+        self.assertEqual(self.store.active_id(), sid_a)
+        n = ag._drain_inbox_into_history(lambda s: None)
+        self.assertEqual(n, 0)                     # 当前会话不注入
+        self.assertEqual(ag.history, [])
+        recs_b = self.store.load_records(sid_b)
+        self.assertTrue(any("CHILD_RESULT_" in (x.get("text") or "")
+                            and "answer for B" in (x.get("text") or "")
+                            for x in recs_b))
+        recs_a = self.store.load_records(sid_a)
+        self.assertFalse(any("answer for B" in (x.get("text") or "")
+                             for x in recs_a))
+        self.assertTrue(r.detail(rec["id"]).get("delivered"))
+        r.shutdown()
+
+    def test_active_session_result_injected_into_history(self):
+        from task_runner import TaskRunner
+        ag = self._agent_stub()
+        sid = self.store.active_id()
+        r = TaskRunner(self.ws, audit=ag.audit)
+        ag.runner = r
+        r.set_executor(lambda p, rid, ev: "answer for A")
+        rec = r.submit("task", session_id=sid)
+        self.assertTrue(r.wait_for_inbox(3))
+        n = ag._drain_inbox_into_history(lambda s: None)
+        self.assertEqual(n, 1)
+        self.assertEqual(len(ag.history), 1)
+        self.assertIn("answer for A", ag.history[0].content)
+        # 注入后、真正落盘前不算 delivered（防止崩溃丢结果）
+        self.assertFalse(r.detail(rec["id"]).get("delivered"))
+        ag._mark_injected_delivered()
+        self.assertTrue(r.detail(rec["id"]).get("delivered"))
+        r.shutdown()
+
+    def test_model_down_persists_injected_result_and_marks_delivered(self):
+        """模型没开/调用失败：注入的后台结果仍要落盘，不能只活在内存。"""
+        import file_bridge
+        from task_runner import TaskRunner
+        ag = self._agent_stub()
+        sid = self.store.active_id()
+
+        class _BoomGraph:
+            def invoke(self, *_a, **_k):
+                raise RuntimeError("llm down")
+
+        ag.graph = _BoomGraph()
+        r = TaskRunner(self.ws, audit=ag.audit)
+        ag.runner = r
+        r.set_executor(lambda p, rid, ev: "kept while llm down")
+        rec = r.submit("task", session_id=sid)
+        self.assertTrue(r.wait_for_inbox(3))
+        with self.assertRaises(RuntimeError):
+            ag._run_rounds(sid, len(ag.history),
+                           file_bridge.snapshot_media(self.ws),
+                           lambda s: None)
+        recs = self.store.load_records(sid)
+        self.assertTrue(any("kept while llm down" in (x.get("text") or "")
+                            for x in recs))
+        self.assertTrue(r.detail(rec["id"]).get("delivered"))
+        r.shutdown()
+
+    def test_on_finish_routes_cross_session_directly(self):
+        from task_runner import TaskRunner
+        ag = self._agent_stub()
+        sid_b = self.store.create_session("B", activate=False)["id"]
+        r = TaskRunner(self.ws, audit=ag.audit, on_finish=ag._on_task_finished)
+        ag.runner = r
+        r.set_executor(lambda p, rid, ev: "direct to B")
+        rec = r.submit("task", session_id=sid_b)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            if (r.detail(rec["id"]) or {}).get("delivered"):
+                break
+            time.sleep(0.02)
+        self.assertTrue(r.detail(rec["id"]).get("delivered"))
+        self.assertFalse(r.has_inbox())            # 已在回调里直接投递，不入 inbox
+        recs = self.store.load_records(sid_b)
+        self.assertTrue(any("direct to B" in (x.get("text") or "") for x in recs))
+        self.assertEqual(ag.history, [])
+        r.shutdown()
+
+    def test_recover_undelivered_writes_to_origin_session_once(self):
+        from task_runner import TaskRunner
+        sid_b = self.store.create_session("B", activate=False)["id"]
+        r1 = TaskRunner(self.ws)
+        r1.set_executor(lambda p, rid, ev: "recovered text")
+        r1.submit("task", session_id=sid_b)
+        self.assertTrue(r1.wait_for_inbox(3))
+        r1.shutdown()                              # 模拟退出：结果未投递
+        ag = self._agent_stub()
+        ag.runner = TaskRunner(self.ws)
+        ag._recover_task_results()
+        recs = self.store.load_records(sid_b)
+        self.assertTrue(any("recovered text" in (x.get("text") or "") for x in recs))
+        ag2 = self._agent_stub()
+        ag2.runner = TaskRunner(self.ws)
+        ag2._recover_task_results()
+        self.assertEqual(len(self.store.load_records(sid_b)), len(recs))
+        ag.runner.shutdown()
+        ag2.runner.shutdown()
+
+
+class MemoryTests(Base):
+    """长期记忆：pending 校验/去重/上限、原子写、6 位 id、注入上限、并发。"""
+
+    def test_pending_validation_dedupe_and_cap(self):
+        import memory_store as ms
+        store = ms.MemoryStore(self.ws)
+        self.assertFalse(store.add_pending("save", "../evil", text="x")["ok"])
+        a = store.add_pending("save", "topic-x", text="hello", kind="fact")
+        b = store.add_pending("save", "topic-x", text="hello", kind="fact")
+        self.assertTrue(a["ok"] and b["ok"])
+        self.assertEqual(a["pid"], b["pid"])
+        self.assertTrue(b.get("deduplicated"))
+        self.assertEqual(len(store.list_pending()), 1)
+        old = ms.MAX_PENDING
+        try:
+            ms.MAX_PENDING = 2
+            self.assertTrue(store.add_pending("save", "topic-x", text="another")["ok"])
+            r = store.add_pending("save", "topic-x", text="third")
+            self.assertFalse(r["ok"])
+            self.assertIn("full", r["error"])
+        finally:
+            ms.MAX_PENDING = old
+
+    def test_six_hex_ids_and_legacy_four_hex(self):
+        import memory_store as ms
+        store = ms.MemoryStore(self.ws)
+        r = store.add("project-a", "new style entry")
+        self.assertTrue(r["ok"], r)
+        self.assertRegex(r["id"], r"^[0-9a-f]{6}$")
+        p = self.ws / "memory" / "project-a.md"
+        p.write_text(p.read_text(encoding="utf-8") +
+                     "- [id:abcd][2026-01-01][user][fact] legacy entry\n",
+                     encoding="utf-8")
+        hit = store.find("abcd")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[1].text, "legacy entry")
+
+    def test_main_injection_capped(self):
+        import memory_store as ms
+        store = ms.MemoryStore(self.ws)
+        store.write_raw("main", "# main\n" + ("x" * 5000) + "\n")
+        block = store.inject_block()
+        self.assertIn("truncated", block)
+        self.assertLess(len(block), ms.MAIN_INJECT_MAX + 800)
+
+    def test_pending_approve_failure_kept(self):
+        import memory_store as ms
+        store = ms.MemoryStore(self.ws)
+        r = store.add_pending("update", "main", text="new", ref="zzzzzz")
+        self.assertTrue(r["ok"])
+        res = store.approve_pending([r["pid"]])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["remaining"], 1)
+        self.assertTrue(store.list_pending())
+
+    def test_concurrent_pending_add_and_approve_no_loss(self):
+        import memory_store as ms
+        store = ms.MemoryStore(self.ws)
+        created = []
+        errors = []
+
+        def adder(base):
+            try:
+                for i in range(5):
+                    res = store.add_pending("save", "topic-x",
+                                            text=f"{base}-{i}", kind="fact")
+                    if not res.get("ok"):
+                        errors.append(res)
+                    else:
+                        created.append(res["pid"])
+            except Exception as e:
+                error_log.swallow("test.memory.adder", e)
+                errors.append(str(e))
+
+        def approver(stop):
+            try:
+                while not stop.is_set():
+                    if store.list_pending():
+                        store.approve_pending()
+                    time.sleep(0.002)
+            except Exception as e:
+                error_log.swallow("test.memory.approver", e)
+                errors.append(str(e))
+
+        ths = [threading.Thread(target=adder, args=(f"t{k}",)) for k in range(3)]
+        stop = threading.Event()
+        at = threading.Thread(target=approver, args=(stop,))
+        at.start()
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        stop.set()
+        at.join()
+        store.approve_pending()
+        self.assertEqual(errors, [])
+        self.assertEqual(store.list_pending(), [])
+        self.assertEqual(len(created), 15)
+        doc = store._load_doc("topic-x")
+        self.assertEqual(len({e.text for e in doc.entries}), 15)
+
+
+class HistorySyncTests(Base):
+    """历史回查：SQLite/JSONL 对账、写库失败兜底、倒序截断、缓存淘汰。"""
+
+    def test_db_backfills_missing_rows_from_jsonl(self):
+        sid = self.store.active_id()
+        self.store.append_messages([HumanMessage(content="first msg"),
+                                    HumanMessage(content="second needle")], sid)
+        conn = lh_db.connect(self.ws)
+        conn.execute("DELETE FROM messages WHERE session_id=? AND seq=2", (sid,))
+        conn.commit()
+        fresh = SessionStore(self.ws)
+        recs = fresh.load_records(sid)
+        self.assertEqual(len(recs), 2)
+        self.assertIn("second needle", recs[-1]["text"])
+        hits = fresh.search_records("needle", sid=sid)
+        self.assertTrue(any("second needle" in h["text"] for h in hits))
+        self.assertEqual(lh_db.count_messages(lh_db.connect(self.ws), sid), 2)
+
+    def test_append_write_failure_still_searchable(self):
+        sid = self.store.active_id()
+        orig = lh_db.insert_message
+        lh_db.insert_message = lambda *a, **k: False
+        try:
+            self.store.append_messages(
+                [HumanMessage(content="failed db needle")], sid)
+        finally:
+            lh_db.insert_message = orig
+        fresh = SessionStore(self.ws)
+        hits = fresh.search_records("needle", sid=sid)
+        self.assertTrue(any("failed db needle" in h["text"] for h in hits))
+        self.assertGreaterEqual(lh_db.count_messages(lh_db.connect(self.ws), sid), 1)
+
+    def test_search_latest_order_and_short_query(self):
+        sid = self.store.active_id()
+        self.store.append_messages(
+            [HumanMessage(content=f"note {i} needle") for i in range(12)], sid)
+        hits = self.store.search_records("needle", sid=sid, limit=5)
+        self.assertEqual(len(hits), 5)
+        self.assertIn("note 7 needle", hits[0]["text"])
+        self.assertIn("note 11 needle", hits[-1]["text"])
+        self.store.append_messages([HumanMessage(content="模型配置说明")], sid)
+        self.store.append_messages([HumanMessage(content="另一个模型条目")], sid)
+        hits2 = self.store.search_records("模型", sid=sid, limit=1)
+        self.assertEqual(len(hits2), 1)
+        self.assertIn("另一个模型条目", hits2[0]["text"])
+
+    def test_cache_eviction_keeps_results_correct(self):
+        sids = [self.store.active_id()]
+        for i in range(7):
+            meta = self.store.create_session(f"S{i}", activate=False)
+            sids.append(meta["id"])
+            self.store.append_messages(
+                [HumanMessage(content=f"needle in {i}")], meta["id"])
+        for sid in sids:
+            recs = self.store.load_records(sid)
+            self.assertIsInstance(recs, list)
+        first = self.store.active_id()
+        self.assertIsInstance(self.store.load_records(first), list)
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_lock_blocks_second_instance_and_show_request(self):
+        from single_instance import InstanceLock
+        d = pathlib.Path(tempfile.mkdtemp(prefix="lh_inst_"))
+        a = InstanceLock(d)
+        b = InstanceLock(d)
+        self.assertTrue(a.acquire())
+        self.assertFalse(b.acquire())
+        b.request_show()
+        self.assertTrue(a.consume_show_request())
+        self.assertFalse(a.consume_show_request())
+        a.release()
+        c = InstanceLock(d)
+        self.assertTrue(c.acquire())
+        c.release()
+
+
+class ConfigHelperTests(unittest.TestCase):
+    def test_close_to_background_defaults_and_override(self):
+        import config_store as cs
+        self.assertTrue(cs.close_to_background({}, "darwin"))
+        self.assertFalse(cs.close_to_background({}, "linux"))
+        self.assertFalse(cs.close_to_background({}, "win32"))
+        self.assertFalse(cs.close_to_background(
+            {"CLOSE_TO_BACKGROUND": "0"}, "darwin"))
+        self.assertTrue(cs.close_to_background(
+            {"CLOSE_TO_BACKGROUND": "1"}, "linux"))
+        self.assertTrue(cs.close_to_background(
+            {"CLOSE_TO_BACKGROUND": "true"}, "win32"))
+        self.assertFalse(cs.close_to_background(
+            {"CLOSE_TO_BACKGROUND": "off"}, "darwin"))
+        self.assertIn("CLOSE_TO_BACKGROUND", cs.DEFAULTS)
+        self.assertIn("HARNESS_CHILD_TIMEOUT", cs.DEFAULTS)
+
+
+class SourceHygieneTests(unittest.TestCase):
+    def test_no_bare_pass_on_generic_exception(self):
+        import ast
+        root = pathlib.Path(__file__).resolve().parent
+        skip = {"build", "dist", ".venv", "__pycache__", ".git"}
+        bad = []
+        for p in sorted(root.rglob("*.py")):
+            if any(part in skip for part in p.relative_to(root).parts):
+                continue
+            if p.name == "error_log.py":
+                # 日志设施自身失败时不能再调 swallow（会递归），只能静默
+                continue
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8"))
+            except SyntaxError as e:
+                error_log.swallow("test.source_hygiene", e)
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ExceptHandler):
+                    continue
+                if not (len(node.body) == 1 and isinstance(node.body[0], ast.Pass)):
+                    continue
+                t = node.type
+                generic = t is None or (
+                    isinstance(t, ast.Name) and t.id in ("Exception", "BaseException"))
+                if isinstance(t, ast.Tuple):
+                    generic = any(isinstance(x, ast.Name)
+                                  and x.id in ("Exception", "BaseException")
+                                  for x in t.elts)
+                if generic:
+                    bad.append(f"{p.name}:{node.lineno}")
+        self.assertEqual(bad, [], f"silent except-pass found: {bad[:10]}")
 
 
 class GuiSmokeTests(unittest.TestCase):
@@ -237,8 +1135,8 @@ class GuiSmokeTests(unittest.TestCase):
         finally:
             try:
                 root.destroy()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_windowed_chat_and_toggle_geometry", e)
 
 
 if __name__ == "__main__":

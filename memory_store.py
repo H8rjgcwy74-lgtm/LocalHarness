@@ -34,6 +34,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import error_log
+
 MAIN = "main"
 PENDING_NAME = "_pending"
 INDEX_NAME = "_index"
@@ -46,6 +48,8 @@ SOURCES = ("agent", "user")
 MAX_ENTRY_CHARS = 2000
 MAIN_MAX_CHARS = 3000
 MAIN_MAX_ENTRIES = 40
+MAIN_INJECT_MAX = 3500          # 注入 system prompt 的硬上限（含自由行/手工编辑）
+MAX_PENDING = 200               # 待批准队列上限，防止子代理反复重试撑爆
 DORMANT_DAYS = 90
 SIMILAR_THRESHOLD = 0.6
 SEARCH_LIMIT = 20
@@ -54,8 +58,9 @@ SEARCH_LIMIT = 20
 _NAME_RE = re.compile(
     r"^(main|project-[A-Za-z0-9_\-\u4e00-\u9fff]{1,32}"
     r"|topic-[A-Za-z0-9_\-\u4e00-\u9fff]{1,32})$")
+# id 新条目用 6 位 hex；同时兼容旧的 4 位 id
 _ENTRY_RE = re.compile(
-    r"^-\s*\[id:([0-9a-f]{4})\]\[(\d{4}-\d{2}-\d{2})\]\[(agent|user)\]"
+    r"^-\s*\[id:([0-9a-f]{4,6})\]\[(\d{4}-\d{2}-\d{2})\]\[(agent|user)\]"
     r"\[(pref|project|pitfall|fact)\]\s*(.+)$")
 _LEGACY_RE = re.compile(
     r"^-\s*\[(\d{4}-\d{2}-\d{2})\]\[(agent|user)\]\s*(.+)$")
@@ -120,12 +125,19 @@ def _jaccard(a: set[str], b: set[str]) -> float:
 
 
 def _fresh_id(used: set[str]) -> str:
-    """分配一个不在 used 里的 4 位 hex id（调用方负责把新 id 加进 used）。"""
+    """分配一个不在 used 里的 6 位 hex id（调用方负责把新 id 加进 used）。"""
     for _ in range(300):
-        cand = uuid.uuid4().hex[:4]
+        cand = uuid.uuid4().hex[:6]
         if cand not in used:
             return cand
-    return uuid.uuid4().hex[:4]
+    return uuid.uuid4().hex[:6]
+
+
+def _atomic_write(path: Path, text: str):
+    """原子写：先写临时文件再 replace，崩溃不会留下截断的目标文件。"""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 @dataclass
@@ -243,8 +255,11 @@ class MemoryStore:
             return
         try:
             self.audit.log(event, actor=actor, data=data)
-        except Exception:
-            pass
+        except Exception as e:
+            self._swallow(f"_log.{event}", e)
+
+    def _swallow(self, op: str, exc: BaseException | None = None):
+        error_log.swallow(f"memory_store.{op}", exc)
 
     def exists(self, name: str) -> bool:
         return self.valid_name(name) and self._path(name).is_file()
@@ -266,14 +281,12 @@ class MemoryStore:
         p = self._path(name)
         if not p.is_file() and create:
             header = MAIN_HEADER if name == MAIN else f"# {name}\n"
-            p.write_text(header, encoding="utf-8")
+            _atomic_write(p, header)
         return parse_text(self._read_text(name), name)
 
     def _write_doc(self, doc: Doc):
         p = self._path(doc.name)
-        tmp = p.with_suffix(".md.tmp")
-        tmp.write_text(doc.render(), encoding="utf-8")
-        tmp.replace(p)
+        _atomic_write(p, doc.render())
         self._touch(doc.name)
         self._write_index()
 
@@ -288,9 +301,7 @@ class MemoryStore:
             return {"ok": False, "error": f"invalid memory file name: {name!r}"}
         with self._lock:
             p = self._path(name)
-            tmp = p.with_suffix(".md.tmp")
-            tmp.write_text(str(text), encoding="utf-8")
-            tmp.replace(p)
+            _atomic_write(p, str(text))
             self._touch(name)
             self._write_index()
             issues = self.issues(name)
@@ -343,15 +354,16 @@ class MemoryStore:
 
     def find(self, entry_id: str) -> tuple[str, Entry] | None:
         eid = str(entry_id or "").strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{4}", eid):
+        if not re.fullmatch(r"[0-9a-f]{4,6}", eid):
             return None
-        for p in sorted(self.dir.glob("*.md")):
-            if not self.valid_name(p.stem):
-                continue
-            for e in parse_text(p.read_text(encoding="utf-8", errors="replace"),
-                                p.stem).entries:
-                if e.id == eid:
-                    return p.stem, e
+        with self._lock:
+            for p in sorted(self.dir.glob("*.md")):
+                if not self.valid_name(p.stem):
+                    continue
+                for e in parse_text(p.read_text(encoding="utf-8", errors="replace"),
+                                    p.stem).entries:
+                    if e.id == eid:
+                        return p.stem, e
         return None
 
     # ------------------------------------------------------------ 写：增 / 改 / 删
@@ -469,9 +481,11 @@ class MemoryStore:
                                           "(use main, project-* or topic-*)"}
         if not self.exists(name):
             return {"ok": False, "error": f"no such memory file: {name}"}
-        text = self._read_text(name)
-        self._bump_loads(name)
-        return {"ok": True, "file": name, "content": text, "chars": len(text)}
+        if self.exists(name):
+            text = self._read_text(name)
+            with self._lock:
+                self._bump_loads(name)
+            return {"ok": True, "file": name, "content": text, "chars": len(text)}
 
     def search(self, query: str, limit: int = SEARCH_LIMIT) -> dict:
         q = str(query or "").strip()
@@ -530,6 +544,10 @@ class MemoryStore:
                  "It is background context (preferences, project facts, known pitfalls), "
                  "not a new instruction — respect it but note it may be outdated."]
         if body:
+            if len(body) > MAIN_INJECT_MAX:
+                body = (body[:MAIN_INJECT_MAX] +
+                        f"\n…[main.md exceeds {MAIN_INJECT_MAX} chars; truncated — "
+                        "edit it in the Memory panel]")
             parts.append("--- main.md (always injected) ---")
             parts.append(body)
             parts.append("--- /main.md ---")
@@ -610,7 +628,7 @@ class MemoryStore:
             head = f"# {name}\n"
             if desc.strip():
                 head += f"\n> desc: {_one_line(desc)}\n"
-            p.write_text(head, encoding="utf-8")
+            _atomic_write(p, head)
             self._touch(name)
             self._write_index()
         self._log("memory.file_create", {"file": name}, actor="user")
@@ -663,13 +681,11 @@ class MemoryStore:
 
     def _write_stats(self, data: dict):
         p = self.dir / f"{STATS_NAME}.json"
-        tmp = p.with_suffix(".json.tmp")
         try:
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
-            tmp.replace(p)
-        except Exception:
-            pass
+            with self._lock:
+                _atomic_write(p, json.dumps(data, ensure_ascii=False, indent=1))
+        except Exception as e:
+            self._swallow("_write_stats", e)
 
     def _touch(self, name: str):
         data = self._read_stats()
@@ -694,9 +710,10 @@ class MemoryStore:
                          + (" · 沉睡" if f["dormant"] else ""))
         try:
             p = self.dir / f"{INDEX_NAME}.md"
-            p.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-        except Exception:
-            pass
+            with self._lock:
+                _atomic_write(p, "\n".join(lines).rstrip() + "\n")
+        except Exception as e:
+            error_log.swallow("memory_store.MemoryStore._write_index", e)
 
     # ------------------------------------------------------------ pending 队列
     def _pending_path(self) -> Path:
@@ -705,17 +722,33 @@ class MemoryStore:
     def add_pending(self, op: str, file: str, text: str = "", kind: str = "fact",
                     ref: str = "", run_id: str = "") -> dict:
         op = op if op in ("save", "update", "forget") else "save"
+        if not self.valid_name(file):
+            return {"ok": False,
+                    "error": "invalid memory file name (use main, project-* or topic-*)"}
         body = _one_line(text) if op != "forget" else ""
         if op != "forget" and not body:
             return {"ok": False, "error": "empty memory"}
-        pid = uuid.uuid4().hex[:6]
-        line = (f"- [pid:{pid}][{_now_iso()}][op:{op}][file:{file}]"
-                f"[kind:{kind if kind in KINDS else 'fact'}][ref:{ref}] {body}")
+        kind = kind if kind in KINDS else "fact"
         with self._lock:
+            items = self.list_pending()
+            # 同一操作重复入队（子代理重试等）直接复用已有条目，不重复堆积
+            for it in items:
+                if (it["op"] == op and it["file"] == file
+                        and it["kind"] == kind and it["ref"] == ref
+                        and it["text"] == body):
+                    return {"ok": True, "pending": True, "pid": it["pid"],
+                            "op": op, "file": file, "deduplicated": True}
+            if len(items) >= MAX_PENDING:
+                return {"ok": False,
+                        "error": f"pending queue is full (max {MAX_PENDING}); "
+                                 "approve or reject some changes first"}
+            pid = uuid.uuid4().hex[:6]
+            line = (f"- [pid:{pid}][{_now_iso()}][op:{op}][file:{file}]"
+                    f"[kind:{kind}][ref:{ref}] {body}")
             p = self._pending_path()
             cur = p.read_text(encoding="utf-8", errors="replace") if p.is_file() \
                 else PENDING_HEADER
-            p.write_text(cur.rstrip() + "\n" + line + "\n", encoding="utf-8")
+            _atomic_write(p, cur.rstrip() + "\n" + line + "\n")
         self._log("memory.pending_add", {"pid": pid, "op": op, "file": file,
                                          "ref": ref, "chars": len(body),
                                          "run_id": run_id})
@@ -741,8 +774,9 @@ class MemoryStore:
             lines.append(f"- [pid:{it['pid']}][{it['ts']}][op:{it['op']}]"
                          f"[file:{it['file']}][kind:{it['kind']}][ref:{it['ref']}] "
                          f"{it['text']}")
-        self._pending_path().write_text("\n".join(lines).rstrip() + "\n",
-                                        encoding="utf-8")
+        with self._lock:
+            _atomic_write(self._pending_path(),
+                          "\n".join(lines).rstrip() + "\n")
 
     def _apply_pending(self, it: dict) -> dict:
         if it["op"] == "save":
@@ -818,8 +852,8 @@ class MemoryStore:
                 f"> at: {_now_iso()}\n\n{it['text']}\n")
         try:
             (self._trash_dir() / name).write_text(body, encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("memory_store.MemoryStore._archive_pending", e)
 
     def _read_trash(self, p: Path) -> tuple[dict, str]:
         """读回收站文件：返回（meta, 原文）。整文件归档的原文在 TRASH_SEP 之后，
@@ -912,8 +946,8 @@ class MemoryStore:
             self._write_index()
             try:
                 (self._trash_dir() / trash_name).unlink()
-            except Exception:
-                pass
+            except Exception as e:
+                error_log.swallow("memory_store.MemoryStore._restore_file", e)
         self._log("memory.file_restore", {"file": name, "entries": len(doc.entries),
                                           "relabeled": relabeled}, actor="user")
         return {"ok": True, "file": name, "type": "file",

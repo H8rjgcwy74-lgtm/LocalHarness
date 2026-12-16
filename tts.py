@@ -9,6 +9,7 @@
 不依赖 Python 第三方库；文本与音频都留在本机；结果按内容哈希缓存。
 """
 from __future__ import annotations
+import error_log
 
 import hashlib
 import json
@@ -101,8 +102,8 @@ def _ensure_default_ref(language: str, cache_dir: Path) -> tuple[Path, str]:
     finally:
         try:
             aiff.unlink()
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("tts._ensure_default_ref", e)
     if not out.is_file() or out.stat().st_size < 1000:
         raise TTSError("参考音色生成失败；请指定参考 wav 和文字")
     return out, text
@@ -242,8 +243,8 @@ def _synth_say(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
                     str(aiff), str(tmp)], capture_output=True, timeout=60)
     try:
         aiff.unlink()
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("tts._synth_say", e)
     if not tmp.is_file() or tmp.stat().st_size < 1000:
         raise TTSError("say 合成失败（音频为空）")
     return tmp
@@ -307,8 +308,8 @@ def synthesize(text: str, cfg: dict, cache_dir: Path) -> Path:
                        reverse=True)
         for old in files[40:]:
             old.unlink()
-    except Exception:
-        pass
+    except Exception as e:
+        error_log.swallow("tts.synthesize", e)
     return dest
 
 

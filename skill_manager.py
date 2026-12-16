@@ -9,6 +9,7 @@ skill_manager.py — GUI 用的技能管理（导入 / 删除 / 可信切换 / �
 """
 
 from __future__ import annotations
+import error_log
 
 import re
 import shutil
@@ -34,8 +35,8 @@ def _log(audit: Any, event: str, data: dict):
     if audit is not None:
         try:
             audit.log(event, actor="user", data=data)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("skill_manager._log", e)
 
 
 def _stamp() -> str:

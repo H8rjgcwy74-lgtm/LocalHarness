@@ -3,6 +3,7 @@
 被 GUI「直接生成」和 agent 原生工具共用；不依赖第三方库。
 """
 from __future__ import annotations
+import error_log
 
 import base64
 import json
@@ -48,8 +49,8 @@ def _cancel_comfy(base: str, pid: str) -> None:
     for path, payload in (("/queue", {"delete": [pid]}), ("/interrupt", {})):
         try:
             _req(base.rstrip("/") + path, payload, timeout=10)
-        except Exception:
-            pass
+        except Exception as e:
+            error_log.swallow("media_gen._cancel_comfy", e)
 
 
 def _req(url: str, payload: dict | None = None, headers: dict | None = None,
