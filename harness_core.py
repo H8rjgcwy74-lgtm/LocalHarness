@@ -2363,7 +2363,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if not ok:
                     return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
                 # 5) 请求（禁重定向、限时、限量）
-                req = _urlreq.Request(url, headers={"User-Agent": "LocalHarness/1.0 (BETA)"})
+                req = _urlreq.Request(url, headers={"User-Agent": "LocalHarness/1.0"})
                 try:
                     with _opener.open(req, timeout=20) as resp:
                         raw = resp.read(1_000_001)   # 1MB 上限
@@ -2450,7 +2450,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if not ok:
                     return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
                 local_hash, local_size = _digest_file(p, algo)
-                req = _urlreq.Request(url, headers={"User-Agent": "LocalHarness/1.0 (BETA)"})
+                req = _urlreq.Request(url, headers={"User-Agent": "LocalHarness/1.0"})
                 h = hashlib.new(algo)
                 remote_size = 0
                 status = 200
