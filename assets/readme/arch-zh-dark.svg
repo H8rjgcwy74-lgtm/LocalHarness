@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img">
+<defs><marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#4A708F"/></marker></defs>
+<rect x="30" y="26" width="250" height="130" rx="14" fill="#152940" stroke="#2B4A66" stroke-width="1.5"/>
+<text x="155" y="56" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="15" fill="#E9F1FA" font-weight="600" text-anchor="middle">你 · 桌面 GUI</text>
+<text x="155" y="76" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="middle">单窗口 · Tk</text>
+<rect x="37.0" y="92" width="44" height="22" rx="11.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="59.0" y="107.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">对话</text>
+<rect x="85.0" y="92" width="44" height="22" rx="11.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="107.0" y="107.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">任务</text>
+<rect x="133.0" y="92" width="44" height="22" rx="11.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="155.0" y="107.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">技能</text>
+<rect x="181.0" y="92" width="44" height="22" rx="11.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="203.0" y="107.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">设置</text>
+<rect x="229.0" y="92" width="44" height="22" rx="11.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="251.0" y="107.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">日志</text>
+<text x="155" y="140" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">Enter 发送 · Shift+Enter 换行</text>
+<rect x="350" y="26" width="500" height="130" rx="14" fill="#152940" stroke="#2B4A66" stroke-width="1.5"/>
+<text x="600" y="56" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="15" fill="#E9F1FA" font-weight="600" text-anchor="middle">Agent Core</text>
+<text x="600" y="76" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="middle">create_agent · 中间件</text>
+<rect x="365.0" y="94" width="110" height="24" rx="12.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="420.0" y="110.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">Skill 目录</text>
+<rect x="485.0" y="94" width="110" height="24" rx="12.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="540.0" y="110.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">记忆 / 摘要</text>
+<rect x="605.0" y="94" width="110" height="24" rx="12.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="660.0" y="110.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">上下文裁剪</text>
+<rect x="725.0" y="94" width="110" height="24" rx="12.0" fill="#1B3350" stroke="#2E4E6B" stroke-width="1"/><text x="780.0" y="110.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11" fill="#C6D6E6" font-weight="400" text-anchor="middle">工具调度</text>
+<text x="600" y="140" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">user → model → tool → user</text>
+<rect x="920" y="26" width="250" height="130" rx="14" fill="#152940" stroke="#2B4A66" stroke-width="1.5"/>
+<text x="1045" y="56" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="15" fill="#E9F1FA" font-weight="600" text-anchor="middle">模型</text>
+<text x="1045" y="76" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="middle">本地 OpenAI 兼容端点</text>
+<rect x="945" y="92" width="200" height="24" rx="12.0" fill="#12383C" stroke="#4FD8CA" stroke-width="1"/><text x="1045.0" y="108.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#4FD8CA" font-weight="600" text-anchor="middle">127.0.0.1:1235/v1</text>
+<text x="1045" y="134" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">可选：ask_cloud（默认唯一出网）</text>
+<path d="M280,91 L348,91" fill="none" stroke="#4A708F" stroke-width="1.6" stroke-dasharray="5 5"><animate attributeName="stroke-dashoffset" from="0" to="-20" dur="1s" repeatCount="indefinite"/></path>
+<path d="M852,91 L918,91" fill="none" stroke="#4A708F" stroke-width="1.6" stroke-dasharray="5 5"><animate attributeName="stroke-dashoffset" from="0" to="-20" dur="1s" repeatCount="indefinite"/></path>
+<text x="314" y="80" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10" fill="#94ABC2" font-weight="400" text-anchor="middle">对话 / 指令</text>
+<text x="885" y="80" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10" fill="#94ABC2" font-weight="400" text-anchor="middle">模型调用</text>
+<text x="38" y="192" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="start">工具 · 按权限动态注册</text>
+<path d="M600,156 L600,196" fill="none" stroke="#4A708F" stroke-width="1.6" stroke-dasharray="5 5"><animate attributeName="stroke-dashoffset" from="0" to="-20" dur="1s" repeatCount="indefinite"/></path>
+<rect x="38.0" y="202" width="208" height="62" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="142.0" y="228" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">文件读写 · 哈希</text>
+<text x="142.0" y="248" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">read / write / hash</text>
+<rect x="267.0" y="202" width="208" height="62" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="371.0" y="228" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">文档</text>
+<text x="371.0" y="248" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">PDF · Word · PPT · Excel</text>
+<rect x="496.0" y="202" width="208" height="62" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="600.0" y="228" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">历史检索</text>
+<text x="600.0" y="248" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">search / read_history</text>
+<rect x="725.0" y="202" width="208" height="62" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="829.0" y="228" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">媒体 · 语音</text>
+<text x="829.0" y="248" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">可选，默认关闭</text>
+<rect x="954.0" y="202" width="208" height="62" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="1058.0" y="228" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">Bash · MCP</text>
+<text x="1058.0" y="248" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">逐次确认</text>
+<path d="M600,264 L600,300" fill="none" stroke="#4A708F" stroke-width="1.6" stroke-dasharray="5 5"><animate attributeName="stroke-dashoffset" from="0" to="-20" dur="1s" repeatCount="indefinite"/></path>
+<text x="652" y="288" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10" fill="#94ABC2" font-weight="400" text-anchor="middle">产物 · 记录</text>
+<path d="M142.0,308 L1058.0,308" fill="none" stroke="#4A708F" stroke-width="1.4"/>
+<rect x="38.0" y="336" width="208" height="86" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="142.0" y="362" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">Working Space</text>
+<text x="142.0" y="382" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">workspace/ · sessions/&lt;sid&gt;/</text>
+<path d="M142.0,308 L142.0,334" fill="none" stroke="#4A708F" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="496.0" y="336" width="208" height="86" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="600.0" y="362" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">SQLite</text>
+<text x="600.0" y="382" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">data/harness.db · 会话 + 审计</text>
+<path d="M600.0,308 L600.0,334" fill="none" stroke="#4A708F" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="954.0" y="336" width="208" height="86" rx="12" fill="#152940" stroke="#2B4A66" stroke-width="1.3"/>
+<text x="1058.0" y="362" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="12.5" fill="#E9F1FA" font-weight="600" text-anchor="middle">JSONL</text>
+<text x="1058.0" y="382" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10.5" fill="#94ABC2" font-weight="400" text-anchor="middle">audit/events.jsonl · 可导出</text>
+<path d="M1058.0,308 L1058.0,334" fill="none" stroke="#4A708F" stroke-width="1.4" marker-end="url(#head)"/>
+<rect x="522.0" y="392" width="156" height="20" rx="10.0" fill="#12383C" stroke="#4FD8CA" stroke-width="1"/><text x="600.0" y="406.0" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="10" fill="#4FD8CA" font-weight="600" text-anchor="middle">verify_chain</text>
+<text x="600" y="452" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="middle">禁区：.env · audit · sessions · skills —— 对 agent 只读或不可见</text>
+<text x="600" y="474" font-family='-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif' font-size="11.5" fill="#94ABC2" font-weight="400" text-anchor="middle">shell 与 MCP 以你的账户权限运行，每次调用都要你确认</text>
+</svg>

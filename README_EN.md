@@ -1,14 +1,80 @@
-# Local Harness (LangChain Edition)
+<div align="center">
+<p><img src="assets/logo.png" width="88" height="88" alt="Local Harness" /></p>
+<h1>Local Harness</h1>
+<p><strong>A local-first desktop agent: free read/write inside its workspace, data never leaves your machine, every session and log verifiable.</strong></p>
+<p><a href="https://lhdesk.com">Website</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest">Download</a> · <a href="#user-guide">User guide</a> · <a href="#technical-details">Technical details</a> · <a href="README.md">中文</a></p>
+<p><a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml"><img src="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta" height="20" alt="CI" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" height="20" alt="License" /></a> <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases"><img src="https://img.shields.io/github/v/release/H8rjgcwy74-lgtm/LocalHarness?include_prereleases&amp;label=release" height="20" alt="Release" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" height="20" alt="Platform" /></a></p>
+<p><img src="assets/readme/hero.png" width="900" alt="Local Harness main window: session list and model status on the left, Chat / Tasks / Skills / Settings / Logs tabs on the right" /></p>
+<p><sub>Main window: sessions, model status and context usage on the left, five tabs on the right</sub></p>
+</div>
 
-[![CI](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta)](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml) · Website: [lhdesk.com](https://lhdesk.com)
+> Cloud agents upload your files, chat history and keys. IDE agents lock you into a single editor. Chatbots cannot touch your disk at all.
+>
+> **Local Harness is the other path**: a single-window desktop app where the agent reads and writes files in your workspace, calls tools and produces office documents, and can run entirely on a local model. Boundaries, permission switches and every tool call are recorded and verifiable after the fact. Data stays on your machine, and it works offline.
 
-A locally running desktop agent: the agent has free read/write access inside its workspace; all data stays on your machine, and conversations and logs are fully verifiable. It is a single-window desktop application named **Local Harness**, using the bundled Logo icon.
+<br />
+
+## At a glance
+
+- **Fully local** — local OpenAI-compatible endpoint (LM Studio, Ollama, ...); a local model works offline. The cloud serves only the optional `ask_cloud` search.
+- **Workspace boundary** — file tools stay inside the workspace; `.env`, audit, sessions and skills are unreadable or unwritable to the agent.
+- **Verifiable audit chain** — every tool call is written to a hash chain (SQLite + JSONL); `verify_chain` proves the history was not altered.
+- **Long chats that do not degrade** — memory + summary + uncompressed tail; auto-compression at 80%, with the full history still searchable.
+- **Skill system** — 14 built-in methodology skills, loaded progressively when symptoms match; third-party skills are always treated as untrusted data.
+- **Office documents** — read PDF / Word / PPT / Excel, write docx / pptx / xlsx / pdf; plus file hashing and URL comparison.
+- **Media and speech (optional)** — image / video / music generation and multi-engine TTS, off by default and confirmed per call.
+- **One-click start** — macOS / Windows / Linux bootstrap the environment and build an app shell; macOS also has a self-contained `.app`.
+
+<br />
+
+## Who it is for
+
+| Good fit | Not a fit |
+|---|---|
+| People who need the model and the data to stay on their machine | People who want zero setup and no local model |
+| Anyone who wants the agent to touch local files and produce office documents | Teams that need cloud collaboration or a hosted service |
+| Individuals and teams who care that actions are traceable and auditable | Scenarios needing command-level sandboxing (`run_bash` is a real shell, not a sandbox) |
+| People with small models like MiniCPM who want stable tool calling | People expecting a zero-config frontier-model experience |
+
+<br />
+
+## How it differs
+
+| | Local Harness | Cloud agents | IDE agents |
+|---|:---:|:---:|:---:|
+| Model and data | **On your machine, fully offline** | Uploaded to a vendor | Local + vendor |
+| File access | **The whole workspace** | Only what you paste | Only the open project |
+| Auditable actions | **Hash chain, verifiable** | Usually not available | Partly |
+| Outputs | **Documents / media / code** | Mostly text | Mostly code |
+| Form factor | **Standalone desktop app** | Browser / account | Tied to one editor |
+
+<br />
+
+## Quick start
+
+| OS | Launch (double-click preferred) | Install dependencies only |
+|---|---|---|
+| macOS | Double-click `start.command` | Double-click `bootstrap.command` |
+| Linux | `./start.sh` | `python3 bootstrap.py` |
+| Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
+
+1. **First launch is automatic**: Python 3.13.15 is detected or downloaded, dependencies and `.venv` are set up, tkinter is checked, and the 14 built-in skills are installed; internet access is needed once.
+2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`; LM Studio, Ollama or any OpenAI-compatible server). Changes apply on save.
+3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
+
+No local model yet? See "Settings". Prefer launching a real app? See "User Guide → Launch it like an application".
+
+<br />
+
+## Security model
 
 There is exactly one outbound channel by default: the restricted `ask_cloud` tool (search only, requires a configured cloud model). Three more are optional, off by default, and each needs your confirmation every time:
 
 - `web_fetch`: public http(s) only, guarded by SSRF and keyword checks (see Technical Details → Configuration reference);
 - code/shell execution: `run_bash` (`run_cmd` on Windows); the shell itself can reach the network, so it is constrained only by per-call confirmation;
 - MCP: server processes run with your account's privileges and are not bound by the workspace or the forbidden paths (see "MCP tool interface").
+
+Workspace, forbidden paths, the audit chain and permission switches are documented in Technical details.
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
 
@@ -18,13 +84,9 @@ There is exactly one outbound channel by default: the restricted `ask_cloud` too
 
 # User Guide
 
-## 1. Launch
+## 1. Launch details
 
-| OS | Launch (double-click preferred) | Install dependencies only |
-|---|---|---|
-| macOS | Double-click `start.command` | Double-click `bootstrap.command` |
-| Linux | `./start.sh` | `python3 bootstrap.py` |
-| Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
+Launch commands per OS are in "Quick start" above; this section covers what happens automatically on first launch:
 
 - **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 14 system skills are installed. Internet access is needed only once; afterwards the app works offline.
 - **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
@@ -119,13 +181,18 @@ Saving applies immediately and writes the `.env` next to the scripts (0600, giti
 
 Built on LangChain components, single process, fully local:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/arch-en-dark.svg" />
+  <img src="assets/readme/arch-en-light.svg" width="1000" alt="Architecture: desktop GUI talks to the agent core and the local model; the core calls tools, which write to the workspace, the SQLite audit chain and JSONL" />
+</picture>
+
 - `create_agent` drives the agent loop; tools are defined with `@tool` and registered dynamically by permission switches
 - `SkillsMiddleware` scans `skills/` before every model call and injects the skill list (name + description) into the system prompt; the agent calls `load_skill` only when a task genuinely matches (drop a file at `skills/<name>/SKILL.md` and it is picked up automatically, including while running)
 - `SessionMemoryMiddleware` injects model-written session memory and summary and slices already-summarized messages from the outgoing request by `upto`; `CurrentInstructionMiddleware` pins the latest user instruction at the end of the system prompt (see "Context compaction & history lookup")
 - The local model uses `minicpm_compat.ChatOpenAI` (compatible with the MiniCPM XML tool-call format); the cloud model uses `langchain_openai.ChatOpenAI`
 - `config_store` reads and writes the `.env` next to the scripts: **the local model's URL/model also live in `.env`**; GUI changes take effect immediately
 
-### Tests
+### Tests and CI
 
 Core regressions use the standard-library `unittest`, fully offline, in temporary workspaces, and never read the real `.env`:
 
@@ -506,3 +573,14 @@ $PY $PKG/install_skills.py <workspace>  # or specify another workspace
 - This reinstalls all 14 skills from `seed_skills/` and rewrites `.trusted`; **same-named skills are overwritten** (rename your customised copy first instead of keeping one of these names), and other community skills under `skills/` are left alone.
 
 **Add your own skill**: in the GUI click "Import skill…" and pick a directory/file, or drop a folder at `skills/<name>/SKILL.md` (with name/description frontmatter) to be discovered automatically. Do not add `.trusted` to community skills; imports never inherit `.trusted`, and elevation requires explicit human confirmation in the GUI.
+
+---
+
+<div align="center">
+
+<sub>
+Open source under <a href="LICENSE">GNU AGPL-3.0</a> · <a href="https://lhdesk.com">Website</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases">Download</a> · <a href="README.md">中文</a><br />
+Runs locally, data stays on your machine · sessions and logs are verifiable
+</sub>
+
+</div>

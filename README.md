@@ -1,14 +1,80 @@
-# Local Harness（LangChain 版）
+<div align="center">
+<p><img src="assets/logo.png" width="88" height="88" alt="Local Harness" /></p>
+<h1>Local Harness</h1>
+<p><strong>本地优先的桌面 agent：工作区自由读写，数据不出机，会话与日志全程可校验。</strong></p>
+<p><a href="https://lhdesk.com">官网</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest">下载</a> · <a href="#%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97">使用指南</a> · <a href="#%E6%8A%80%E6%9C%AF%E7%BB%86%E8%8A%82">技术细节</a> · <a href="README_EN.md">English</a></p>
+<p><a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml"><img src="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta" height="20" alt="CI" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" height="20" alt="License" /></a> <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases"><img src="https://img.shields.io/github/v/release/H8rjgcwy74-lgtm/LocalHarness?include_prereleases&amp;label=release" height="20" alt="Release" /></a> <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" height="20" alt="Platform" /></a></p>
+<p><img src="assets/readme/hero.png" width="900" alt="Local Harness 主界面：左侧是会话列表与模型状态，右侧是对话、任务、技能、设置、日志五个页签" /></p>
+<p><sub>主界面：会话列表、模型状态、上下文占用，右侧五个页签</sub></p>
+</div>
 
-[![CI](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta)](https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml) · 官网：[lhdesk.com](https://lhdesk.com)
+> 云端 agent 把文件、聊天记录和密钥送上去，IDE agent 把你绑死在某一个编辑器里，聊天机器人则根本碰不到你的磁盘。
+>
+> **Local Harness 是另一条路**：一个单窗口桌面应用，agent 在你的工作区里读写文件、调用工具、生成办公文档，模型可以完全跑在本地；进出边界、权限开关、每一次工具调用都有记录，并且能事后校验。数据不出机，断网可用。
 
-本地运行的桌面 agent：工作区自由读写，数据只在本机，会话与日志全程可校验。单窗口桌面应用，名称 **Local Harness**，使用随附 Logo 图标。
+<br />
+
+## 特性速览
+
+- **纯本地运行** — 本地 OpenAI 兼容端点（LM Studio、Ollama 等），本地模型离线可用；云端只服务于可选的 `ask_cloud` 搜索。
+- **工作区边界** — 文件工具限定在 workspace；`.env`、审计、会话、skill 目录对 agent 不可读或不可写。
+- **可校验的审计链** — 每次工具调用写入哈希链（SQLite + JSONL），`verify_chain` 可验证历史未被篡改。
+- **长对话不退化** — 记忆 + 摘要 + 未压缩尾部三层上下文；到 80% 自动压缩，历史全文仍可回查。
+- **Skill 体系** — 14 个内置方法论 skill，按症状渐进加载；第三方 skill 一律按不可信数据处理。
+- **办公文件读写** — PDF / Word / PPT / Excel 读取，docx / pptx / xlsx / pdf 生成；另有文件哈希与 URL 比对。
+- **媒体与语音（可选）** — 图片 / 视频 / 音乐生成与多引擎 TTS，默认关闭、逐次确认。
+- **一键启动** — macOS / Windows / Linux 自动装环境、生成应用外壳；macOS 另有自包含 `.app`。
+
+<br />
+
+## 适合谁
+
+| 适合 | 不适合 |
+|---|---|
+| 需要模型与数据留在本机的人 | 只想开箱即用、不愿配本地模型的人 |
+| 要让 agent 直接读写本地文件、生成办公文档的人 | 需要云端多人协作或托管服务的人 |
+| 在意操作可追溯、可审计的个人与团队 | 需要命令级沙箱隔离的场景（`run_bash` 是真实 shell，不是沙箱） |
+| 手上有 MiniCPM 一类小模型、想榨出稳定工具调用的人 | 期待云端大模型零配置体验的人 |
+
+<br />
+
+## 和其他 agent 有什么不同
+
+| | Local Harness | 云端 agent | IDE agent |
+|---|:---:|:---:|:---:|
+| 模型与数据 | **本机，可完全离线** | 上传到厂商 | 本机 + 厂商 |
+| 文件访问范围 | **整个工作区** | 只有你贴进去的 | 只限打开的项目 |
+| 操作可审计 | **哈希链，可校验** | 一般不可查 | 部分可查 |
+| 交付物 | **文档 / 媒体 / 代码** | 以文本为主 | 以代码为主 |
+| 使用形态 | **独立桌面应用** | 浏览器 / 账号 | 绑定特定编辑器 |
+
+<br />
+
+## 快速开始
+
+| 系统 | 启动（双击优先） | 只装依赖 |
+|---|---|---|
+| macOS | 双击 `start.command` | 双击 `bootstrap.command` |
+| Linux | `./start.sh` | `python3 bootstrap.py` |
+| Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
+
+1. **首次启动全自动**：检测或下载 Python 3.13.15，按 `requirements.txt` 装依赖、建 `.venv`、自检 tkinter，并装好 14 个内置 skill；只需联网一次。
+2. **配模型**：设置页填本地端点（默认 `127.0.0.1:1235/v1`，LM Studio、Ollama 等任意 OpenAI 兼容服务均可），保存即生效。
+3. **开始使用**：新建会话，输入任务；产物在 `workspace/`，会话与审计在 `data/`。
+
+还没有本地模型？先看「设置」一节；想直接双击应用启动，看「使用指南 → 像应用程序一样启动」。
+
+<br />
+
+## 安全模型
 
 对外通道默认只有一条：受限的 `ask_cloud`（仅搜索，需人工配好云端模型）。另外三条都可选、默认关闭，且都需要你逐次确认：
 
 - `web_fetch`：仅公网 http(s)，受 SSRF 与关键词闸门约束（见「技术细节 → 配置参考」）；
 - 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，只能靠逐条确认约束；
 - MCP：server 以你的账户权限运行，不受工作区与禁区限制（见「MCP 工具接口」）。
+
+工作区、禁区、审计链与权限开关的完整说明见「技术细节」。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
@@ -18,13 +84,9 @@
 
 # 使用指南
 
-## 1. 启动
+## 1. 启动细节
 
-| 系统 | 启动（双击优先） | 只装依赖 |
-|---|---|---|
-| macOS | 双击 `start.command` | 双击 `bootstrap.command` |
-| Linux | `./start.sh` | `python3 bootstrap.py` |
-| Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
+各平台的启动方式见上方「快速开始」，下面是首次启动后自动发生的事：
 
 - **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 14 个系统 skill。全程仅需联网一次，之后可离线使用。
 - **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时会生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
@@ -119,13 +181,18 @@
 
 基于 LangChain 组件构建，单进程、纯本地运行：
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme/arch-zh-dark.svg" />
+  <img src="assets/readme/arch-zh-light.svg" width="1000" alt="架构示意图：桌面 GUI ⇄ Agent Core ⇄ 本地模型；Agent Core 调用工具，工具产物写入工作区、SQLite 审计链与 JSONL" />
+</picture>
+
 - `create_agent` 驱动 agent loop；工具用 `@tool` 定义，按权限开关动态注册
 - `SkillsMiddleware` 每次模型调用前扫描 `skills/`，把 skill 清单（name + description）注入 system prompt；agent 只在任务确实匹配时才 `load_skill`（新增 skill 放入 `skills/<name>/SKILL.md` 即自动生效，运行中也能识别）
 - `SessionMemoryMiddleware` 注入模型写好的会话记忆与摘要，并按 `upto` 从发出的请求里切掉已总结的旧消息；`CurrentInstructionMiddleware` 把最新用户指令固定在 system 尾部（见「上下文压缩与历史回查」）
 - 本地模型走 `minicpm_compat.ChatOpenAI`（兼容 MiniCPM 系列的 XML 工具调用格式），云模型走 `langchain_openai.ChatOpenAI`
 - `config_store` 统一读写脚本同级的 `.env`：**本地模型的 URL/model 也在 .env**；GUI 修改后立即生效
 
-### 测试
+### 测试与 CI
 
 核心回归测试使用标准库 `unittest`，全部离线、临时 workspace、不读真实 `.env`：
 
@@ -506,3 +573,14 @@ $PY $PKG/install_skills.py <workspace>  # 或指定别的 workspace
 - 会把 `seed_skills/` 里的 14 个 skill 全部重装一遍并重写 `.trusted`；**同名 skill 会被覆盖**（想保留自己改过的版本就先改名，别占用这些名字），`skills/` 里的其它社区 skill 不受影响。
 
 **加自己的 skill**：GUI「导入技能…」选目录/文件；或直接放入 `skills/<name>/SKILL.md`（带 name/description frontmatter）即自动被发现。社区 skill 不要加 `.trusted` 标记；导入时不会继承 `.trusted`，提权需由人在 GUI 中确认。
+
+---
+
+<div align="center">
+
+<sub>
+基于 <a href="LICENSE">GNU AGPL-3.0</a> 开源 · <a href="https://lhdesk.com">官网</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases">下载</a> · <a href="README_EN.md">English</a><br />
+本地运行，数据只在本机 · 会话与日志可校验
+</sub>
+
+</div>
