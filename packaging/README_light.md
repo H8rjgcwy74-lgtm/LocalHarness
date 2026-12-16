@@ -10,6 +10,8 @@
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
+**官网**：[lhdesk.com](https://lhdesk.com) · **下载**：[GitHub Releases](https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest)
+
 **English documentation**: [README_EN.md](README_EN.md)
 
 ---

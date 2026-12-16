@@ -10,6 +10,8 @@ There is exactly one outbound channel by default: the restricted `ask_cloud` too
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
 
+**Website**: [lhdesk.com](https://lhdesk.com) · **Download**: [GitHub Releases](https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest)
+
 > 中文文档见 [README.md](README.md).
 
 ---
