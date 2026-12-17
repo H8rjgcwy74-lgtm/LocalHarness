@@ -229,25 +229,29 @@ def install_app(app: Path, dest_root: Path | None = None) -> tuple[Path, Path | 
     dst = dest_dir / (APP_NAME + ".app")
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup: Path | None = None
-    if dst.exists():
-        backup = dest_dir / f"{APP_NAME} (backup {stamp}).app"
-        n = 2
-        while backup.exists():
-            backup = dest_dir / f"{APP_NAME} (backup {stamp}-{n}).app"
-            n += 1
-        dst.rename(backup)
-
     tmp = dest_dir / f".{APP_NAME}.installing-{stamp}.app"
     if tmp.exists():
         shutil.rmtree(tmp, ignore_errors=True)
     try:
+        # 先完整复制到临时目录，旧版在整个复制期间仍可用
         shutil.copytree(app, tmp, symlinks=True)
-        tmp.rename(dst)
+
+        backup: Path | None = None
+        if dst.exists():
+            backup = dest_dir / f"{APP_NAME} (backup {stamp}).app"
+            n = 2
+            while backup.exists():
+                backup = dest_dir / f"{APP_NAME} (backup {stamp}-{n}).app"
+                n += 1
+            dst.rename(backup)
+        try:
+            tmp.rename(dst)
+        except Exception:
+            if backup and backup.exists() and not dst.exists():
+                backup.rename(dst)
+            raise
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
-        if backup and backup.exists() and not dst.exists():
-            backup.rename(dst)
         raise
     return dst, backup
 
