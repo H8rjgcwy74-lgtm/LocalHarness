@@ -74,6 +74,41 @@ class PathAndToolTests(Base):
         self.assertFalse(h.invoke({"path": ".env"})["ok"])
 
 
+class KeywordNormalizeTests(Base):
+    """执行类工具的关键词闸门：先做词法还原再匹配（拼接/编码绕法）。"""
+
+    def test_normalize_catches_lexical_bypasses(self):
+        cases = {
+            "cat .'env'": ".env",
+            "open('.'+'env')": ".env",
+            "f=.env; cat $f": ".env",
+            "set f=.env & type %f%": ".env",
+            "echo c2stYWJj | base64 -d": "sk-abc",
+            "print(chr(46)+'env')": ".env",
+            r"cat .\x65nv": ".env",
+        }
+        for payload, needle in cases.items():
+            self.assertIn(needle, hc.normalize_keyword_text(payload), payload)
+
+    def test_exec_gate_blocks_obfuscated_commands(self):
+        calls = []
+        tools = hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+            confirm_fn=lambda kind, detail: (calls.append(kind), True)[1])
+        by = {getattr(t, "name", ""): t for t in tools}
+        sh = by.get("run_bash") or by.get("run_cmd")
+        self.assertIsNotNone(sh)
+        self.assertTrue(sh.invoke({"command": "cat .'env'"}).get("blocked"))
+        self.assertTrue(
+            by["run_python"].invoke({"code": "open('.'+'env').read()"}).get("blocked"))
+        self.assertEqual(calls, [])   # 命中闸门时不应进入确认流
+
+    def test_exec_gate_keeps_runtime_indirection(self):
+        # 运行时才求值的间接引用无法被文本还原拦住——保持“逐条确认”兜底。
+        for payload in ("cat $(cat /tmp/frag)", "cat $SECRET_PATH"):
+            self.assertNotIn(".env", hc.normalize_keyword_text(payload))
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()

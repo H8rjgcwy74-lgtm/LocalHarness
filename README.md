@@ -553,9 +553,9 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 路径判断基于 `resolve()` 后的真实路径，符号链接绕过也会被拦。源码目录按程序实际安装位置解析（源码模式 = 程序文件夹，打包模式 = bundle 解包目录），不写死分隔符；workspace 是源码目录的子目录时会被排除，不影响正常读写。审计记录 `exec.bash` / `exec.cmd` / `exec.python` 事件（只记命令哈希与返回码，不记正文）。
 
-**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` / `run_cmd` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：参数里的路径解析后落在程序源码目录里就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内的路径不受影响，不会被同名文件误伤；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
+**统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` / `run_cmd` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。对 `run_bash` / `run_cmd` / `run_python` / `spawn_job`，原文未命中时还会再做一次**无副作用归一化**（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）再匹配，拦 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 这类词法层拼接/编码；运行时才求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍然拦不住，逐条确认始终是兜底。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：参数里的路径解析后落在程序源码目录里就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内的路径不受影响，不会被同名文件误伤；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
-> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门约束，但无法做到命令级绝对路径拦截（例如绕过文件名手写路径拼接）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
+> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门约束，但仍无法做到命令级绝对路径拦截（例如运行时变量或外部文件才求值的路径）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
 
 > ⚠️ MCP 提示：MCP server 是**以你的账户权限运行的外部进程**——工作区限制、禁区目录、skills 只读对它都不适用（它想读 `.env` 也能读）。本项目能做的是：只注册你勾选的工具、每次调用要你点头、结果一律当不可信数据、配置与日志对 agent 不可写。**只连你信任的 server**。
 

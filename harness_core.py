@@ -29,6 +29,7 @@ import os
 import time
 import uuid
 import hashlib
+import base64
 import logging
 import threading
 from dataclasses import dataclass
@@ -132,6 +133,73 @@ def parse_block_keywords(raw: str | None) -> tuple[str, ...]:
     parts = [p.strip().lower() for p in str(raw).split(",")]
     parts = [p for p in parts if p]
     return tuple(parts) if parts else (".env", "sk-")
+
+
+_KW_NORM_LIMIT = 20000
+
+
+def normalize_keyword_text(text: Any) -> str:
+    """把文本做一次「只为关键词匹配」的无副作用还原，返回小写视图。
+
+    覆盖词法层最常见的拼接/编码绕法：引号拼接、`+` 拼接、简单变量赋值
+    （bash `$f` / cmd `%f%`、`set f=...`）、`chr(N)`、`\\xNN`/`\\NNN` 转义、
+    base64 载荷。它不会改变真正执行的命令，覆盖不了运行时才求值的数据
+    （外部文件、环境变量、`curl … | sh` 之类），只是提高绕过成本的过滤器。
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    s = s[:_KW_NORM_LIMIT]
+    # 1) 去掉引号：.'env' / ".e"nv / 反引号 / cmd 的 "f=.env"
+    s = re.sub(r"['\"`]", "", s)
+    # 2) 折叠字面量拼接：'sk' + '-' → sk-；open('.'+'env') → open(.env)
+    s = re.sub(r"[ \t]*\+[ \t]*", "", s)
+    # 3) chr(46) / chr(0x2e)
+    def _chr_repl(m: re.Match) -> str:
+        try:
+            n = int(m.group(1), 0)
+        except ValueError:
+            return m.group(0)
+        return chr(n) if 0 <= n <= 0x10FFFF else m.group(0)
+    s = re.sub(r"\bchr\s*\(\s*(0[xX][0-9a-fA-F]+|\d+)\s*\)", _chr_repl, s)
+    # 4) \xNN 与 \NNN 转义（printf / ANSI-C 常见）
+    s = re.sub(r"\\x([0-9a-fA-F]{2})",
+               lambda m: chr(int(m.group(1), 16)), s)
+    s = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+    # 5) 简单变量：bash f=.env; cat $f；cmd set f=.env & type %f%
+    for _ in range(3):
+        before = s
+        for name, val in re.findall(
+                r"(?:^|[\s;&|])(?:set\s+)?([A-Za-z_]\w*)=([^\s;&|]+)", s):
+            if not val:
+                continue
+            esc = re.escape(name)
+            s = re.sub(
+                rf"\$\{{{esc}\}}|\${esc}\b|%{esc}%",
+                lambda m, v=val: v, s)
+        if s == before:
+            break
+    # 6) base64：把可打印的解码结果拼回匹配视图（只用于匹配）
+    extra: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9+/]{8,}={0,2}", s)[:40]:
+        core = tok.rstrip("=")
+        if len(core) % 4 == 1:
+            continue
+        padded = core + "=" * ((4 - len(core) % 4) % 4)
+        try:
+            raw = base64.b64decode(padded, validate=True)
+        except Exception:
+            continue
+        if not raw or sum(32 <= b < 127 for b in raw) / len(raw) < 0.9:
+            continue
+        try:
+            dec = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        extra.append(dec)
+    if extra:
+        s = s + " " + " ".join(extra)
+    return s.lower()
 
 
 # 全访问开关：由 build_tools 的 full_access 参数设置（每 Agent 实例一份）。
@@ -1316,6 +1384,18 @@ def build_tools(ws: Path, bridge: CloudBridge,
             if kw in low:
                 return kw
         return None
+
+    def _kw_hit_cmd(text: Any) -> str | None:
+        """执行类工具专用：原文没命中时，再用归一化视图匹配一次。
+
+        只用在 run_bash / run_cmd / run_python / spawn_job 上；普通查询、记忆
+        正文等仍走原文匹配，避免文本还原带来的误伤。
+        """
+        hit = _kw_hit(text)
+        if hit:
+            return hit
+        norm = normalize_keyword_text(text)
+        return _kw_hit(norm) if norm else None
 
     def _kw_block(kw: str, tool: str, kind: str) -> dict:
         emit(f"[keyword_blocked] tool={tool} keyword={kw}\n")
@@ -2505,8 +2585,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return False
 
         def _run_shell(command: str, kind: str, argv: Any, use_shell: bool) -> dict:
-            """shell 类工具共用：关键词闸门 → 源码闸门 → GUI 确认 → 执行 → 审计。"""
-            _k = _kw_hit(command)
+            """shell 类工具共用：关键词闸门（含归一化）→ 源码闸门 → GUI 确认 → 执行 → 审计。"""
+            _k = _kw_hit_cmd(command)
             if _k:
                 return _kw_block(_k, kind, "command")
             _src = _source_tamper_hit(command)
@@ -2562,7 +2642,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
         @tool
         def run_python(code: str) -> dict:
             """Execute Python code with the user's privileges. ONLY available when execution is enabled; every call requires the user's confirmation in the GUI. Never read audit/, sessions/ or .env."""
-            _k = _kw_hit(code)
+            _k = _kw_hit_cmd(code)
             if _k:
                 return _kw_block(_k, "run_python", "code")
             _src = _source_tamper_hit(code)
@@ -2628,7 +2708,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                         return {"ok": False,
                                 "error": f"timeout must be between 1 and {limit} seconds "
                                          "(HARNESS_JOB_TIMEOUT)"}
-                    _k = _kw_hit(command)
+                    _k = _kw_hit_cmd(command)
                     if _k:
                         return _kw_block(_k, "spawn_job", "command")
                     _src = _source_tamper_hit(command)
