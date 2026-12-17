@@ -7,7 +7,7 @@
 - `README_light.md` → 打包为 zip 内的 `README.md`
 - `README_EN_light.md` → 打包为 zip 内的 `README_EN.md`
 
-原因：zip 是给人解压后离线看的，不需要 hero 截图与 SVG 架构图；同时也避免把 `assets/readme/` 打进分发包（约 240 KB）。
+原因：zip 是给人解压后离线看的，不需要 hero 截图与 SVG 架构图；同时也避免把 `assets/readme/` 打进分发包（约 560 KB）。
 
 ## 打包时
 
