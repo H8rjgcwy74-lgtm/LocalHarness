@@ -408,12 +408,13 @@ class BackendTests(Base):
         b = backends.Backend(name="x", kind="x", base="http://127.0.0.1:1",
                              models_dirs=[str(d)])
         self.assertEqual(len(backends.models(b)), 1)
-        (d / "b.safetensors").write_text("y", encoding="utf-8")
-        # 某些文件系统（ext4/overlayfs 等）目录 mtime 粒度较粗，连续写入可能同 tick；
-        # 显式推进目录 mtime，避免缓存 key 不变造成测试自身偶发失败。
         st = d.stat()
-        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
-        self.assertEqual(len(backends.models(b)), 2)
+        (d / "b.safetensors").write_text("y", encoding="utf-8")
+        # 模拟 overlayfs/ext4 粗粒度时间戳：目录 mtime 被写回旧值（同 tick 不变），
+        # 缓存签名仍必须因条目列表变化而失效。
+        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(sorted(pathlib.Path(x).name for x in backends.models(b)),
+                         ["a.safetensors", "b.safetensors"])
         backends.clear_cache()
 
     def test_speech_model_scan_filters_and_engines(self):

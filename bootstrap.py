@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 VENV = ROOT / ".venv"
-MIN = (3, 11)
+MIN = (3, 12)
 IMPORT_CHECK = ("langchain", "langchain_openai", "markitdown", "docx",
                 "pptx", "openpyxl", "reportlab", "dotenv",
                 "imageio_ffmpeg")
@@ -70,13 +70,13 @@ def _global_python() -> str | None:
 
 
 def _uv_python() -> str | None:
-    """本机没有 3.11+ 时，用官方 uv 下载免管理员的独立 Python（固定 3.13.15）。"""
+    """本机没有 3.12+ 时，用官方 uv 下载免管理员的独立 Python（固定 3.13.15）。"""
     tools = ROOT / ".tools"
     if not tools.exists():
         tools.mkdir(parents=True)
     uv = tools / ("uv.exe" if sys.platform == "win32" else "uv")
     if not uv.exists():
-        print(f"未检测到 Python 3.11+，正在下载独立 Python {PYTHON_VERSION}（uv，免管理员）...")
+        print(f"未检测到 Python 3.12+，正在下载独立 Python {PYTHON_VERSION}（uv，免管理员）...")
         try:
             if sys.platform == "win32":
                 env = dict(os.environ, UV_INSTALL_DIR=str(tools))
@@ -93,7 +93,7 @@ def _uv_python() -> str | None:
             print(f"❌ uv 下载失败: {e}")
             return None
     if not uv.exists():
-        print("❌ uv 未下载成功，请手动安装 Python 3.11+。")
+        print("❌ uv 未下载成功，请手动安装 Python 3.12+。")
         return None
     try:
         subprocess.check_call([str(uv), "python", "install", PYTHON_VERSION])
@@ -106,10 +106,10 @@ def _uv_python() -> str | None:
 
 
 def find_python() -> str | None:
-    """优先当前解释器（够新就用），否则探测本机 3.11+，再不行自动下载。"""
+    """优先当前解释器（够新就用），否则探测本机 3.12+，再不行自动下载。"""
     if sys.version_info >= MIN:
         return sys.executable
-    candidates = ["python3.13", "python3.12", "python3.11", "python3",
+    candidates = ["python3.13", "python3.12", "python3",
                   "python", "py"]
     for name in candidates:
         exe = shutil.which(name)
@@ -165,7 +165,7 @@ def _warn_tk(py: Path):
             print("⚠️ 缺少 tkinter：GUI 会启动失败。请装系统包 python3-tk "
                   "（Debian/Ubuntu: sudo apt install python3-tk；Fedora: sudo dnf install python3-tkinter）。")
         else:
-            print("⚠️ 缺少 tkinter：GUI 可能无法启动，请重装 Python 3.11+（python.org 安装包自带）。")
+            print("⚠️ 缺少 tkinter：GUI 可能无法启动，请重装 Python 3.12+（python.org 安装包自带）。")
 
 
 def main() -> int:
@@ -175,7 +175,7 @@ def main() -> int:
 
     py = find_python()
     if not py:
-        print("❌ 没找到 Python 3.11+。请先安装 Python 3.11 或更新版本。")
+        print("❌ 没找到 Python 3.12+。请先安装 Python 3.12 或更新版本。")
         return 1
     print(f"使用解释器: {py}")
 

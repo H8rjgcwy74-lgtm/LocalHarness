@@ -1,4 +1,4 @@
-# Local Harness 依赖（Python 3.11+，建议 3.13）
+# Local Harness 依赖（Requires-Python: >=3.12，建议 3.13）
 # 安装：./bootstrap.sh  或  .venv/bin/pip install -r requirements.txt
 #
 # 核心 agent 栈

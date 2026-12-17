@@ -45,6 +45,31 @@ import theme
 import i18n
 from i18n import t
 
+# 界面字体：按平台默认 + 运行期在已创建的 Tk root 上挑系统真实存在的字体。
+# PingFang SC 仅 macOS 自带；Windows 用微软雅黑；Linux 常见 Noto Sans CJK / 文泉驿。
+if sys.platform == "darwin":
+    UI_FONT = "PingFang SC"
+elif sys.platform == "win32":
+    UI_FONT = "Microsoft YaHei"
+else:
+    UI_FONT = "Noto Sans CJK SC"
+
+
+def _detect_ui_font(root) -> str:
+    """在已创建的 Tk root 上挑一个真实安装的界面字体（避免缺字体回退到方块）。"""
+    order = [UI_FONT, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC",
+             "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei",
+             "Hiragino Sans GB", "Arial Unicode MS"]
+    try:
+        fams = set(tkfont.families(root))
+        for name in order:
+            if name in fams:
+                return name
+    except Exception as e:
+        error_log.swallow("harness_gui._detect_ui_font", e)
+    return UI_FONT
+
+
 NAVY = "#122A47"
 NAVY_DEEP = "#0C1E33"
 NAVY_LIGHT = "#1D4167"
@@ -352,11 +377,11 @@ def _open_path(p: Path):
         error_log.swallow("harness_gui._open_path", e)
     try:
         if sys.platform == "darwin":
-            os.system(f'open "{p}"')
+            subprocess.run(["open", str(p)], check=False)
         elif sys.platform == "win32":
             os.startfile(str(p))  # type: ignore[attr-defined]
         else:
-            os.system(f'xdg-open "{p}"')
+            subprocess.run(["xdg-open", str(p)], check=False)
     except Exception as e:
         error_log.swallow("harness_gui._open_path", e)
 
@@ -474,7 +499,7 @@ class RoundWidget(tk.Canvas):
         self._radius = radius
         self._padx = padx
         self._pady = pady
-        self._font = tkfont.Font(font=font or ("PingFang SC", 10))
+        self._font = tkfont.Font(font=font or (UI_FONT, 10))
         self._command = command
         self._anchor = anchor
         tw = self._font.measure(text)
@@ -638,7 +663,9 @@ def _audit_parts(e: dict) -> str:
 
 class HarnessGUI:
     def __init__(self, root: tk.Tk, agent: Agent, ws: Path, env_path: str | None = None):
+        global UI_FONT
         self.root = root
+        UI_FONT = _detect_ui_font(root)
         self.agent = agent
         self.ws = ws
         self.env_path = env_path
@@ -816,16 +843,16 @@ class HarnessGUI:
         s.configure("Main.TFrame", background=BG)
         s.configure("Card.TFrame", background=CARD)
         s.configure("Field.TLabel", background=CARD, foreground=TEXT,
-                    font=("PingFang SC", 11))
+                    font=(UI_FONT, 11))
         s.configure("Section.TLabel", background=CARD, foreground=CYAN_DARK,
-                    font=("PingFang SC", 11, "bold"))
+                    font=(UI_FONT, 11, "bold"))
         # 设置页专用标签样式：自适应缩放只改这里，别动全局 Field/Section——
         # 全局样式还被确认条、决策卡、任务卡等界面共用，改它会把别的 tab 字体一起缩。
         s.configure("Settings.Field.TLabel", background=CARD, foreground=TEXT,
-                    font=("PingFang SC", 11))
+                    font=(UI_FONT, 11))
         s.configure("Settings.Section.TLabel", background=CARD, foreground=CYAN_DARK,
-                    font=("PingFang SC", 11, "bold"))
-        s.configure("TLabel", background=BG, foreground=TEXT, font=("PingFang SC", 11))
+                    font=(UI_FONT, 11, "bold"))
+        s.configure("TLabel", background=BG, foreground=TEXT, font=(UI_FONT, 11))
         # 输入框（设置页等 ttk.Entry）：跟随主题，深色主题不再刺眼白底。
         # clam 的 TEntry 用 fieldbackground 画输入区；边框相关色统一成 ENTRY_BORDER。
         s.configure("TEntry", fieldbackground=ENTRY_BG, foreground=TEXT,
@@ -837,32 +864,32 @@ class HarnessGUI:
         # 四个主 tab 用回上一版的样式（圆角分段，选中白底深蓝字）
         s.configure("Tab.TButton", background=TAB_BG, foreground=MUTED,
                     relief="rounded", borderwidth=1, padding=(20, 9),
-                    font=("PingFang SC", 12))
+                    font=(UI_FONT, 12))
         s.map("Tab.TButton", background=[("active", TAB_HOVER)])
         s.configure("TabActive.TButton", background=CARD, foreground=HEADING_FG,
                     relief="rounded", borderwidth=1, padding=(20, 9),
-                    font=("PingFang SC", 12, "bold"))
+                    font=(UI_FONT, 12, "bold"))
         s.map("TabActive.TButton", background=[("active", CARD)])
         # 设置页子标签：三个等宽按钮，跟主 tab 同一套视觉语言。尺寸保持原样
         # （不放大），未选中灰底深灰字、选中白底青色粗字。用按钮而非 Notebook
         # 是因为 Notebook 的标签宽度由文字决定，三个会宽窄不一。
         s.configure("Settings.Sub.TButton", background=TAB_BG, foreground=MUTED,
-                    font=("PingFang SC", 11), padding=(14, 7), borderwidth=1,
+                    font=(UI_FONT, 11), padding=(14, 7), borderwidth=1,
                     relief="flat")
         s.map("Settings.Sub.TButton", background=[("active", TAB_HOVER)])
         s.configure("Settings.SubActive.TButton", background=CARD, foreground=CYAN_DARK,
-                    font=("PingFang SC", 11, "bold"), padding=(14, 7), borderwidth=1,
+                    font=(UI_FONT, 11, "bold"), padding=(14, 7), borderwidth=1,
                     relief="flat")
         s.map("Settings.SubActive.TButton", background=[("active", CARD)])
         # 设置页输入框：分页后空间宽裕，padding 加大、字重正常，视觉更舒展
         s.configure("Settings.TEntry", fieldbackground=ENTRY_BG, foreground=TEXT,
                     background=ENTRY_BG, bordercolor=ENTRY_BORDER,
                     lightcolor=ENTRY_BORDER, darkcolor=ENTRY_BORDER,
-                    insertcolor=TEXT, padding=(10, 9), font=("PingFang SC", 11))
+                    insertcolor=TEXT, padding=(10, 9), font=(UI_FONT, 11))
         s.map("Settings.TEntry", fieldbackground=[("focus", ENTRY_BG)],
               foreground=[("focus", TEXT)])
         s.configure("Settings.TCheckbutton", background=CARD, foreground=TEXT,
-                    font=("PingFang SC", 11))
+                    font=(UI_FONT, 11))
         # clam 默认给 hover/pressed 套浅色底；深色主题下会整块发白，这里钉死为卡片色
         s.map("Settings.TCheckbutton",
               background=[("active", CARD), ("pressed", CARD), ("selected", CARD)],
@@ -870,7 +897,7 @@ class HarnessGUI:
         # 其余未单独命名的复选框（记忆面板、MCP 管理窗）也统一用卡片色底，
         # 否则 clam 默认的浅色底会在深色主题里变成白块
         s.configure("TCheckbutton", background=CARD, foreground=TEXT,
-                    font=("PingFang SC", 11))
+                    font=(UI_FONT, 11))
         s.map("TCheckbutton",
               background=[("active", CARD), ("pressed", CARD), ("selected", CARD)],
               foreground=[("active", TEXT), ("selected", TEXT)])
@@ -918,7 +945,7 @@ class HarnessGUI:
         s.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, rowheight=29, borderwidth=0)
         s.configure("Treeview.Heading", background=HEADING_BG, foreground=HEADING_FG,
-                    font=("PingFang SC", 10, "bold"), borderwidth=0)
+                    font=(UI_FONT, 10, "bold"), borderwidth=0)
         # 侧栏会话列表用的 Treeview：深色底、青色选中、无边框
         # clam 主题下 lightcolor/darkcolor 会画出亮色边框，设成底色消掉
         s.configure("Session.Treeview", background=SIDE_LIST_BG,
@@ -963,7 +990,7 @@ class HarnessGUI:
         # 表头：去掉 clam 的 Treeheading.border（点过表头会留白色焦点框），
         # 只留底色 cell + 文字；颜色与全局 Treeview.Heading 一致
         s.configure("Skill.Treeview.Heading", background=HEADING_BG,
-                    foreground=HEADING_FG, font=("PingFang SC", 10, "bold"),
+                    foreground=HEADING_FG, font=(UI_FONT, 10, "bold"),
                     borderwidth=0, lightcolor=HEADING_BG, darkcolor=HEADING_BG)
         # 关键：clam 对 heading background 有 active→白 的 map，点过的列会留白框；
         # 把所有状态的背景都钉成 HEADING_BG，无论 active/focus 都不变白
@@ -1001,19 +1028,19 @@ class HarnessGUI:
         txt = tk.Frame(brand, bg=SIDE_BG)
         txt.pack(side="left", padx=(12, 0))
         tk.Label(txt, text="Local Harness", bg=SIDE_BG, fg="white",
-                 font=("PingFang SC", 16, "bold")).pack(anchor="w")
+                 font=(UI_FONT, 16, "bold")).pack(anchor="w")
         tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
-                 font=("PingFang SC", 9)).pack(anchor="w", pady=(3, 0))
+                 font=(UI_FONT, 9)).pack(anchor="w", pady=(3, 0))
         # 版本号（logo 标题下方）
         tk.Label(txt, text="v1.0.5", bg=SIDE_BG, fg=SIDE_MUTED,
-                 font=("PingFang SC", 8)).pack(anchor="w", pady=(2, 0))
+                 font=(UI_FONT, 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
 
         head = tk.Frame(side, bg=SIDE_BG)
         head.pack(side="top", fill="x", padx=20)
         tk.Label(head, text=t("sessions"), bg=SIDE_BG, fg=CYAN,
-                 font=("PingFang SC", 10, "bold")).pack(side="left")
+                 font=(UI_FONT, 10, "bold")).pack(side="left")
         # 会话搜索框：Canvas 自绘圆角胶囊 + 内嵌 Entry + 右侧放大镜
         self.SEARCH_HINT = t("search.placeholder") if "search.placeholder" in i18n.TEXT else "搜索会话…"
         self.search_pill = tk.Canvas(head, height=26, bg=SIDE_BG,
@@ -1024,7 +1051,7 @@ class HarnessGUI:
             self.search_pill, textvariable=self.search_var,
             bg=SIDE_LIST_BG, fg=SIDE_MUTED, relief="flat", bd=0,
             highlightthickness=0, insertbackground=SIDE_MUTED,
-            font=("PingFang SC", 10))
+            font=(UI_FONT, 10))
         self.session_search.bind("<FocusIn>", self._search_focus_in)
         self.session_search.bind("<FocusOut>", self._search_focus_out)
         self.search_var.set(self.SEARCH_HINT)
@@ -1035,7 +1062,7 @@ class HarnessGUI:
             lambda e: self._draw_search_pill(e.width))
         self._draw_search_pill(self.search_pill.winfo_width())
         self.session_count = tk.Label(head, text="", bg=SIDE_BG, fg=SIDE_MUTED,
-                                      font=("PingFang SC", 9))
+                                      font=(UI_FONT, 9))
         self.session_count.pack(side="right", padx=(8, 0))
 
         # 会话列表用 ttk.Treeview 两列：名称列左对齐、消息数列右对齐(anchor=e)，
@@ -1076,42 +1103,42 @@ class HarnessGUI:
 
         tk.Frame(side, bg=CYAN, height=1).pack(side="top", fill="x", padx=20, pady=18)
         tk.Label(side, text=t("models"), bg=SIDE_BG, fg=CYAN,
-                 font=("PingFang SC", 10, "bold")).pack(side="top", anchor="w", padx=20)
+                 font=(UI_FONT, 10, "bold")).pack(side="top", anchor="w", padx=20)
         self.local_status = RoundWidget(
             side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
-            radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
+            radius=12, padx=14, pady=10, font=(UI_FONT, 10), anchor="w")
         self.local_status.pack(side="top", fill="x", padx=14, pady=(10, 6))
         self.cloud_status = RoundWidget(
             side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
-            radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
+            radius=12, padx=14, pady=10, font=(UI_FONT, 10), anchor="w")
         self.cloud_status.pack(side="top", fill="x", padx=14, pady=6)
         # 上下文占用 / 折叠情况（来自 agent 最近一次模型调用）
         self.ctx_status = RoundWidget(
             side, "", fill=NAVY_LIGHT, fg=SIDE_TEXT, parent_bg=SIDE_BG,
-            radius=12, padx=14, pady=10, font=("PingFang SC", 10), anchor="w")
+            radius=12, padx=14, pady=10, font=(UI_FONT, 10), anchor="w")
         self.ctx_status.pack(side="top", fill="x", padx=14, pady=6)
         self.ctx_compress_btn = self._btn(
             side, t("ctx.compress"), self._compress_context, kind="side",
             parent_bg=SIDE_BG, radius=9, padx=10, pady=6,
-            font=("PingFang SC", 9, "bold"))
+            font=(UI_FONT, 9, "bold"))
         self.ctx_compress_btn.pack(side="top", fill="x", padx=14, pady=(0, 6))
         # 语言切换：中文 / English，即时重建界面（写在 .env 里，重启保持）
         lang_row = tk.Frame(side, bg=SIDE_BG)
         lang_row.pack(side="bottom", fill="x", padx=14, pady=(0, 6))
         tk.Label(lang_row, text=t("language") + ":", bg=SIDE_BG, fg=SIDE_MUTED,
-                 font=("PingFang SC", 9)).pack(side="left", padx=(6, 8))
+                 font=(UI_FONT, 9)).pack(side="left", padx=(6, 8))
         lang_text = "EN" if i18n.current() == "zh" else "中文"
         self._btn(lang_row, lang_text, self._switch_language, kind="side",
                   parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
-                  font=("PingFang SC", 9, "bold")).pack(side="left")
+                  font=(UI_FONT, 9, "bold")).pack(side="left")
         # 主题切换：深色 / 浅色（默认跟随系统，点按手动覆盖）
         theme_text = ("☀ " + t("theme.light")) if theme.is_dark() else ("☾ " + t("theme.dark"))
         self._btn(lang_row, theme_text, self._switch_theme, kind="side",
                   parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
-                  font=("PingFang SC", 9, "bold")).pack(side="left", padx=(6, 0))
+                  font=(UI_FONT, 9, "bold")).pack(side="left", padx=(6, 0))
 
         tk.Label(side, text=t("sidebar.footer"),
-                 bg=SIDE_BG, fg=SIDE_MUTED, font=("PingFang SC", 9),
+                 bg=SIDE_BG, fg=SIDE_MUTED, font=(UI_FONT, 9),
                  justify="left").pack(side="bottom", anchor="w", padx=20, pady=(8, 8))
 
     # ---------------- 主区 ----------------
@@ -1119,11 +1146,11 @@ class HarnessGUI:
         header = tk.Frame(area, bg=CARD)
         header.pack(side="top", fill="x", padx=18, pady=(14, 0))
         self.header_session = tk.Label(header, text=t("workspace"), bg=CARD, fg=HEADING_FG,
-                                       font=("PingFang SC", 15, "bold"))
+                                       font=(UI_FONT, 15, "bold"))
         self.header_session.pack(side="left", padx=18, pady=12)
         RoundWidget(header, t("local.only"), fill=OK_BG, fg=CYAN_DARK,
                     parent_bg=CARD, radius=12, padx=14, pady=7,
-                    font=("PingFang SC", 9, "bold")).pack(side="right", padx=18)
+                    font=(UI_FONT, 9, "bold")).pack(side="right", padx=18)
 
         tabbar = tk.Frame(area, bg=BG)
         tabbar.pack(side="top", fill="x", padx=18, pady=(12, 0))
@@ -1173,7 +1200,7 @@ class HarnessGUI:
 
         # toast 背景与窗口一致，底部不再出现白边
         self.toast_lbl = tk.Label(area, text="", anchor="w", bg=BG, fg=MUTED,
-                                  font=("PingFang SC", 10))
+                                  font=(UI_FONT, 10))
         self.toast_lbl.pack(side="bottom", fill="x", padx=20, pady=(0, 4))
 
     def _show_tab(self, key: str):
@@ -1278,7 +1305,7 @@ class HarnessGUI:
                        highlightthickness=0, bd=0)
         ent = tk.Entry(cv, textvariable=var, bg=ENTRY_BG, fg=MUTED, relief="flat",
                        bd=0, highlightthickness=0, insertbackground=TEXT,
-                       font=("PingFang SC", 10))
+                       font=(UI_FONT, 10))
         st = {"focus": False}
 
         def _pill(c, x0, y0, x1, y1, r, fill):
@@ -1353,7 +1380,7 @@ class HarnessGUI:
         top = tk.Frame(win, bg=BG)
         top.pack(fill="x", padx=16, pady=(12, 4))
         status = tk.Label(top, text="", anchor="w", bg=BG, fg=TEXT, justify="left",
-                          wraplength=1000, font=("PingFang SC", 10))
+                          wraplength=1000, font=(UI_FONT, 10))
         status.pack(fill="x")
 
         mode_row = tk.Frame(win, bg=BG)
@@ -1399,7 +1426,7 @@ class HarnessGUI:
         q_wrap, q_ent = self._memory_search_pill(tools, q_var, t("memory.search_hint"), width=300)
         q_wrap.pack(side="left")
         tk.Label(tools, text=t("memory.source"), bg=BG, fg=MUTED,
-                 font=("PingFang SC", 9)).pack(side="left", padx=(10, 4))
+                 font=(UI_FONT, 9)).pack(side="left", padx=(10, 4))
         src_var = tk.StringVar(value="all")
         # 用按钮 + 原生菜单，而不是 ttk.Combobox：菜单弹出不抢焦点，
         # 不会出现系统焦点框；点选后立即收焦点回窗口。
@@ -1494,7 +1521,7 @@ class HarnessGUI:
                 error_log.swallow("harness_gui.HarnessGUI._open_memory.render", e)
             # ---- 左列：文件 ----
             tk.Label(left, text=t("memory.files"), bg=BG, fg=MUTED, anchor="w",
-                     font=("PingFang SC", 9)).pack(fill="x", pady=(0, 4))
+                     font=(UI_FONT, 9)).pack(fill="x", pady=(0, 4))
             for f in files:
                 tag = ""
                 if f["dormant"]:
@@ -1541,7 +1568,7 @@ class HarnessGUI:
                     head.pack(fill="x")
                     tk.Label(head, text=f"[{e.id}]  {e.date}  ·  {e.source}  ·  {e.kind}",
                              bg=CARD, fg=MUTED, anchor="w",
-                             font=("PingFang SC", 9)).pack(side="left")
+                             font=(UI_FONT, 9)).pack(side="left")
                     self._btn(head, t("memory.delete"),
                               lambda i=e.id, n=name: self._memory_delete(win, n, i, render),
                               parent_bg=CARD, radius=8, padx=8, pady=3).pack(side="right")
@@ -1551,7 +1578,7 @@ class HarnessGUI:
                               pady=3).pack(side="right", padx=(0, 6))
                     tk.Label(card, text=e.text, bg=CARD, fg=TEXT, anchor="w",
                              justify="left", wraplength=820,
-                             font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+                             font=(UI_FONT, 11)).pack(fill="x", pady=(4, 0))
                 else:
                     if st["q"] and st["q"] not in str(payload).lower():
                         continue
@@ -1559,14 +1586,14 @@ class HarnessGUI:
                     card = tk.Frame(listbox, bg=CARD, padx=12, pady=8)
                     card.pack(fill="x", pady=(0, 6))
                     tk.Label(card, text=t("memory.free_line"), bg=CARD, fg=WARN_FG,
-                             anchor="w", font=("PingFang SC", 9)).pack(fill="x")
+                             anchor="w", font=(UI_FONT, 9)).pack(fill="x")
                     tk.Label(card, text=str(payload), bg=CARD, fg=TEXT, anchor="w",
                              justify="left", wraplength=820,
-                             font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+                             font=(UI_FONT, 11)).pack(fill="x", pady=(4, 0))
             if not shown:
                 tk.Label(listbox, text=t("memory.no_match") if (st["q"] or st["src"] != "all")
                          else t("memory.empty"), bg=BG, fg=MUTED, anchor="w",
-                         font=("PingFang SC", 10)).pack(fill="x", pady=8)
+                         font=(UI_FONT, 10)).pack(fill="x", pady=8)
             self._update_memory_badge()
 
         q_ent.bind("<KeyRelease>", lambda e: render())
@@ -1578,7 +1605,7 @@ class HarnessGUI:
         """待批准队列：逐条批准 / 拒绝，或全部批准 / 全部拒绝。"""
         if not pend:
             tk.Label(parent, text=t("memory.pending_empty"), bg=BG, fg=MUTED,
-                     anchor="w", font=("PingFang SC", 10)).pack(fill="x", pady=8)
+                     anchor="w", font=(UI_FONT, 10)).pack(fill="x", pady=8)
             return
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x", pady=(0, 8))
@@ -1598,7 +1625,7 @@ class HarnessGUI:
                                 + (f"  ·  id {it['ref']}" if it["ref"] else "")
                                 + f"  ·  {it['kind']}  ·  {it['ts'][:16]}",
                      bg=CARD, fg=MUTED, anchor="w",
-                     font=("PingFang SC", 9)).pack(side="left")
+                     font=(UI_FONT, 9)).pack(side="left")
             self._btn(head, t("memory.reject"),
                       lambda p=it["pid"]: self._memory_pending(win, render,
                                                                approve=False, pids=[p]),
@@ -1611,7 +1638,7 @@ class HarnessGUI:
             if it["text"]:
                 tk.Label(card, text=it["text"], bg=CARD, fg=TEXT, anchor="w",
                          justify="left", wraplength=820,
-                         font=("PingFang SC", 11)).pack(fill="x", pady=(4, 0))
+                         font=(UI_FONT, 11)).pack(fill="x", pady=(4, 0))
 
     # ---------------- 记忆面板的各个小动作 ----------------
     def _memory_pending(self, win, render, *, approve: bool, pids):
@@ -1656,9 +1683,9 @@ class HarnessGUI:
         dlg.geometry("640x300")
         dlg.transient(win)
         tk.Label(dlg, text=t("memory.edit_hint", file=name), anchor="w", fg=MUTED,
-                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 4))
+                 font=(UI_FONT, 9)).pack(fill="x", padx=14, pady=(12, 4))
         txt = scrolledtext.ScrolledText(dlg, wrap="word", height=8,
-                                       font=("PingFang SC", 11))
+                                       font=(UI_FONT, 11))
         txt.pack(fill="both", expand=True, padx=14, pady=4)
         txt.insert("1.0", cur.text)
         row = tk.Frame(dlg, bg=BG)
@@ -1761,12 +1788,12 @@ class HarnessGUI:
         dlg.transient(win)
         tk.Label(dlg, text=t("memory.md_warn"), anchor="w", fg=WARN_FG,
                  justify="left", wraplength=790,
-                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 4))
-        txt = scrolledtext.ScrolledText(dlg, wrap="word", font=("PingFang SC", 11))
+                 font=(UI_FONT, 9)).pack(fill="x", padx=14, pady=(12, 4))
+        txt = scrolledtext.ScrolledText(dlg, wrap="word", font=(UI_FONT, 11))
         txt.pack(fill="both", expand=True, padx=14, pady=4)
         txt.insert("1.0", raw)
         issue_lbl = tk.Label(dlg, text="", anchor="w", fg=WARN_FG, justify="left",
-                             wraplength=790, font=("PingFang SC", 9))
+                             wraplength=790, font=(UI_FONT, 9))
         issue_lbl.pack(fill="x", padx=14)
         bar = tk.Frame(dlg, bg=BG)
         bar.pack(fill="x", padx=14, pady=10)
@@ -1799,7 +1826,7 @@ class HarnessGUI:
         dlg.transient(win)
         tk.Label(dlg, text=t("memory.trash_hint"), anchor="w", fg=MUTED,
                  justify="left", wraplength=590,
-                 font=("PingFang SC", 9)).pack(fill="x", padx=14, pady=(12, 6))
+                 font=(UI_FONT, 9)).pack(fill="x", padx=14, pady=(12, 6))
         wrap = tk.Frame(dlg, bg=BG)
         wrap.pack(fill="both", expand=True, padx=14, pady=4)
         canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
@@ -1818,7 +1845,7 @@ class HarnessGUI:
             items = self.agent.memory.list_trash()
             if not items:
                 tk.Label(box, text=t("memory.trash_empty"), bg=BG, fg=MUTED,
-                         anchor="w", font=("PingFang SC", 10)).pack(fill="x", pady=8)
+                         anchor="w", font=(UI_FONT, 10)).pack(fill="x", pady=8)
                 return
             for it in items:
                 card = tk.Frame(box, bg=CARD, padx=10, pady=6)
@@ -1830,7 +1857,7 @@ class HarnessGUI:
                 else:
                     label = f"{it['name']}  ·  {it['file']}  ·  id {it['id']}"
                 tk.Label(card, text=label, bg=CARD, fg=MUTED, anchor="w",
-                         font=("PingFang SC", 9)).pack(side="left")
+                         font=(UI_FONT, 9)).pack(side="left")
                 self._btn(card, t("memory.restore"),
                           lambda n=it["name"]: self._memory_restore(dlg, n, refresh),
                           parent_bg=CARD, radius=8, padx=8, pady=3).pack(side="right")
@@ -1882,7 +1909,7 @@ class HarnessGUI:
         # ---- MCP server 进程卡片（和后台任务一样可以随时终止/重启）----
         if mgr is not None:
             tk.Label(self.task_list, text=t("mcp.section"), bg=BG, fg=HEADING_FG,
-                     font=("PingFang SC", 11, "bold")).pack(anchor="w", pady=(0, 4))
+                     font=(UI_FONT, 11, "bold")).pack(anchor="w", pady=(0, 4))
             for st in mcp_states:
                 card = tk.Frame(self.task_list, bg=CARD, padx=12, pady=8)
                 card.pack(fill="x", pady=(0, 8), padx=2)
@@ -1976,9 +2003,9 @@ class HarnessGUI:
         self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
         tk.Label(self.welcome, image=self.logo, bg=CARD).pack(pady=(60, 14))
         tk.Label(self.welcome, text="Local Harness", bg=CARD, fg=HEADING_FG,
-                 font=("PingFang SC", 22, "bold")).pack()
+                 font=(UI_FONT, 22, "bold")).pack()
         tk.Label(self.welcome, text=t("welcome.sub"), bg=CARD, fg=CYAN_DARK,
-                 font=("PingFang SC", 12)).pack(pady=(6, 0))
+                 font=(UI_FONT, 12)).pack(pady=(6, 0))
 
         self.chat_wrap = tk.Frame(card, bg=CARD)
         self.chat_wrap.place(relx=0, rely=0, relwidth=1, relheight=1)
@@ -1993,7 +2020,7 @@ class HarnessGUI:
                 except Exception as e:
                     error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         self.chat = scrolledtext.ScrolledText(
-            self.chat_wrap, wrap="word", font=("PingFang SC", 12), bg=CARD, fg=TEXT,
+            self.chat_wrap, wrap="word", font=(UI_FONT, 12), bg=CARD, fg=TEXT,
             insertbackground=HEADING_FG, relief="flat", borderwidth=0, padx=18, pady=14,
             highlightthickness=0)   # 去掉点击后出现的焦点白框
         self.chat.pack(fill="both", expand=True)
@@ -2030,11 +2057,11 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         for tag, color, fnt in (
-            ("you", CHAT_YOU, ("PingFang SC", 12, "bold")),
-            ("agent", HEADING_FG, ("PingFang SC", 12)),
-            ("system", MUTED, ("PingFang SC", 10)),
-            ("meta_you", CYAN_DARK, ("PingFang SC", 10, "bold")),
-            ("meta_agent", CHAT_META_AGENT, ("PingFang SC", 10, "bold")),
+            ("you", CHAT_YOU, (UI_FONT, 12, "bold")),
+            ("agent", HEADING_FG, (UI_FONT, 12)),
+            ("system", MUTED, (UI_FONT, 10)),
+            ("meta_you", CYAN_DARK, (UI_FONT, 10, "bold")),
+            ("meta_agent", CHAT_META_AGENT, (UI_FONT, 10, "bold")),
         ):
             self.chat.tag_configure(tag, foreground=color, font=fnt)
         # ---- 消息排版：用户靠右、助手靠左 ----
@@ -2053,14 +2080,14 @@ class HarnessGUI:
         self.chat.tag_configure(
             "bubble_tool", justify="left", lmargin1=16, lmargin2=16, rmargin=120)
         self.chat.tag_configure(
-            "md_tool", foreground=CHAT_SYS, font=("PingFang SC", 9))
+            "md_tool", foreground=CHAT_SYS, font=(UI_FONT, 9))
         self.chat.tag_configure(
             "tool_detail", foreground=CHAT_SYS, font=("Menlo", 9),
             lmargin1=52, lmargin2=52, rmargin=80)
         self.chat.tag_configure(
             "ctxstatus", justify="center", lmargin1=0, lmargin2=0, rmargin=0,
             spacing1=6, spacing3=6, foreground=CHAT_SYS,
-            font=("PingFang SC", 10, "bold"))
+            font=(UI_FONT, 10, "bold"))
         self.chat.tag_configure("tool_child", lmargin1=34, lmargin2=34)
         # 必须建在 tool_child 之后：Tk 的 tag 优先级按创建顺序，后建的同属性覆盖先建的。
         self.chat.tag_configure("tool_detail_indent",
@@ -2070,12 +2097,12 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
         # ---- Markdown 内联样式 ----
-        self.chat.tag_configure("md_bold", font=("PingFang SC", 12, "bold"))
-        self.chat.tag_configure("md_italic", font=("PingFang SC", 12, "italic"))
+        self.chat.tag_configure("md_bold", font=(UI_FONT, 12, "bold"))
+        self.chat.tag_configure("md_italic", font=(UI_FONT, 12, "italic"))
         try:
-            self.chat.tag_configure("md_bolditalic", font=("PingFang SC", 12, "bold", "italic"))
+            self.chat.tag_configure("md_bolditalic", font=(UI_FONT, 12, "bold", "italic"))
         except tk.TclError:
-            self.chat.tag_configure("md_bolditalic", font=("PingFang SC", 12, "bold"))
+            self.chat.tag_configure("md_bolditalic", font=(UI_FONT, 12, "bold"))
         self.chat.tag_configure("md_strike", foreground=CHAT_SYS, overstrike=1)
         # 行内代码：不加背景（那些粉/紫底正是"诡异背景"的来源），只用醒目但柔和的前景色
         code_fg = "#6FD8C4" if theme.is_dark() else "#0E8577"
@@ -2084,23 +2111,23 @@ class HarnessGUI:
             "md_codeblock", font=("Menlo", 11), foreground=CODEBLOCK_FG,
             background=CODEBLOCK_BG, lmargin1=16, lmargin2=16, spacing1=6, spacing3=6)
         # 标题间距收敛（原来 8/4 偏大）
-        self.chat.tag_configure("md_h1", font=("PingFang SC", 15, "bold"), foreground=HEADING_FG,
+        self.chat.tag_configure("md_h1", font=(UI_FONT, 15, "bold"), foreground=HEADING_FG,
                                 spacing1=8, spacing3=2)
-        self.chat.tag_configure("md_h2", font=("PingFang SC", 13, "bold"), foreground=HEADING_FG,
+        self.chat.tag_configure("md_h2", font=(UI_FONT, 13, "bold"), foreground=HEADING_FG,
                                 spacing1=6, spacing3=2)
-        self.chat.tag_configure("md_h3", font=("PingFang SC", 12, "bold"), foreground=HEADING_FG,
+        self.chat.tag_configure("md_h3", font=(UI_FONT, 12, "bold"), foreground=HEADING_FG,
                                 spacing1=5, spacing3=1)
         self.chat.tag_configure("md_bullet", foreground=CYAN_DARK,
-                                font=("PingFang SC", 12, "bold"))
+                                font=(UI_FONT, 12, "bold"))
         self.chat.tag_configure("md_quote", foreground=QUOTE_FG,
-                                font=("PingFang SC", 11, "italic"))
+                                font=(UI_FONT, 11, "italic"))
         self.chat.tag_configure("md_link", foreground=CHAT_LINK,
-                                underline=True, font=("PingFang SC", 12, "underline"))
+                                underline=True, font=(UI_FONT, 12, "underline"))
         # 本地文件附件胶囊：浅灰底 + 深色字（对齐 WorkBuddy 附件样式）
         chip_bg = "#E8ECF1" if not theme.is_dark() else "#2A2D31"
         self.chat.tag_configure("md_file_chip", background=chip_bg,
                                 foreground=NAVY_DEEP if not theme.is_dark() else SIDE_TEXT,
-                                font=("PingFang SC", 11),
+                                font=(UI_FONT, 11),
                                 relief="flat", spacing1=2, spacing3=2)
         self._link_tags: dict[str, str] = {}
         self._chip_img_refs: list = []   # 保活内联胶囊 PhotoImage（防 GC）
@@ -2115,13 +2142,13 @@ class HarnessGUI:
         tools.pack(side="top", fill="x", padx=(8, 12), pady=(4, 0))
         self.upload_btn = self._btn(tools, t("upload"), self._upload_files,
                                     parent_bg=CARD, radius=9, padx=10, pady=4,
-                                    font=("PingFang SC", 9))
+                                    font=(UI_FONT, 9))
         self.upload_btn.pack(side="left", padx=(0, 4))
         self._btn(tools, t("save.as"), self._save_artifact, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
-                  font=("PingFang SC", 9)).pack(side="left", padx=4)
+                  font=(UI_FONT, 9)).pack(side="left", padx=4)
         tk.Label(tools, text=t("media.hint"),
-                 bg=CARD, fg=MUTED, font=("PingFang SC", 8)).pack(side="left", padx=8)
+                 bg=CARD, fg=MUTED, font=(UI_FONT, 8)).pack(side="left", padx=8)
         # 直接生成：跳过语言模型，直接调媒体模型
         self.media_var = tk.BooleanVar(value=False)
         self._media_kinds = [(t("media.kind.image"), "image"),
@@ -2131,7 +2158,7 @@ class HarnessGUI:
         ttk.Checkbutton(tools, text=t("media.mode"), variable=self.media_var,
                         style="Settings.TCheckbutton",
                         command=self._toggle_media_mode).pack(side="right", padx=(0, 8))
-        self.entry = tk.Text(inp, height=3, wrap="word", font=("PingFang SC", 12),
+        self.entry = tk.Text(inp, height=3, wrap="word", font=(UI_FONT, 12),
                              bg=CARD, fg=TEXT, insertbackground=HEADING_FG,
                              relief="flat", borderwidth=0, highlightthickness=0,
                              padx=14, pady=6)
@@ -2147,17 +2174,17 @@ class HarnessGUI:
         self.entry.bind("<Delete>", self._entry_link_delete)
         self.send_btn = self._btn(inp, t("send"), self._send, kind="accent",
                                   parent_bg=CARD, radius=12, padx=22, pady=8,
-                                  font=("PingFang SC", 11, "bold"))
+                                  font=(UI_FONT, 11, "bold"))
         self.send_btn.pack(side="right", padx=(0, 12), pady=8)
         # 生成中显示；点击真正中断当前回合（下一块/工具节点前生效）
         self.stop_btn = self._btn(inp, t("chat.stop"), self._stop_agent,
                                   parent_bg=CARD, radius=12, padx=14, pady=8,
-                                  font=("PingFang SC", 11, "bold"))
+                                  font=(UI_FONT, 11, "bold"))
         self._stopping = False
         # 朗读：合成/播放期间显示，可随时打断
         self.tts_stop_btn = self._btn(inp, t("tts.stop"), self._stop_tts,
                                       parent_bg=CARD, radius=12, padx=12, pady=8,
-                                      font=("PingFang SC", 11))
+                                      font=(UI_FONT, 11))
         self._tts_proc = None
         self._tts_gen = 0
         self.media_row = tk.Frame(inp, bg=CARD)
@@ -2185,20 +2212,20 @@ class HarnessGUI:
 
         mk_btn = self._btn(self.media_row, _mk_labels[0] + "  ▾", _popup_mk,
                            parent_bg=CARD, radius=8, padx=8, pady=3,
-                           font=("PingFang SC", 9))
+                           font=(UI_FONT, 9))
         mk_btn.pack(side="left", padx=(12, 6), pady=(0, 4))
         tk.Label(self.media_row, text=t("media.steps"), bg=CARD, fg=MUTED,
-                 font=("PingFang SC", 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self.media_steps = ttk.Entry(self.media_row, width=4, style="Settings.TEntry")
         self.media_steps.insert(0, "4")
         self.media_steps.pack(side="left", padx=(2, 8), pady=(0, 4))
         tk.Label(self.media_row, text=t("media.seed"), bg=CARD, fg=MUTED,
-                 font=("PingFang SC", 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self.media_seed = ttk.Entry(self.media_row, width=7, style="Settings.TEntry")
         self.media_seed.insert(0, "0")
         self.media_seed.pack(side="left", padx=(2, 8), pady=(0, 4))
         tk.Label(self.media_row, text=t("media.mode_hint"), bg=CARD, fg=CYAN_DARK,
-                 font=("PingFang SC", 9)).pack(side="left")
+                 font=(UI_FONT, 9)).pack(side="left")
         self._entry_focus_out()
 
     def _entry_live_render(self, event=None):
@@ -2274,7 +2301,7 @@ class HarnessGUI:
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
         tk.Label(bar, text=t("skills.title"), bg=CARD, fg=HEADING_FG,
-                 font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
+                 font=(UI_FONT, 15, "bold")).pack(side="left", padx=14, pady=10)
         for label, cmd in ((t("skill.import"), self._skill_import), (t("skill.trust"), self._skill_trust),
                            (t("delete"), self._skill_delete), (t("skill.open_dir"), self._skill_open_dir)):
             self._btn(bar, label, cmd, parent_bg=CARD, radius=10, padx=12).pack(
@@ -2306,7 +2333,7 @@ class HarnessGUI:
         self.skill_tree.bind("<<TreeviewSelect>>", self._skill_selected)
         self.skill_tree.bind("<Button-1>", self._no_focus, add="+")
         tk.Label(bottom, text=t("skill.preview"), bg=CARD, fg=MUTED,
-                 font=("PingFang SC", 10)).pack(side="top", anchor="w", padx=14, pady=(8, 2))
+                 font=(UI_FONT, 10)).pack(side="top", anchor="w", padx=14, pady=(8, 2))
         self.skill_view = scrolledtext.ScrolledText(
             bottom, wrap="word", font=("Menlo", 10), bg=CARD, fg=TEXT,
             relief="flat", borderwidth=0, padx=14, pady=6, takefocus=0)
@@ -2323,7 +2350,7 @@ class HarnessGUI:
         top = tk.Frame(tab, bg=CARD)
         top.pack(side="top", fill="x", pady=(12, 8))
         tk.Label(top, text=t("settings.title"), bg=CARD, fg=HEADING_FG,
-                 font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
+                 font=(UI_FONT, 15, "bold")).pack(side="left", padx=14, pady=10)
         # 显示 API key：作为整个模型区的全局开关，放在标题栏右侧
         show = tk.BooleanVar(value=False)
         def toggle():
@@ -2554,7 +2581,7 @@ class HarnessGUI:
         fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP")
         fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE")
         fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
-                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
 
         # ---- 任务与超时（用户可调，单位秒）----
@@ -2565,7 +2592,7 @@ class HarnessGUI:
         fldT(t("field.media_image_timeout"), "MEDIA_IMAGE_TIMEOUT")
         fldT(t("field.media_video_timeout"), "MEDIA_VIDEO_TIMEOUT")
         fullT(tk.Label(task_card, text=t("task.limits_hint"), bg=CARD, fg=MUTED,
-                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
         # 关窗行为（macOS 默认转后台，其它平台默认退出；任何平台都可显式设置）
         close_bg = tk.StringVar(
@@ -2610,7 +2637,7 @@ class HarnessGUI:
                 eng_menu.grab_release()
 
         eng_btn = self._btn(tts_card, _labels_disp[_i0], _popup_eng, parent_bg=CARD,
-                            radius=8, padx=10, pady=4, font=("PingFang SC", 10))
+                            radius=8, padx=10, pady=4, font=(UI_FONT, 10))
         eng_btn.grid(row=_r, column=1, sticky="w",
                      padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
                      pady=_px(M["field_y"], 1))
@@ -2661,7 +2688,7 @@ class HarnessGUI:
 
         sp_btn = self._btn(speech_frame, str(sp_engine.get() or "cosyvoice") + "  ▾",
                            _popup_sp, parent_bg=CARD, radius=8, padx=10, pady=4,
-                           font=("PingFang SC", 10))
+                           font=(UI_FONT, 10))
         sp_btn.grid(row=_sr, column=1, sticky="w",
                     padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
                     pady=_px(M["field_y"], 1))
@@ -2675,7 +2702,7 @@ class HarnessGUI:
             self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
         fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL")
         fullVS(tk.Label(speech_frame, text=t("tts.model_hint"), bg=CARD, fg=MUTED,
-                        font=("PingFang SC", 9), wraplength=880, justify="left"),
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
         fldVS(t("field.tts_ref"), "TTS_REF_AUDIO")
         fldVS(t("field.tts_ref_text"), "TTS_REF_TEXT")
@@ -2688,7 +2715,7 @@ class HarnessGUI:
         fldVO(t("field.tts_model"), "TTS_MODEL")
         fldVO(t("field.tts_voice"), "TTS_VOICE")
         fullVO(tk.Label(openai_frame, text=t("tts.openai_hint"), bg=CARD, fg=MUTED,
-                        font=("PingFang SC", 9), wraplength=880, justify="left"),
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
         fldVO(t("field.tts_key"), "TTS_API_KEY", secret=True)
 
@@ -2783,7 +2810,7 @@ class HarnessGUI:
                         text=t("perm.auto_readonly"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
         fullB(tk.Label(lower_perm, text=t("perm.auto_readonly_hint"), bg=CARD,
-                       fg=MUTED, font=("PingFang SC", 9), justify="left",
+                       fg=MUTED, font=(UI_FONT, 9), justify="left",
                        wraplength=900), pady="hint_y")
         # 拦截关键词单独一行
         kw_row = tk.Frame(lower_perm, bg=CARD)
@@ -2800,10 +2827,10 @@ class HarnessGUI:
         kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
         self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
         fullB(tk.Label(lower_perm, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
-                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
         fullB(tk.Label(lower_perm, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
-                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="warn_y")
 
         # ---- 上下文子页：压缩 + 历史回查（发送侧折叠；记录永不改动）----
@@ -2830,7 +2857,7 @@ class HarnessGUI:
         fldC(t("field.ctx_target"), "HARNESS_CTX_TARGET")
         fldC(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
         fullC(tk.Label(lower_ctx, text=t("perm.context_hint"), bg=CARD, fg=MUTED,
-                       font=("PingFang SC", 9), wraplength=900, justify="left"),
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
 
         # ---- 自适应缩放：唯一输入是内容区可用高度，唯一输出是 scale ----
@@ -2853,15 +2880,15 @@ class HarnessGUI:
             _style.configure("Settings.TEntry",
                              padding=(_px(M["entry_pad"][0], f),
                                       _px(M["entry_pad"][1], f)),
-                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+                             font=(UI_FONT, max(9, round(M["font_field"] * f))))
             _style.configure("Settings.TCheckbutton",
-                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+                             font=(UI_FONT, max(9, round(M["font_field"] * f))))
             # 字段/小节字号随 scale 只改 Settings.* 专用样式；
             # 全局面板（确认条 / 决策卡 / 任务卡）的 Field.TLabel 保持原字号。
             _style.configure("Settings.Field.TLabel",
-                             font=("PingFang SC", max(9, round(M["font_field"] * f))))
+                             font=(UI_FONT, max(9, round(M["font_field"] * f))))
             _style.configure("Settings.Section.TLabel",
-                             font=("PingFang SC", max(9, round(M["font_section"] * f)), "bold"))
+                             font=(UI_FONT, max(9, round(M["font_section"] * f)), "bold"))
 
         _apply_scale(1.0)
         tab.update_idletasks()
@@ -2893,7 +2920,7 @@ class HarnessGUI:
         save_bar.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
         self._btn(save_bar, t("save.apply"), self._save_settings, kind="accent",
                   parent_bg=BG, radius=11, padx=20, pady=9,
-                  font=("PingFang SC", 11, "bold")).pack(side="right")
+                  font=(UI_FONT, 11, "bold")).pack(side="right")
 
     # ---------------- 后端控制台（设置 → 后端） ----------------
     def _build_backend_page(self, page: tk.Frame):
@@ -2949,7 +2976,7 @@ class HarnessGUI:
         head = tk.Frame(card, bg=CARD)
         head.pack(fill="x", padx=18, pady=(14, 4))
         tk.Label(head, text=t("backend.title"), bg=CARD, fg=HEADING_FG,
-                 font=("PingFang SC", 13, "bold")).pack(side="left")
+                 font=(UI_FONT, 13, "bold")).pack(side="left")
         self._btn(head, t("backend.refresh"), lambda: self._refresh_backends(),
                   parent_bg=CARD, radius=9, padx=12).pack(side="right")
         self._backend_list = tk.Frame(card, bg=CARD)
@@ -2973,7 +3000,7 @@ class HarnessGUI:
             ttk.Checkbutton(row, style="Settings.TCheckbutton", text=label,
                             variable=var, onvalue="1",
                             offvalue="0").pack(side="left")
-            tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=("PingFang SC", 9),
+            tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=(UI_FONT, 9),
                      anchor="w", justify="left",
                      wraplength=680).pack(side="left", padx=(10, 0))
         self._bind_backend_wheel(head)
@@ -3068,14 +3095,14 @@ class HarnessGUI:
         top = tk.Frame(win, bg=CARD)
         top.pack(fill="x", padx=14, pady=10)
         tk.Label(top, text=t("backend.dialog.title", name=name), bg=CARD,
-                 fg=HEADING_FG, font=("PingFang SC", 12, "bold")).pack(side="left")
+                 fg=HEADING_FG, font=(UI_FONT, 12, "bold")).pack(side="left")
         self._btn(top, t("close"), win.destroy, parent_bg=CARD,
                   radius=8, padx=12).pack(side="right")
         tk.Label(win, text=t("backend.dialog.copy_hint"), bg=CARD, fg=MUTED,
-                 font=("PingFang SC", 9), anchor="w").pack(fill="x", padx=14)
+                 font=(UI_FONT, 9), anchor="w").pack(fill="x", padx=14)
         if name == "tts":
             tk.Label(win, text=t("tts.catalog_hint"), bg=CARD, fg=MUTED,
-                     font=("PingFang SC", 9), anchor="w", justify="left",
+                     font=(UI_FONT, 9), anchor="w", justify="left",
                      wraplength=700).pack(fill="x", padx=14)
         wrap = tk.Frame(win, bg=CARD)
         wrap.pack(fill="both", expand=True, padx=14, pady=(6, 12))
@@ -3206,7 +3233,7 @@ class HarnessGUI:
         title = tk.Frame(head, bg=CARD)
         title.pack(side="left", anchor="w")
         tk.Label(title, text=name, bg=CARD, fg=TEXT,
-                 font=("PingFang SC", 12, "bold")).pack(side="left")
+                 font=(UI_FONT, 12, "bold")).pack(side="left")
         mode = str(info.get("mode") or "process")
         if err:
             state, fg = t("backend.status.unknown"), MUTED
@@ -3219,14 +3246,14 @@ class HarnessGUI:
         else:
             state, fg = "● " + t("backend.status.stopped"), MUTED
         tk.Label(title, text=state, bg=CARD, fg=fg,
-                 font=("PingFang SC", 10, "bold")).pack(side="left", padx=(10, 0))
+                 font=(UI_FONT, 10, "bold")).pack(side="left", padx=(10, 0))
 
         roles = {"comfyui": t("backend.role.comfyui"),
                  "llm": t("backend.role.llm"),
                  "tts": t("backend.role.tts")}
         if roles.get(name):
             tk.Label(card, text=roles[name], bg=CARD, fg=MUTED,
-                     font=("PingFang SC", 9)).pack(anchor="w", pady=(1, 0))
+                     font=(UI_FONT, 9)).pack(anchor="w", pady=(1, 0))
 
         bits = []
         if running and (info.get("queue_running") or info.get("queue_pending")):
@@ -3243,7 +3270,7 @@ class HarnessGUI:
             bits.append(f"pid {info['pid']}")
         if bits:
             tk.Label(card, text=" · ".join(bits), bg=CARD, fg=MUTED,
-                     font=("PingFang SC", 9)).pack(anchor="w", pady=(1, 0))
+                     font=(UI_FONT, 9)).pack(anchor="w", pady=(1, 0))
 
         groups = info.get("model_groups") or {}
         names = info.get("models") or []
@@ -3278,7 +3305,7 @@ class HarnessGUI:
             line = tk.Frame(card, bg=CARD)
             line.pack(fill="x", pady=(4, 0))
             tk.Label(line, text=summary, bg=CARD, fg=MUTED,
-                     font=("PingFang SC", 9), anchor="w").pack(side="left")
+                     font=(UI_FONT, 9), anchor="w").pack(side="left")
             show_btn = bool(groups or names)
             if name == "tts":
                 show_btn = True     # 未启用时也要能看到「有什么可选」
@@ -3308,7 +3335,7 @@ class HarnessGUI:
             if not items:
                 tk.Label(self._backend_rows_frame,
                          text=t("backend.status.unknown"), bg=CARD, fg=MUTED,
-                         font=("PingFang SC", 9)).pack(anchor="w")
+                         font=(UI_FONT, 9)).pack(anchor="w")
                 return
             for info in items:
                 card = self._build_backend_card(info)
@@ -3402,10 +3429,10 @@ class HarnessGUI:
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
         tk.Label(bar, text=t("logs.title"), bg=CARD, fg=HEADING_FG,
-                 font=("PingFang SC", 15, "bold")).pack(side="left", padx=14, pady=10)
+                 font=(UI_FONT, 15, "bold")).pack(side="left", padx=14, pady=10)
         self.chain_lbl = RoundWidget(bar, "", fill=OK_BG, fg=CYAN_DARK,
                                      parent_bg=CARD, radius=12, padx=12, pady=7,
-                                     font=("PingFang SC", 9, "bold"))
+                                     font=(UI_FONT, 9, "bold"))
         self.chain_lbl.pack(side="left", padx=10)
         self._btn(bar, t("refresh"), self._render_audit, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=(4, 12), pady=8)
@@ -3416,7 +3443,7 @@ class HarnessGUI:
         filt = tk.Frame(tab, bg=CARD)
         filt.pack(side="top", fill="x", padx=14)
         tk.Label(filt, text=t("filter"), bg=CARD, fg=MUTED,
-                 font=("PingFang SC", 9)).pack(side="left", padx=(0, 8))
+                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
         self.log_filter = "all"
         self.log_filter_btns: dict[str, RoundWidget] = {}
         for key in ("all", *LOG_CATEGORY_COLORS):
@@ -3424,14 +3451,14 @@ class HarnessGUI:
             self.log_filter_btns[key] = self._btn(
                 filt, name, lambda k=key: self._set_log_filter(k),
                 parent_bg=CARD, radius=9, padx=11, pady=5,
-                font=("PingFang SC", 9), width=54)
+                font=(UI_FONT, 9), width=54)
             self.log_filter_btns[key].pack(side="left", padx=2, pady=(0, 6))
         self._set_log_filter("all", render=False)
 
         card = tk.Frame(tab, bg=CARD)
         card.pack(fill="both", expand=True, padx=14, pady=(2, 6))
         self.audit_view = scrolledtext.ScrolledText(
-            card, wrap="word", font=("PingFang SC", 11), bg=CARD, fg=TEXT,
+            card, wrap="word", font=(UI_FONT, 11), bg=CARD, fg=TEXT,
             relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3,
             takefocus=0)
         self.audit_view.pack(fill="both", expand=True)
@@ -3444,7 +3471,7 @@ class HarnessGUI:
         for key, (fg, bg) in LOG_CATEGORY_COLORS.items():
             self.audit_view.tag_configure(
                 f"badge_{key}", foreground=fg, background=bg,
-                font=("PingFang SC", 9, "bold"), borderwidth=0,
+                font=(UI_FONT, 9, "bold"), borderwidth=0,
                 lmargin1=14, lmargin2=14, rmargin=10)
         self.audit_view.tag_configure("log_time", foreground=MUTED,
                                       font=("Menlo", 9))
@@ -3588,7 +3615,7 @@ class HarnessGUI:
             label = t(key)
             try:
                 width = max(300, self.chat.winfo_width() - 8)
-                f = tkfont.Font(font=("PingFang SC", 10, "bold"))
+                f = tkfont.Font(font=(UI_FONT, 10, "bold"))
                 dash_w = max(1, f.measure("—"))
                 label_w = f.measure(label)
                 n = max(2, int((width - label_w - 16) / (2 * dash_w)))
@@ -4196,7 +4223,7 @@ class HarnessGUI:
             self.chat.insert("end", f"↑ 加载更早（还有 {start} 条）\n",
                              ("loadearlier", "bubble_sys", "msg_gap"))
             self.chat.tag_configure("loadearlier", foreground=CYAN_DARK,
-                                    font=("PingFang SC", 11, "bold"))
+                                    font=(UI_FONT, 11, "bold"))
             self.chat.tag_bind("loadearlier", "<Button-1>",
                                lambda e: self._load_earlier())
             self.chat.tag_bind("loadearlier", "<Enter>",
@@ -4375,7 +4402,7 @@ class HarnessGUI:
                              f"▦ 表格（{len(rows)} 行 × {ncols} 列，点击展开）\n",
                              (tag, "bubble_sys", "md_tool"))
             self.chat.tag_configure(tag, foreground=MUTED,
-                                    font=("PingFang SC", 10, "bold"))
+                                    font=(UI_FONT, 10, "bold"))
             self.chat.tag_bind(tag, "<Button-1>",
                                lambda e, tg=tag, rs=rows:
                                self._expand_lazy_table(tg, rs))
@@ -4394,7 +4421,7 @@ class HarnessGUI:
                     frame, text=_table_cell_text(cell) or " ",
                     bg=(TAB_BG if header else CHAT_BG),
                     fg=(HEADING_FG if header else TEXT),
-                    font=("PingFang SC", 10, "bold" if header else "normal"),
+                    font=(UI_FONT, 10, "bold" if header else "normal"),
                     anchor="w", justify="left", padx=10, pady=5,
                     wraplength=wrap)
                 lbl.grid(row=r, column=c, sticky="nsew",
@@ -4680,7 +4707,7 @@ class HarnessGUI:
         row_h, foot = 26, 34
         visible = min(len(items), 12)
         # 卡片宽度按最长指令自适应，文字左对齐 → 消除右对齐造成的大片空白
-        fnt = tkfont.Font(family="PingFang SC", size=11)
+        fnt = tkfont.Font(family=UI_FONT, size=11)
         max_w = max((fnt.measure(s) for _, s in items[:visible]), default=80)
         bw = min(max(max_w + 40, 120), 260)
         bh = foot + visible * row_h + 10
@@ -4738,14 +4765,14 @@ class HarnessGUI:
             y = 4 + row * row_h
             card.create_text(14, y + row_h / 2, text=items[idx][1],
                              fill=SIDE_TEXT if 'SIDE_TEXT' in globals() else TEXT,
-                             font=("PingFang SC", 11), anchor="w",
+                             font=(UI_FONT, 11), anchor="w",
                              tags=(f"navrow_{row}",))
             if row < visible - 1 and idx + 1 < len(items):
                 card.create_line(12, y + row_h - 1, w - 12, y + row_h - 1, fill=MUTED)
         # 底部标题栏
         card.create_line(12, h - foot, w - 12, h - foot, fill=MUTED)
         card.create_text(w - 12, h - foot / 2, text=t("nav.title"),
-                         fill=MUTED, font=("PingFang SC", 9), anchor="e")
+                         fill=MUTED, font=(UI_FONT, 9), anchor="e")
         try:
             top, bottom = self.chat.yview()
             frac = (top + bottom) / 2
@@ -4836,7 +4863,7 @@ class HarnessGUI:
                 self.chat.insert("end", "\n")
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
                                         background=CHIP_BG,
-                                        font=("PingFang SC", 10, "bold"))
+                                        font=(UI_FONT, 10, "bold"))
                 if is_video:
                     self.chat.tag_bind(tag, "<Button-1>",
                                        lambda e, path=p: _open_path(path))
@@ -4852,7 +4879,7 @@ class HarnessGUI:
                 self.chat.insert("end", "  " + t("video.chip", name=p.name) + "  ", tag)
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
                                         background=CHIP_BG,
-                                        font=("PingFang SC", 10, "bold"))
+                                        font=(UI_FONT, 10, "bold"))
             else:
                 photo = self._thumb(p)
                 if photo is None:
@@ -4919,7 +4946,7 @@ class HarnessGUI:
             tag = f"ttslink_{self._chat_seq}"
             self.chat.insert("end", "  " + t("tts.link") + "\n", (tag,))
             self.chat.tag_configure(tag, foreground=CYAN_DARK,
-                                    font=("PingFang SC", 9, "bold"))
+                                    font=(UI_FONT, 9, "bold"))
             self.chat.tag_bind(tag, "<Button-1>",
                                lambda e, s=str(text): self._speak_async(s))
         # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
@@ -5804,10 +5831,10 @@ class HarnessGUI:
         win.geometry("940x640")
         win.transient(self.root)
         tk.Label(win, text=t("mcp.warn"), anchor="w", justify="left", wraplength=900,
-                 fg=WARN_FG, font=("PingFang SC", 10)).pack(fill="x", padx=16, pady=(14, 6))
+                 fg=WARN_FG, font=(UI_FONT, 10)).pack(fill="x", padx=16, pady=(14, 6))
         import mcp_manager as _mm
         tk.Label(win, text=t("mcp.path_hint", p=str(_mm.config_path())), anchor="w",
-                 fg=MUTED, font=("PingFang SC", 9)).pack(fill="x", padx=16, pady=(0, 8))
+                 fg=MUTED, font=(UI_FONT, 9)).pack(fill="x", padx=16, pady=(0, 8))
         wrap = tk.Frame(win, bg=BG)
         wrap.pack(fill="both", expand=True, padx=16, pady=4)
         canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
@@ -5843,11 +5870,11 @@ class HarnessGUI:
             if not live:
                 tk.Label(body, text=t("mcp.off"), bg=BG, fg=MUTED, anchor="w",
                          justify="left", wraplength=880,
-                         font=("PingFang SC", 10)).pack(fill="x", pady=(0, 8))
+                         font=(UI_FONT, 10)).pack(fill="x", pady=(0, 8))
             states = mgr.status_all()
             if not states:
                 tk.Label(body, text=t("mcp.none"), bg=BG, fg=MUTED, anchor="w",
-                         wraplength=880, font=("PingFang SC", 10)).pack(fill="x")
+                         wraplength=880, font=(UI_FONT, 10)).pack(fill="x")
                 return
             for st in states:
                 name = st["name"]
@@ -5867,20 +5894,20 @@ class HarnessGUI:
                                 command=_toggle).pack(side="left")
                 st_txt = t(f"mcp.st.{st.get('state', 'stopped')}")
                 tk.Label(head, text=f"{name}   [{st_txt}]", bg=CARD, fg=HEADING_FG,
-                         font=("PingFang SC", 11, "bold")).pack(side="left", padx=(10, 0))
+                         font=(UI_FONT, 11, "bold")).pack(side="left", padx=(10, 0))
                 tk.Label(card, text=st.get("command_line", ""), bg=CARD, fg=MUTED,
                          anchor="w", wraplength=860, justify="left",
-                         font=("PingFang SC", 9)).pack(fill="x", pady=(2, 0))
+                         font=(UI_FONT, 9)).pack(fill="x", pady=(2, 0))
                 tk.Label(card, text=t("mcp.info", pid=st.get("pid") or "-",
                                       uptime=st.get("uptime", 0),
                                       calls=st.get("calls", 0),
                                       tools=len(st.get("tool_defs") or [])),
                          bg=CARD, fg=MUTED, anchor="w",
-                         font=("PingFang SC", 9)).pack(fill="x")
+                         font=(UI_FONT, 9)).pack(fill="x")
                 if st.get("last_error"):
                     tk.Label(card, text=str(st["last_error"])[:300], bg=CARD, fg=WARN_FG,
                              anchor="w", wraplength=860, justify="left",
-                             font=("PingFang SC", 9)).pack(fill="x", pady=(2, 0))
+                             font=(UI_FONT, 9)).pack(fill="x", pady=(2, 0))
                 btns = tk.Frame(card, bg=CARD)
                 btns.pack(anchor="w", pady=(6, 0))
                 if live:
@@ -5899,12 +5926,12 @@ class HarnessGUI:
                               parent_bg=CARD, radius=8, padx=10,
                               pady=4).pack(side="left")
                 tk.Label(card, text=t("mcp.tools"), bg=CARD, fg=MUTED, anchor="w",
-                         font=("PingFang SC", 9)).pack(fill="x", pady=(8, 2))
+                         font=(UI_FONT, 9)).pack(fill="x", pady=(8, 2))
                 tdefs = st.get("tool_defs") or []
                 allowed = st.get("allowed_tools") or {}
                 if not tdefs:
                     tk.Label(card, text=t("mcp.notools"), bg=CARD, fg=MUTED, anchor="w",
-                             font=("PingFang SC", 9)).pack(fill="x")
+                             font=(UI_FONT, 9)).pack(fill="x")
                 for td in tdefs:
                     tname = str(td.get("name"))
                     v = tk.BooleanVar(value=bool(allowed.get(tname)))
@@ -5922,10 +5949,10 @@ class HarnessGUI:
                     d = (td.get("description") or "").replace("\n", " ")[:110]
                     if d:
                         tk.Label(row, text=d, bg=CARD, fg=MUTED, anchor="w",
-                                 font=("PingFang SC", 9)).pack(side="left", padx=(8, 0))
+                                 font=(UI_FONT, 9)).pack(side="left", padx=(8, 0))
                 ticked = sum(1 for td in tdefs if allowed.get(str(td.get("name"))))
                 tk.Label(card, text=t("mcp.count", n=ticked), bg=CARD, fg=MUTED,
-                         anchor="w", font=("PingFang SC", 9)).pack(fill="x", pady=(4, 0))
+                         anchor="w", font=(UI_FONT, 9)).pack(fill="x", pady=(4, 0))
 
         render()
         self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")

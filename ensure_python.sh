@@ -3,7 +3,7 @@
 # 两种用法都支持：
 #   1) 被启动器 source：ROOT="/path/to/pkg"; source "$ROOT/ensure_python.sh" → 结果在 $PY_BOOT
 #   2) 直接执行自检：   ./ensure_python.sh [包目录] → 打印探测到的解释器路径
-# 结果：$PY_BOOT 是可用的 Python 3.13.15（找不到时才退而用其它 3.11+）
+# 结果：$PY_BOOT 是可用的 Python 3.13.15（找不到时才退而用其它 3.12+）
 # 说明：Finder 双击 .app 时 PATH 只有 /usr/bin，看不到 Homebrew / python.org，
 #       所以除 PATH 外还主动扫描常见全局安装路径。
 
@@ -23,15 +23,15 @@ _version_ge() {  # $1=解释器路径 $2=最小编码；合格则回 0
     v="$("$1" -c 'import sys;print(sys.version_info[0]*10+sys.version_info[1])' 2>/dev/null || echo 0)"
     [ "$v" -ge "$2" ] 2>/dev/null
 }
-_accept() { _version_ge "$1" 41; }   # 3.11+
+_accept() { _version_ge "$1" 42; }   # 3.12+
 
 # 0) 本文件夹已有可用的 .venv（最快，也避免重复下载）
 VPY="$ROOT/.venv/bin/python"
 if [ -x "$VPY" ] && _accept "$VPY"; then PY_BOOT="$VPY"; fi
 
-# 1) PATH 里的解释器（优先 3.13，其次任意 3.11+）
+# 1) PATH 里的解释器（优先 3.13，其次任意 3.12+）
 if [ -z "$PY_BOOT" ]; then
-    for c in python3.13 python3.12 python3.11 python3 python; do
+    for c in python3.13 python3.12 python3 python; do
         if command -v "$c" >/dev/null 2>&1; then
             exe="$(command -v "$c")"
             if _accept "$exe"; then PY_BOOT="$exe"; break; fi
@@ -53,7 +53,7 @@ if [ -z "$PY_BOOT" ]; then
         "$HOME/miniconda3/bin/python3"
         "$HOME/anaconda3/bin/python3"
     )
-    # 两轮：先严格找 3.13.15，再接受任意 3.11+
+    # 两轮：先严格找 3.13.15，再接受任意 3.12+
     for want in 31315 0; do
         for exe in "${GLOBAL_CANDIDATES[@]}"; do
             [ -x "$exe" ] || continue

@@ -19,6 +19,12 @@ ASSETS = app_paths.resource("assets")
 NAVY = "#122A47"
 CYAN = "#48D6C8"
 BG = "#F3F7FB"
+if sys.platform == "darwin":
+    UI_FONT = "PingFang SC"
+elif sys.platform == "win32":
+    UI_FONT = "Microsoft YaHei"
+else:
+    UI_FONT = "Noto Sans CJK SC"
 
 
 def main() -> None:
@@ -45,15 +51,15 @@ def main() -> None:
     frame.pack(fill="both", expand=True)
     tk.Label(frame, image=logo, bg="white").pack(pady=(26, 10))
     tk.Label(frame, text="Local Harness", bg="white", fg=NAVY,
-             font=("PingFang SC", 20, "bold")).pack()
+             font=(UI_FONT, 20, "bold")).pack()
     tk.Label(frame, text=t("splash.starting"), bg="white", fg="#6B7C8F",
-             font=("PingFang SC", 11)).pack(pady=(6, 0))
+             font=(UI_FONT, 11)).pack(pady=(6, 0))
     bar = tk.Frame(frame, bg="#E7EEF6", height=4)
     bar.pack(fill="x", padx=60, pady=(22, 0))
     fill = tk.Frame(bar, bg=CYAN, height=4, width=140)
     fill.pack(side="left")
     tk.Label(frame, text=t("sidebar.footer"), bg="white", fg="#9FB3C8",
-             font=("PingFang SC", 9)).pack(side="bottom", pady=12)
+             font=(UI_FONT, 9)).pack(side="bottom", pady=12)
 
     # 先画出启动画面，再加载重型依赖
     root.update()

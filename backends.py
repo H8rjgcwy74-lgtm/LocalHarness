@@ -577,11 +577,24 @@ def status_all(vals: dict, ws: Path) -> list[dict]:
 
 # ---------------------------------------------------------------- models
 def _dir_sig(d: str):
+    """目录签名：不只信目录自身 mtime（overlayfs/ext4 等粗粒度时间戳同一 tick 内
+    新增文件时 mtime 可能不变），还聚合条目名/大小/mtime，保证增删模型立即可见。"""
     try:
-        st = Path(d).stat()
-        return (d, st.st_mtime_ns)
+        p = Path(d)
+        st = p.stat()
+        entries = []
+        try:
+            for c in sorted(p.iterdir(), key=lambda x: x.name):
+                try:
+                    cs = c.stat()
+                    entries.append((c.name, cs.st_size, cs.st_mtime_ns))
+                except Exception:
+                    entries.append((c.name, -1, -1))
+        except Exception as e:
+            error_log.swallow("backends._dir_sig", e)
+        return (d, st.st_mtime_ns, tuple(entries))
     except Exception:
-        return (d, 0)
+        return (d, 0, ())
 
 
 def models(b: Backend) -> list[str]:
