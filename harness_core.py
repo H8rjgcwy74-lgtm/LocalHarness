@@ -2654,6 +2654,12 @@ def build_tools(ws: Path, bridge: CloudBridge,
                         and ("operation not permitted" in err_l
                              or "permission denied" in err_l)):
                     emit(f"[sandbox_blocked] tool={kind}\n")
+                    if audit is not None:
+                        try:
+                            audit.log("sandbox.blocked", actor="agent",
+                                      data={"tool": kind, **digest(command)})
+                        except Exception as e:
+                            error_log.swallow("harness_core.build_tools._run_shell", e)
                 emit(f"[{kind}] rc={r.returncode} sandbox={st.effective} cmd={command[:120]}\n")
                 if audit is not None:
                     try:
@@ -2713,6 +2719,12 @@ def build_tools(ws: Path, bridge: CloudBridge,
                         and ("operation not permitted" in err_l
                              or "permission denied" in err_l)):
                     emit("[sandbox_blocked] tool=python\n")
+                    if audit is not None:
+                        try:
+                            audit.log("sandbox.blocked", actor="agent",
+                                      data={"tool": "python", **digest(code)})
+                        except Exception as e:
+                            error_log.swallow("harness_core.build_tools.run_python", e)
                 emit(f"[run_python] rc={r.returncode} sandbox={st.effective} code={code[:120]}\n")
                 if audit is not None:
                     try:
@@ -4134,6 +4146,12 @@ class Agent:
             if emit:
                 try:
                     emit("[sandbox_blocked] tool=spawn_job\n")
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._run_exec", e)
+            if self.audit is not None:
+                try:
+                    self.audit.log("sandbox.blocked", actor="agent",
+                                   data={"tool": "spawn_job", **digest(command)})
                 except Exception as e:
                     error_log.swallow("harness_core.Agent._run_exec", e)
         # 审计 exec 事件（带 digest，不记原始命令全文）
