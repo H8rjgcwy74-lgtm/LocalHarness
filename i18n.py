@@ -463,6 +463,7 @@ TEXT: dict[str, dict[str, str]] = {
     "perm.deny_dirs_hint": {"zh": "这些文件夹对 agent 完全不可访问（文件工具、shell、Python 都会拒绝）；可选择是否包含子文件夹。保存设置后生效。",
                             "en": "The agent cannot access these folders at all (file tools, shell and Python are all denied); choose whether to include subfolders. Changes apply after saving."},
     "deny.title": {"zh": "禁止 agent 访问的文件夹", "en": "Folders blocked from the agent"},
+    "deny.manage": {"zh": "管理", "en": "Manage"},
     "deny.add": {"zh": "添加文件夹…", "en": "Add folder…"},
     "deny.recursive": {"zh": "包含子文件夹", "en": "Include subfolders"},
     "deny.remove": {"zh": "移除", "en": "Remove"},

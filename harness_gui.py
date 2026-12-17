@@ -3075,7 +3075,7 @@ class HarnessGUI:
         rB[0] += 1
         ttk.Label(deny_row, text=t("perm.deny_dirs"),
                   style="Settings.Field.TLabel").pack(side="left")
-        self._btn(deny_row, "…", self._open_deny_dirs, parent_bg=CARD,
+        self._btn(deny_row, t("deny.manage"), self._open_deny_dirs, parent_bg=CARD,
                   radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
         fullB(tk.Label(lower_perm, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
