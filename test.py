@@ -230,6 +230,27 @@ class SandboxTests(Base):
             config_store.read_values = old
 
 
+    def test_run_cmd_scrubs_env_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("run_cmd is Windows-only")
+        import config_store
+        old = config_store.read_values
+        config_store.read_values = lambda *a, **k: dict(self.VALS)
+        os.environ["OPENAI_API_KEY"] = "sk-must-not-leak"
+        try:
+            tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+                                   confirm_fn=lambda kind, detail: True)
+            run_cmd = next(t for t in tools if getattr(t, "name", "") == "run_cmd")
+            ok = run_cmd.invoke({"command": "echo CMD_OK"})
+            self.assertTrue(ok.get("ok"), ok)
+            self.assertIn("CMD_OK", ok.get("output", ""))
+            r = run_cmd.invoke({"command": "echo %OPENAI_API_KEY%"})
+            self.assertNotIn("sk-must-not-leak", r.get("output", ""))
+        finally:
+            config_store.read_values = old
+            os.environ.pop("OPENAI_API_KEY", None)
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()
