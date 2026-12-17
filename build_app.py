@@ -299,16 +299,18 @@ def main():
     inner_py = list(app.rglob("libpython*"))
     print(f"   内含 Python 运行时: {'是' if inner_py else '否'}")
 
+    installed: Path | None = None
     if "--install" in sys.argv:
-        dst, backup = install_app(app)
-        print(f"   已安装到 {dst}")
+        installed, backup = install_app(app)
+        print(f"   已安装到 {installed}")
         if backup:
             print(f"   旧版本已备份为 {backup}")
 
-    print(f"\n双击 {app} 即可，无需 .venv / 无需系统 Python。")
+    target = installed or app
+    print(f"\n双击 {target} 即可，无需 .venv / 无需系统 Python。")
     print("数据写在 ~/Library/Application Support/Local Harness/。")
     # 把最终 app 路径写到文件，便于脚本读取
-    (DIST / "latest_app_path.txt").write_text(str(app), encoding="utf-8")
+    (DIST / "latest_app_path.txt").write_text(str(target), encoding="utf-8")
     return 0
 
 
