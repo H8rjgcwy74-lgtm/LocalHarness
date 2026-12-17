@@ -214,6 +214,22 @@ def set_full_access(on: bool):
     _FULL_ACCESS = bool(on)
 
 
+def deny_dir_hit(p: Path) -> str | None:
+    """用户自定义的禁止访问文件夹：返回命中的目录（真实路径），否则 None。"""
+    try:
+        rp = Path(p).expanduser().resolve()
+    except Exception:
+        return None
+    for entry in config_store.deny_dirs():
+        try:
+            root = Path(entry["path"]).expanduser().resolve()
+        except Exception:
+            continue
+        if rp == root or (entry.get("recursive", True) and root in rp.parents):
+            return str(root)
+    return None
+
+
 def safe_resolve(ws: Path, rel: str) -> Path:
     """默认：resolve 后必须在 workspace 内（防 ../ 与 symlink 逃逸）。
     全访问模式：允许账户权限内任意路径，但 audit/sessions/.env 硬禁区仍拒绝。"""
@@ -221,11 +237,17 @@ def safe_resolve(ws: Path, rel: str) -> Path:
         p = resolve_full(ws, rel)
         if is_forbidden(ws, p):
             raise PermissionError("forbidden path (audit/sessions/.env are off-limits)")
+        hit = deny_dir_hit(p)
+        if hit:
+            raise PermissionError(f"path is in a protected folder: {hit}")
         return p
     p = (ws / rel).resolve()
     root = ws.resolve()
     if p != root and root not in p.parents:
         raise PermissionError(f"path outside workspace: {rel}")
+    hit = deny_dir_hit(p)
+    if hit:
+        raise PermissionError(f"path is in a protected folder: {hit}")
     return p
 
 
@@ -291,6 +313,9 @@ def write_allowed(ws: Path, p: Path) -> tuple[bool, str]:
     但硬禁区（audit/sessions/.env）与程序源码永远拒绝。返回 (是否允许, 拒绝原因)。"""
     if is_forbidden(ws, p):
         return False, "forbidden path (audit/sessions/.env are off-limits)"
+    hit = deny_dir_hit(p)
+    if hit:
+        return False, f"protected folder (user-defined): {hit}"
     # 保护目录对 agent 永远只读，全访问模式也不例外：
     # 尤其 skills/ 一旦可写，agent 就能写 .trusted 把自己变成可信 skill → 自我提权。
     if is_protected(ws, p):
@@ -1406,6 +1431,42 @@ def build_tools(ws: Path, bridge: CloudBridge,
         return {"ok": False, "blocked": True, "source_blocked": True,
                 "error": (f"blocked: {target} is program source code — the agent may not "
                           "modify its own code (use read_file to inspect it)" )}
+
+    def _deny_path_hit(text: Any) -> str | None:
+        """exec 入参里的用户禁止文件夹：解析常见路径 token，命中就拦。"""
+        raw = str(text or "")
+        if not raw:
+            return None
+        for tok in re.findall(r"[^\s'\"`|&;<>(){}]+", raw):
+            t = tok.strip(",:;。，；")
+            if not t or "://" in t or t.startswith("-"):
+                continue
+            cands = []
+            try:
+                if t.startswith("~"):
+                    cands = [Path(t).expanduser()]
+                elif os.path.isabs(t):
+                    cands = [Path(t)]
+                else:
+                    cands = [ws / t, Path.home() / t]
+            except Exception:
+                continue
+            for cand in cands:
+                hit = deny_dir_hit(cand)
+                if hit:
+                    return hit
+        return None
+
+    def _deny_block(target: str, tool: str) -> dict:
+        emit(f"[protected_blocked] tool={tool} dir={target[:80]}\n")
+        if audit is not None:
+            try:
+                audit.log("protected.blocked", actor="agent",
+                          data={"tool": tool, "dir": target[:160]})
+            except Exception as e:
+                error_log.swallow("harness_core.build_tools._deny_block", e)
+        return {"ok": False, "blocked": True,
+                "error": f"blocked: {target} is in a user-protected folder"}
 
     def _kw_hit(text: Any) -> str | None:
         low = str(text).lower()
@@ -2621,6 +2682,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
             _src = _source_tamper_hit(command)
             if _src:
                 return _source_block(_src, kind)
+            _deny = _deny_path_hit(command)
+            if _deny:
+                return _deny_block(_deny, kind)
             auto_argv = None
             if kind == "bash" and _auto_readonly_on():
                 auto_argv = _safe_readonly_argv(command, ws)
@@ -2697,6 +2761,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
             _src = _source_tamper_hit(code)
             if _src:
                 return _source_block(_src, "run_python")
+            _deny = _deny_path_hit(code)
+            if _deny:
+                return _deny_block(_deny, "run_python")
             vals = config_store.read_values()
             env = exec_env(vals)
             wrapped, st, _serr = wrap_exec_argv(
@@ -2781,6 +2848,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     _src = _source_tamper_hit(command)
                     if _src:
                         return _source_block(_src, "spawn_job")
+                    _deny = _deny_path_hit(command)
+                    if _deny:
+                        return _deny_block(_deny, "spawn_job")
                     # 提交时确认一次（跟 run_bash 一致，无 GUI 时拒绝）
                     if not _ask_confirm(lang, command):
                         return {"ok": False, "cancelled": True,

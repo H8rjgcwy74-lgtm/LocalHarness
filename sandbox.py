@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import app_paths
+import config_store
 import error_log
 
 REQUESTED_MODES = ("off", "narrow")
@@ -90,6 +91,18 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
         db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"),
     ]
     write_deny = read_deny + [ws / "memory", ws / "skills", ws / "references"]
+
+    # 用户自定义的禁止访问文件夹：递归项交给内核沙箱遮蔽；
+    # 非递归项只能由文件工具与命令文本闸门处理。
+    try:
+        for entry in config_store.deny_dirs():
+            if not entry.get("recursive", True):
+                continue
+            p = Path(entry["path"]).expanduser()
+            read_deny.append(p)
+            write_deny.append(p)
+    except Exception as e:
+        error_log.swallow("sandbox.protected_paths", e)
 
     program_write_deny: list[Path] = []
     for root in _program_roots():

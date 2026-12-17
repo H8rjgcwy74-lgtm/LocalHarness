@@ -12,6 +12,7 @@ import error_log
 
 import os
 import sys
+import json
 import hashlib
 import logging
 from pathlib import Path
@@ -60,6 +61,9 @@ DEFAULTS = {
     "CLOSE_TO_BACKGROUND": "",
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
+    # 用户自定义的“禁止 agent 访问”文件夹：JSON 列表
+    # [{"path": "/abs/path", "recursive": true}]
+    "HARNESS_DENY_DIRS": "[]",
     # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径（macOS seatbelt / Linux bwrap）
     # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
     "HARNESS_EXEC_SANDBOX": "narrow",
@@ -127,6 +131,43 @@ def env_path(path: str | None = None) -> Path:
 def enabled(values: dict[str, str], key: str) -> bool:
     """开关配置：1/true/yes/on 视为开启（大小写不敏感）。"""
     return str(values.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+
+
+def deny_dirs(values: dict[str, str] | None = None) -> list[dict]:
+    """解析 HARNESS_DENY_DIRS；容错：支持字符串列表或 {path, recursive} 列表。"""
+    vals = values if values is not None else read_values()
+    raw = str(vals.get("HARNESS_DENY_DIRS", "[]") or "[]").strip()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple[str, bool]] = set()
+    for item in data:
+        if isinstance(item, str):
+            path, recursive = item, True
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            recursive = bool(item.get("recursive", True))
+        else:
+            continue
+        if not path:
+            continue
+        path = os.path.expanduser(path)
+        key = (path, recursive)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"path": path, "recursive": recursive})
+    return out
+
+
+def deny_dirs_json(entries: list[dict]) -> str:
+    return json.dumps(entries, ensure_ascii=False)
 
 
 def close_to_background(values: dict[str, str], platform: str | None = None) -> bool:

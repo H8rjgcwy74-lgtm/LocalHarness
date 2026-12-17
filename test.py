@@ -381,6 +381,86 @@ class FontTests(unittest.TestCase):
         self.assertTrue(fm.FONT_URLS)
 
 
+class DenyDirTests(Base):
+    """用户自定义禁止访问文件夹：配置解析、文件工具、exec 闸门、沙箱。"""
+
+    def test_config_parse(self):
+        import json
+        import config_store
+        raw = json.dumps([
+            {"path": "/tmp/a", "recursive": True},
+            "/tmp/b",
+            {"path": "/tmp/a", "recursive": True},
+            {"path": "", "recursive": True},
+        ])
+        got = config_store.deny_dirs({"HARNESS_DENY_DIRS": raw})
+        self.assertEqual(got, [{"path": "/tmp/a", "recursive": True},
+                               {"path": "/tmp/b", "recursive": True}])
+        self.assertEqual(config_store.deny_dirs({"HARNESS_DENY_DIRS": "not json"}), [])
+
+    def test_file_tools_respect_recursive_and_exact(self):
+        import config_store
+        secret = self.ws / "secret"
+        secret.mkdir()
+        (secret / "a.txt").write_text("x", encoding="utf-8")
+        old = config_store.deny_dirs
+        try:
+            config_store.deny_dirs = lambda values=None: [
+                {"path": str(secret), "recursive": True}]
+            with self.assertRaises(PermissionError):
+                hc.safe_resolve(self.ws, "secret/a.txt")
+            ok, why = hc.write_allowed(self.ws, secret / "a.txt")
+            self.assertFalse(ok)
+            self.assertIn("protected folder", why)
+            config_store.deny_dirs = lambda values=None: [
+                {"path": str(secret), "recursive": False}]
+            self.assertEqual(hc.safe_resolve(self.ws, "secret/a.txt"),
+                             (secret / "a.txt").resolve())
+            with self.assertRaises(PermissionError):
+                hc.safe_resolve(self.ws, "secret")
+        finally:
+            config_store.deny_dirs = old
+
+    def test_exec_gate_blocks_command_paths(self):
+        if os.name == "nt":
+            self.skipTest("run_bash is POSIX-only")
+        import config_store
+        secret = self.ws / "secret"
+        secret.mkdir()
+        (secret / "a.txt").write_text("x", encoding="utf-8")
+        old = config_store.deny_dirs
+        config_store.deny_dirs = lambda values=None: [
+            {"path": str(secret), "recursive": True}]
+        calls = []
+        try:
+            tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+                                   confirm_fn=lambda k, d: (calls.append(k), True)[1])
+            run_bash = next(t for t in tools if getattr(t, "name", "") == "run_bash")
+            r = run_bash.invoke({"command": f"cat {secret}/a.txt"})
+            self.assertTrue(r.get("blocked"), r)
+            self.assertEqual(calls, [])
+        finally:
+            config_store.deny_dirs = old
+
+    def test_sandbox_includes_recursive_only(self):
+        import config_store
+        import sandbox
+        secret = self.ws / "secret"
+        secret.mkdir()
+        old = config_store.deny_dirs
+        try:
+            config_store.deny_dirs = lambda values=None: [
+                {"path": str(secret), "recursive": True}]
+            paths = sandbox.protected_paths(self.ws)
+            self.assertIn(secret.resolve(), [p.resolve() for p in paths["read_deny"]])
+            config_store.deny_dirs = lambda values=None: [
+                {"path": str(secret), "recursive": False}]
+            paths = sandbox.protected_paths(self.ws)
+            self.assertNotIn(secret.resolve(), [p.resolve() for p in paths["read_deny"]])
+        finally:
+            config_store.deny_dirs = old
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()
