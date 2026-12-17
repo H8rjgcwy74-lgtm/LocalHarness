@@ -245,7 +245,7 @@ TEXT: dict[str, dict[str, str]] = {
                           "en": "The font file is installed but this process has not loaded it. Please restart Local Harness."},
     "font.fail": {"zh": "字体下载/安装失败：{err}", "en": "Font download/install failed: {err}"},
     "font.switch_need": {"zh": "切换中文需要先安装中文字体。", "en": "Install a Chinese font before switching to Chinese."},
-    "font.size": {"zh": "约 16 MB", "en": "~16 MB"},
+    "font.size": {"zh": "16 MB", "en": "16 MB"},
     "busy": {"zh": "agent 正在回复，请等结束后再操作。",
              "en": "The agent is replying; please wait until it finishes."},
 
