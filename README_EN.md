@@ -58,13 +58,15 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-1. **First launch is automatic**: Python 3.13.15 is detected or downloaded, dependencies and `.venv` are set up, tkinter is checked, and the 14 built-in skills are installed; internet access is needed once.
+On macOS, for a fully self-contained app that does not depend on this folder, double-click `build_app.command` (option A).
+
+1. **First launch is automatic**: Python 3.13.15, dependencies and `.venv` are prepared, tkinter is checked, and the 14 built-in skills are installed; internet access is needed once. See "What happens on first launch" for details.
 2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`; LM Studio, Ollama or any OpenAI-compatible server). Changes apply on save.
 3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
 
 > **Chinese font**: if no CJK font is found, the UI starts in English; use the "Font" button in the sidebar to download Noto Sans CJK SC (~16 MB, SIL OFL 1.1) into your user font directory. Restart to apply the Chinese UI.
 
-No local model yet? See "Settings". Prefer launching a real app? See "User Guide → Launch it like an application".
+No local model yet? See "Settings". Want a desktop icon and double-click launch? See "User Guide → Launch it like an application".
 
 <br />
 
@@ -86,13 +88,13 @@ Workspace, forbidden paths, the audit chain and permission switches are document
 
 # User Guide
 
-## 1. Launch details
+## 1. What happens on first launch
 
-Launch commands per OS are in "Quick start" above; this section covers what happens automatically on first launch:
+Launch entries per OS are in "Quick start" above. On first launch the app automatically:
 
-- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 14 system skills are installed. Internet access is needed only once; afterwards the app works offline.
-- **App shell is created on first launch**: double-clicking `start.command/.bat` or running `./start.sh` also generates the matching `Local Harness.app/.lnk/.desktop` (skipped if it already exists). After that you can launch the app directly by double-clicking it — no starter script needed.
-- **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
+- **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads the fixed version via the official `uv`, with no admin rights and no changes to system directories.
+- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 14 built-in skills. Internet access is needed only once; afterwards the app works offline.
+- **Shows a splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
 - `bootstrap.py --force` forces an environment rebuild.
 - CLI is optional: `.venv/bin/python harness_cli.py` (on Windows use `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
 
@@ -104,14 +106,16 @@ Two options — **A (self-contained app)** is recommended:
 
 The Python interpreter, all dependencies, code, and resources are bundled into a single `.app`. Double-clicking needs zero external pieces — no `.venv`, no system Python, no reading anything from the program folder. The app can therefore live anywhere (including privacy-protected locations such as the Desktop) and be dragged freely.
 
-**Build it yourself** (deps + PyInstaller must be installed first):
+**One-click build (recommended)**: double-click `build_app.command`. It prepares Python and dependencies, installs PyInstaller if needed, then installs the result to `~/Applications/Local Harness.app`. The first build needs internet access; keep the Terminal window open while it runs, and the app is not opened automatically.
+
+**Manual build** (optional):
 
 ```bash
-.venv/bin/pip install pyinstaller
-.venv/bin/python build_app.py
+.venv/bin/python build_app.py             # build dist/Local Harness.app only
+.venv/bin/python build_app.py --install   # also install to ~/Applications
 ```
 
-The result is `dist/Local Harness.app` (~250 MB, includes the Python runtime). `build_app.py --install` also copies it to `~/Applications`.
+Dependencies and PyInstaller are already installed by `bootstrap.py` from `requirements.txt`. `--install` always uses the fixed name; if `~/Applications/Local Harness.app` already exists, the old version is renamed to `Local Harness (backup time).app` before replacement.
 
 **Where data lives**: independent of the app's location, always in the user data directory (never lost, never scattered):
 
@@ -136,7 +140,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 | Windows | Double-click `make_app.bat` | `Local Harness.lnk` (pin to taskbar/Start) | `assets/logo.ico` |
 | Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo_linux.png` |
 
-- The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch, so after launching once via the starter you can just double-click the app.
+- The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch to create the shell; afterwards you can just double-click the app.
 - Adding `--install` attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
 - The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** (they contain machine-specific absolute paths).
 - The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more.

@@ -28,6 +28,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 import error_log
 import harness_core as hc
 import lh_db
+import build_app
 from audit_log import get_audit, read_events, verify_chain
 from session_store import SessionStore
 
@@ -1467,6 +1468,36 @@ class ConfigHelperTests(unittest.TestCase):
             {"CLOSE_TO_BACKGROUND": "off"}, "darwin"))
         self.assertIn("CLOSE_TO_BACKGROUND", cs.DEFAULTS)
         self.assertIn("HARNESS_CHILD_TIMEOUT", cs.DEFAULTS)
+
+
+class BuildAppTests(unittest.TestCase):
+    def test_install_uses_fixed_name_and_backs_up_previous(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            src = root / "dist" / "Local Harness 123456.app"
+            (src / "Contents").mkdir(parents=True)
+            (src / "Contents" / "marker").write_text("old", encoding="utf-8")
+            dest = root / "Applications"
+
+            dst, backup = build_app.install_app(src, dest)
+            self.assertEqual(dst, dest / "Local Harness.app")
+            self.assertIsNone(backup)
+            self.assertEqual(
+                (dst / "Contents" / "marker").read_text(encoding="utf-8"),
+                "old")
+
+            src2 = root / "dist" / "Local Harness 654321.app"
+            src2.mkdir()
+            (src2 / "marker").write_text("new", encoding="utf-8")
+            dst2, backup2 = build_app.install_app(src2, dest)
+            self.assertEqual(dst2, dst)
+            self.assertIsNotNone(backup2)
+            self.assertTrue(backup2.exists())
+            self.assertEqual(
+                (backup2 / "Contents" / "marker").read_text(encoding="utf-8"),
+                "old")
+            self.assertEqual(
+                (dst2 / "marker").read_text(encoding="utf-8"), "new")
 
 
 class SourceHygieneTests(unittest.TestCase):

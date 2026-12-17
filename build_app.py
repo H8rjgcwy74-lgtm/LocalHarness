@@ -14,8 +14,9 @@ build_app.py — 把 Local Harness 打包成【完全自包含】的 macOS .app
     ~/Library/Application Support/Local Harness/（可用 LOCAL_HARNESS_HOME 覆盖）
 
 用法：
+    macOS 双击 build_app.command       # 一键构建并安装（推荐）
     .venv/bin/python build_app.py            # 生成 dist/Local Harness.app
-    .venv/bin/python build_app.py --install  # 顺便拷到 ~/Applications
+    .venv/bin/python build_app.py --install  # 顺便装到 ~/Applications（旧版自动备份）
 
 前提：先在 .venv 装好 pyinstaller 和 requirements.txt 的全部依赖。
 """
@@ -25,6 +26,7 @@ import os
 import sys
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -216,13 +218,46 @@ def assemble_app(onedir: Path, app: Path):
         _os.utime(app, (_now, _now))
 
 
+def install_app(app: Path, dest_root: Path | None = None) -> tuple[Path, Path | None]:
+    """把构建产物装成固定的 ~/Applications/Local Harness.app。
+
+    已存在的旧版不静默跳过，也不直接删除：先改名为带时间戳的备份，再把
+    新版本复制到临时目录后整体改名，避免复制中断留下半个 app。
+    """
+    dest_dir = dest_root or (Path.home() / "Applications")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dst = dest_dir / (APP_NAME + ".app")
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup: Path | None = None
+    if dst.exists():
+        backup = dest_dir / f"{APP_NAME} (backup {stamp}).app"
+        n = 2
+        while backup.exists():
+            backup = dest_dir / f"{APP_NAME} (backup {stamp}-{n}).app"
+            n += 1
+        dst.rename(backup)
+
+    tmp = dest_dir / f".{APP_NAME}.installing-{stamp}.app"
+    if tmp.exists():
+        shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.copytree(app, tmp, symlinks=True)
+        tmp.rename(dst)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if backup and backup.exists() and not dst.exists():
+            backup.rename(dst)
+        raise
+    return dst, backup
+
+
 def main():
     check_env()
     print("== 打包自包含 Local Harness.app（PyInstaller onedir）==")
     print(f"入口: {ENTRY}")
 
     # 每次用一个全新的输出目录，避免 PyInstaller 删旧目录触发批量删除保护
-    import time
     tag = time.strftime("%H%M%S")
     out_dir = DIST / f"build-{tag}"
     work_dir = BUILD / f"build-{tag}"
@@ -265,10 +300,10 @@ def main():
     print(f"   内含 Python 运行时: {'是' if inner_py else '否'}")
 
     if "--install" in sys.argv:
-        dst = Path.home() / "Applications" / app.name
-        if not dst.exists():
-            shutil.copytree(app, dst)
-            print(f"   已安装到 {dst}")
+        dst, backup = install_app(app)
+        print(f"   已安装到 {dst}")
+        if backup:
+            print(f"   旧版本已备份为 {backup}")
 
     print(f"\n双击 {app} 即可，无需 .venv / 无需系统 Python。")
     print("数据写在 ~/Library/Application Support/Local Harness/。")

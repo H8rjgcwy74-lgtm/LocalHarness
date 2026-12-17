@@ -58,13 +58,15 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
-1. **首次启动全自动**：检测或下载 Python 3.13.15，按 `requirements.txt` 装依赖、建 `.venv`、自检 tkinter，并装好 14 个内置 skill；只需联网一次。
+macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，见方案 A。
+
+1. **首次启动全自动**：准备 Python 3.13.15、依赖和 `.venv`，自检 tkinter 并装好 14 个内置 skill；只需联网一次，细节见「首次启动会做什么」。
 2. **配模型**：设置页填本地端点（默认 `127.0.0.1:1235/v1`，LM Studio、Ollama 等任意 OpenAI 兼容服务均可），保存即生效。
 3. **开始使用**：新建会话，输入任务；产物在 `workspace/`，会话与审计在 `data/`。
 
 > **中文字体**：如果系统里检测不到中文字体，界面会先显示英文；点侧栏「字体」可按需下载 Noto Sans CJK SC（约 16 MB，SIL OFL 1.1）到用户字体目录，重启后中文界面生效。
 
-还没有本地模型？先看「设置」一节；想直接双击应用启动，看「使用指南 → 像应用程序一样启动」。
+还没有本地模型？先看「设置」一节；想要桌面图标和双击启动，看「使用指南 → 像应用程序一样启动」。
 
 <br />
 
@@ -86,13 +88,13 @@
 
 # 使用指南
 
-## 1. 启动细节
+## 1. 首次启动会做什么
 
-各平台的启动方式见上方「快速开始」，下面是首次启动后自动发生的事：
+各平台入口见上方「快速开始」。首次启动会自动：
 
-- **首次启动全自动**：自动检测 Python（优先全局已安装的 3.13.15，找不到时用官方 `uv` 下载固定版本 3.13.15，免管理员、不改动系统目录），再按 `requirements.txt` 安装依赖、创建 `.venv`、自检 tkinter，最后安装 14 个系统 skill。全程仅需联网一次，之后可离线使用。
-- **首次启动自动生成应用外壳**：双击 `start.command/.bat` 或运行 `./start.sh` 时会生成对应的 `Local Harness.app/.lnk/.desktop`（已存在则跳过）；之后直接双击应用即可启动，不必再用启动器。
-- **启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
+- **准备 Python**：优先使用已安装的 3.13.15；找不到时用官方 `uv` 下载固定版本，免管理员、不改动系统目录。
+- **准备依赖**：按 `requirements.txt` 创建 `.venv`、安装依赖、自检 tkinter，并安装 14 个内置 skill。全程仅需联网一次，之后可离线使用。
+- **显示启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈，启动状态即时可见。
 - `bootstrap.py --force` 可强制重建环境。
 - 命令行可选：`.venv/bin/python harness_cli.py`（Windows 用 `.venv\Scripts\python.exe harness_cli.py`），会话命令见 `:help`。
 
@@ -104,14 +106,16 @@
 
 把 Python 解释器、全部依赖、代码和资源**全部封进一个 `.app`**。双击时零外部依赖——不需要 `.venv`、不需要系统 Python、不读程序文件夹任何东西。这样 app 可以放在任意位置（包括受系统隐私保护的桌面），随便拖动都不影响。
 
-**自己构建**（需先装好依赖和 PyInstaller）：
+**一键构建（推荐）**：双击 `build_app.command`。脚本会自动准备 Python 和依赖、补装 PyInstaller，构建完成后安装到 `~/Applications/Local Harness.app`；首次需要联网，构建期间不要关闭终端窗口，也不会自动打开 app。
+
+**手动构建**（可选）：
 
 ```bash
-.venv/bin/pip install pyinstaller
-.venv/bin/python build_app.py
+.venv/bin/python build_app.py             # 只生成 dist/Local Harness.app
+.venv/bin/python build_app.py --install   # 同时安装到 ~/Applications
 ```
 
-产物在 `dist/Local Harness.app`（约 250 MB，含 Python 运行时）。`build_app.py --install` 会顺便装到 `~/Applications`。
+依赖和 PyInstaller 已由 `bootstrap.py` 按 `requirements.txt` 装好。`--install` 使用固定名称；若 `~/Applications/Local Harness.app` 已存在，旧版会先改名为 `Local Harness (backup 时间).app`，再替换。
 
 **数据放哪里**：与 app 位置无关，统一在用户数据目录（不会丢、不散落）：
 
@@ -136,7 +140,7 @@
 | Windows | 双击 `make_app.bat` | `Local Harness.lnk`（可固定到任务栏/开始菜单） | `assets/logo.ico` |
 | Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo_linux.png` |
 
-- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本。`start.command/.bat/sh` 首次启动会自动调用它生成外壳，所以双击启动器一次后即可一直双击应用启动。
+- 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本。`start.command/.bat/.sh` 首次启动会自动调用它生成外壳，之后直接双击应用即可。
 - 加 `--install` 会尝试装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
 - Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上现场生成（路径写本机绝对路径）。
 - ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**；整个文件夹挪位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。
