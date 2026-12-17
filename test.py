@@ -127,12 +127,15 @@ class SandboxTests(Base):
             "OPENAI_API_KEY": "sk-x", "GITHUB_TOKEN": "ghp_x",
             "AWS_SECRET_ACCESS_KEY": "x", "SSH_AUTH_SOCK": "/tmp/s",
             "GIT_ASKPASS": "/usr/bin/askpass", "LOCAL_API_KEY": "local",
+            "GPG_KEY": "A1B2C3", "SIGNING_KEY": "A1B2C3",
             "HARNESS_ALLOW_EXEC": "1",
         }, [])
         self.assertIn("PATH", env)
         self.assertIn("HOME", env)
         self.assertIn("SSH_AUTH_SOCK", env)
         self.assertIn("GIT_ASKPASS", env)
+        self.assertIn("GPG_KEY", env)
+        self.assertIn("SIGNING_KEY", env)
         self.assertNotIn("OPENAI_API_KEY", env)
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)

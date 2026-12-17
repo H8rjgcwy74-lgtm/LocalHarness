@@ -123,7 +123,8 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
 
 # ---------------------------------------------------------------- L0
 _SECRET_NAME_RE = re.compile(
-    r"(?i)(api[_-]?key|access[_-]?key|secret|token|passw|credential|(?:^|_)key$)")
+    r"(?i)(api[_-]?key|access[_-]?key|secret|token|passw|credential|"
+    r"private[_-]?key|encryption[_-]?key)")
 _SECRET_EXACT = {
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DASHSCOPE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
