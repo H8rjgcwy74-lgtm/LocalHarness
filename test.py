@@ -109,6 +109,99 @@ class KeywordNormalizeTests(Base):
             self.assertNotIn(".env", hc.normalize_keyword_text(payload))
 
 
+class SandboxTests(Base):
+    """执行沙箱：L0 环境清洗 + L1 窄口径路径拒绝。"""
+
+    VALS = {
+        "HARNESS_EXEC_SANDBOX": "narrow",
+        "HARNESS_SANDBOX_FALLBACK": "confirm",
+        "HARNESS_EXEC_ENV_CLEAN": "1",
+        "HARNESS_EXEC_ENV_ALLOW": "",
+        "HARNESS_SANDBOX_BWRAP": "",
+    }
+
+    def test_sanitize_env_removes_secrets_keeps_paths(self):
+        import sandbox
+        env, removed = sandbox.sanitize_env({
+            "PATH": "/bin", "HOME": "/tmp",
+            "OPENAI_API_KEY": "sk-x", "GITHUB_TOKEN": "ghp_x",
+            "AWS_SECRET_ACCESS_KEY": "x", "SSH_AUTH_SOCK": "/tmp/s",
+            "GIT_ASKPASS": "/usr/bin/askpass", "LOCAL_API_KEY": "local",
+            "HARNESS_ALLOW_EXEC": "1",
+        }, [])
+        self.assertIn("PATH", env)
+        self.assertIn("HOME", env)
+        self.assertIn("SSH_AUTH_SOCK", env)
+        self.assertIn("GIT_ASKPASS", env)
+        self.assertNotIn("OPENAI_API_KEY", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertNotIn("LOCAL_API_KEY", env)
+        self.assertEqual(removed, 4)
+
+    def test_protected_paths_exclude_workspace_from_source_rule(self):
+        import sandbox
+        import harness_core as hc
+        ws = hc.program_roots()[0] / "data"
+        paths = sandbox.protected_paths(ws)
+        for p in paths["program_write_deny"]:
+            self.assertFalse(p == ws or p in ws.parents, f"{p} would lock workspace")
+
+    def test_profile_and_wrap(self):
+        import sandbox
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_sbx_"))
+        (ws / "audit").mkdir()
+        envp = ws / ".env"
+        st = sandbox.status(ws, self.VALS)
+        if st.effective == "off":
+            self.assertEqual(sandbox.wrap_argv(["echo", "x"], ws, st, envp), ["echo", "x"])
+            return
+        argv = sandbox.wrap_argv(["/bin/sh", "-c", "echo x"], ws, st, envp)
+        if st.provider == "seatbelt":
+            self.assertEqual(argv[0], "/usr/bin/sandbox-exec")
+            profile = argv[2]
+            self.assertIn('(deny file-read* file-write* (subpath "', profile)
+            self.assertIn(str(ws / "audit"), profile)
+            self.assertEqual(argv[-3:], ["/bin/sh", "-c", "echo x"])
+        elif st.provider == "bwrap":
+            self.assertIn("--tmpfs", argv)
+            self.assertIn(str(ws / "audit"), argv)
+            self.assertEqual(argv[-3:], ["/bin/sh", "-c", "echo x"])
+
+    def test_run_bash_denies_protected_reads_and_scrubs_env(self):
+        if os.name == "nt":
+            self.skipTest("run_bash is POSIX-only")
+        import sandbox
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_sbx_run_"))
+        (ws / "audit").mkdir()
+        (ws / "audit" / "secret.txt").write_text("TOPSECRET", encoding="utf-8")
+        (ws / "workspace").mkdir()
+        (ws / "workspace" / "ok.txt").write_text("HELLO", encoding="utf-8")
+        st = sandbox.status(ws, self.VALS)
+        if st.effective == "off":
+            self.skipTest(f"sandbox unavailable: {st.detail}")
+        import config_store
+        old = config_store.read_values
+        config_store.read_values = lambda *a, **k: dict(self.VALS)
+        os.environ["OPENAI_API_KEY"] = "sk-must-not-leak"
+        try:
+            tools = hc.build_tools(ws, hc.CloudBridge(ws), allow_exec=True,
+                                   confirm_fn=lambda kind, detail: True)
+            run_bash = next(t for t in tools if getattr(t, "name", "") == "run_bash")
+            bad = run_bash.invoke({"command": f"cat {ws}/audit/secret.txt"})
+            self.assertFalse(bad.get("ok"))
+            self.assertNotIn("TOPSECRET", bad.get("output", ""))
+            good = run_bash.invoke({"command": f"cat {ws}/workspace/ok.txt"})
+            self.assertTrue(good.get("ok"))
+            self.assertIn("HELLO", good.get("output", ""))
+            scrubbed = run_bash.invoke(
+                {"command": "sh -c 'echo KEY=$OPENAI_API_KEY'"})
+            self.assertNotIn("sk-must-not-leak", scrubbed.get("output", ""))
+        finally:
+            config_store.read_values = old
+            os.environ.pop("OPENAI_API_KEY", None)
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()

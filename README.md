@@ -71,7 +71,7 @@
 对外通道默认只有一条：受限的 `ask_cloud`（仅搜索，需人工配好云端模型）。另外三条都可选、默认关闭，且都需要你逐次确认：
 
 - `web_fetch`：仅公网 http(s)，受 SSRF 与关键词闸门约束（见「技术细节 → 配置参考」）；
-- 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，只能靠逐条确认约束；
+- 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，靠逐条确认 + 执行沙箱（L0/L1）约束；
 - MCP：server 以你的账户权限运行，不受工作区与禁区限制（见「MCP 工具接口」）。
 
 工作区、禁区、审计链与权限开关的完整说明见「技术细节」。
@@ -357,7 +357,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 ## ask_cloud 调用约束（默认唯一出网路径）
 
-> 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见「技术细节 → 配置参考」）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，只能靠逐条确认 + 关键词闸门约束，无法做命令级拦截）。开启 MCP（`HARNESS_ALLOW_MCP=1`）后还会多出第三条：MCP server 进程以你的账户权限运行，可自行联网与读写。
+> 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见「技术细节 → 配置参考」）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，靠逐条确认 + 关键词闸门 + 窄口径执行沙箱约束，仍无法做命令级拦截）。开启 MCP（`HARNESS_ALLOW_MCP=1`）后还会多出第三条：MCP server 进程以你的账户权限运行，可自行联网与读写。
 
 1. `len(query) >= 20` → 拒绝（无法传入长密钥或整段文件）
 2. 敏感模式：私钥头 / `sk-` / `api_key=` / 疑似 base64 块 → 拒绝
@@ -555,7 +555,9 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 **统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` / `run_cmd` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。对 `run_bash` / `run_cmd` / `run_python` / `spawn_job`，原文未命中时还会再做一次**无副作用归一化**（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）再匹配，拦 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 这类词法层拼接/编码；运行时才求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍然拦不住，逐条确认始终是兜底。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：参数里的路径解析后落在程序源码目录里就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内的路径不受影响，不会被同名文件误伤；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
-> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门约束，但仍无法做到命令级绝对路径拦截（例如运行时变量或外部文件才求值的路径）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
+**执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=narrow` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套窄口径路径拒绝：macOS 用系统 `sandbox-exec`，Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`）。被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 与家目录其它文件不受影响。沙箱不可用时默认退回逐条确认（`HARNESS_SANDBOX_FALLBACK=fail` 可直接拒绝执行）；Windows 目前只有环境清洗。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
+
+> ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门 + 窄口径执行沙箱约束，但仍无法做到命令级绝对路径拦截（例如运行时变量或外部文件才求值的路径）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
 
 > ⚠️ MCP 提示：MCP server 是**以你的账户权限运行的外部进程**——工作区限制、禁区目录、skills 只读对它都不适用（它想读 `.env` 也能读）。本项目能做的是：只注册你勾选的工具、每次调用要你点头、结果一律当不可信数据、配置与日志对 agent 不可写。**只连你信任的 server**。
 

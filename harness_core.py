@@ -56,6 +56,7 @@ from audit_log import (get_audit, install_log_capture, digest, summarize_args,
 from session_store import SessionStore
 import config_store
 import error_log
+import sandbox
 import vision_bridge
 import file_bridge
 
@@ -1289,6 +1290,34 @@ class CloudBridge:
 # ============================================================
 # 工具集：全部用 @tool 定义
 # ============================================================
+
+def exec_env(values: dict | None = None) -> dict[str, str]:
+    """L0：执行类子进程的环境变量（默认剔除密钥类变量）。"""
+    vals = values if values is not None else config_store.read_values()
+    if not config_store.enabled(vals, "HARNESS_EXEC_ENV_CLEAN"):
+        return dict(os.environ)
+    allow = [x.strip() for x in str(vals.get("HARNESS_EXEC_ENV_ALLOW", "")).split(",")
+             if x.strip()]
+    env, _removed = sandbox.sanitize_env(os.environ, allow)
+    return env
+
+
+def wrap_exec_argv(ws: Path, argv: list[str], values: dict | None = None):
+    """L1：按配置包装执行 argv。返回 (argv, status, error_dict|None)。
+
+    沙箱不可用时不静默执行：fallback=fail 直接拒绝；confirm 则保持原 argv，
+    由调用方继续走逐条确认（命令仍受关键词/源码闸门约束）。
+    """
+    vals = values if values is not None else config_store.read_values()
+    st = sandbox.status(ws, vals)
+    fallback = str(vals.get("HARNESS_SANDBOX_FALLBACK", "confirm")).strip().lower()
+    if st.requested != "off" and st.effective == "off" and fallback == "fail":
+        return list(argv), st, {
+            "ok": False, "blocked": True,
+            "error": f"exec sandbox unavailable: {st.detail}",
+        }
+    return sandbox.wrap_argv(argv, ws, st), st, None
+
 
 def build_tools(ws: Path, bridge: CloudBridge,
                 on_log: Callable[[str], None] | None = None,
@@ -2595,30 +2624,39 @@ def build_tools(ws: Path, bridge: CloudBridge,
             auto_argv = None
             if kind == "bash" and _auto_readonly_on():
                 auto_argv = _safe_readonly_argv(command, ws)
+            vals = config_store.read_values()
+            env = exec_env(vals)
+            if auto_argv is not None:
+                base = list(auto_argv)
+            elif kind == "bash":
+                base = ["/bin/sh", "-c", command]
+            else:
+                base = list(argv) if isinstance(argv, (list, tuple)) else ["cmd.exe", "/c", command]
+            wrapped, st, _serr = wrap_exec_argv(ws, base, vals)
+            if _serr:
+                return _serr
             if auto_argv is None and not _ask_confirm(kind, command):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             import subprocess
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
                 # 普通命令：用户主目录执行；自动放行的只读命令：workspace 内、不经 shell
-                if auto_argv is not None:
-                    r = subprocess.run(auto_argv, shell=False, cwd=str(ws),
-                                       capture_output=True, text=True, timeout=tmo,
-                                       errors="replace")
-                else:
-                    r = subprocess.run(argv, shell=use_shell, cwd=str(Path.home()),
-                                       capture_output=True, text=True, timeout=tmo,
-                                       errors="replace")
+                r = subprocess.run(wrapped, shell=False,
+                                   cwd=str(ws) if auto_argv is not None else str(Path.home()),
+                                   env=env,
+                                   capture_output=True, text=True, timeout=tmo,
+                                   errors="replace")
                 # 完整保留 stdout/stderr：截断会丢掉 cat/grep 等命令的关键行。
                 out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
                                           if r.stderr else "")
-                emit(f"[{kind}] rc={r.returncode} cmd={command[:120]}\n")
+                emit(f"[{kind}] rc={r.returncode} sandbox={st.effective} cmd={command[:120]}\n")
                 if audit is not None:
                     try:
                         audit.log("exec.cmd" if kind == "cmd" else "exec.bash",
                                   actor="agent",
                                   data={"returncode": r.returncode,
                                         "auto": auto_argv is not None,
+                                        "sandbox": st.effective,
                                         **digest(command)})
                     except Exception as e:
                         error_log.swallow("harness_core.build_tools._run_shell", e)
@@ -2648,22 +2686,29 @@ def build_tools(ws: Path, bridge: CloudBridge,
             _src = _source_tamper_hit(code)
             if _src:
                 return _source_block(_src, "run_python")
+            vals = config_store.read_values()
+            env = exec_env(vals)
+            wrapped, st, _serr = wrap_exec_argv(
+                ws, [sys.executable, "-c", code], vals)
+            if _serr:
+                return _serr
             if not _ask_confirm("python", code):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             import subprocess, sys
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
-                r = subprocess.run([sys.executable, "-c", code], cwd=str(Path.home()),
+                r = subprocess.run(wrapped, cwd=str(Path.home()), env=env,
                                    capture_output=True, text=True, timeout=tmo,
                                    errors="replace")
                 # 完整保留 stdout/stderr，便于模型拿到全部打印结果。
                 out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
                                           if r.stderr else "")
-                emit(f"[run_python] rc={r.returncode} code={code[:120]}\n")
+                emit(f"[run_python] rc={r.returncode} sandbox={st.effective} code={code[:120]}\n")
                 if audit is not None:
                     try:
                         audit.log("exec.python", actor="agent",
-                                  data={"returncode": r.returncode, **digest(code)})
+                                  data={"returncode": r.returncode,
+                                        "sandbox": st.effective, **digest(code)})
                     except Exception as e:
                         error_log.swallow("harness_core.build_tools.run_python", e)
                 return {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
@@ -4016,29 +4061,36 @@ class Agent:
         reason = "done"
         rc = -1
         started = _t.time()
+        st = None
+        out = ""
+        err = ""
         try:
             if lang == "python":
                 argv = [sys.executable, "-c", command]
-                shell = False
             elif lang == "cmd":
                 # Windows：显式 cmd.exe /c，参数原样交给 cmd 解析
                 argv = ["cmd.exe", "/c", command]
-                shell = False
             else:
-                argv = command
-                shell = True
-            proc = subprocess.Popen(
-                argv, shell=shell, cwd=str(Path.home()),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, errors="replace",
-                start_new_session=(not IS_WINDOWS))
-            self.runner.register_proc(run_id, proc)
-            try:
-                out, err = proc.communicate(timeout=tmo)
-            except subprocess.TimeoutExpired:
-                reason = "timeout"
-                self._kill_proc_group(proc)
-                out, err = proc.communicate()
+                argv = ["/bin/sh", "-c", command]
+            vals = config_store.read_values()
+            env = exec_env(vals)
+            wrapped, st, _serr = wrap_exec_argv(self.ws, argv, vals)
+            if _serr:
+                reason = "error"
+                err = _serr["error"]
+            else:
+                proc = subprocess.Popen(
+                    wrapped, shell=False, cwd=str(Path.home()), env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, errors="replace",
+                    start_new_session=(not IS_WINDOWS))
+                self.runner.register_proc(run_id, proc)
+                try:
+                    out, err = proc.communicate(timeout=tmo)
+                except subprocess.TimeoutExpired:
+                    reason = "timeout"
+                    self._kill_proc_group(proc)
+                    out, err = proc.communicate()
         except Exception as e:
             reason = "error"
             out, err = "", f"{type(e).__name__}: {str(e)[:200]}"
@@ -4072,7 +4124,8 @@ class Agent:
                                ("exec.python" if lang == "python" else "exec.bash"),
                                actor="agent",
                                data={**digest(command), "rc": rc, "reason": reason,
-                                     "elapsed": elapsed, "timeout": tmo})
+                                     "elapsed": elapsed, "timeout": tmo,
+                                     "sandbox": (st.effective if st else "off")})
             except Exception as e:
                 error_log.swallow("harness_core.Agent._run_exec", e)
         if emit:

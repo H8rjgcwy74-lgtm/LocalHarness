@@ -60,6 +60,14 @@ DEFAULTS = {
     "CLOSE_TO_BACKGROUND": "",
     # 执行前硬拦截关键词（逗号分隔，大小写不敏感，命中直接拒绝不弹确认）
     "HARNESS_BLOCK_KEYWORDS": ".env,sk-",
+    # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径（macOS seatbelt / Linux bwrap）
+    # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
+    "HARNESS_EXEC_SANDBOX": "narrow",
+    "HARNESS_SANDBOX_FALLBACK": "confirm",
+    "HARNESS_SANDBOX_BWRAP": "",      # 手动指定 bwrap 路径
+    # L0：执行类子进程的环境清洗（剔除 key/token/secret 等变量）
+    "HARNESS_EXEC_ENV_CLEAN": "1",
+    "HARNESS_EXEC_ENV_ALLOW": "",     # 逗号分隔，显式保留的变量名
     # 媒体生成（直接生成 / 原生工具）：用户自己填接口地址与模型
     "MEDIA_PROTOCOL": "auto",                         # auto | comfyui | openai
     "MEDIA_BASE_URL": "http://127.0.0.1:8188",

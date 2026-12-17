@@ -35,6 +35,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      # 沙箱集成测试需要 bwrap；runner 若禁用 unprivileged userns，用例会自行跳过。
+      - name: Install bubblewrap (exec sandbox tests)
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
       - name: Byte-compile every module
         run: python -m py_compile $(git ls-files '*.py')
 
