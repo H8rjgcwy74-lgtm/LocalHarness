@@ -138,10 +138,10 @@ def _tool_summary(text: str, limit: int = 90) -> str:
     import re as _re
     s = (text or "").strip()
     if not s:
-        return "工具调用"
+        return t("tool.call")
     # 无信息量的结果：统一成一句，别显示孤零零的 "ok"
     if s.lower() in ("ok", "success", "done", "true", "完成"):
-        return "✓ 完成"
+        return "✓ " + t("tool.done")
     # 优先从 "调用工具: read_file(...)" / "Tool calls: read_file(...)" 里提工具名
     m = _re.search(r"(?:调用工具|Tool calls?)\s*[:：]\s*([\w.]+)", s)
     if m:
@@ -203,21 +203,22 @@ def _tool_result_summary(text: str, limit: int = 90) -> str:
     """把工具结果压成有信息量的一行：路径、数量、大小，而不是只显示 ok。"""
     raw = str(text or "").strip()
     if not raw:
-        return "完成"
+        return t("tool.done")
     try:
         obj = json.loads(raw)
     except Exception:
         obj = None
     if isinstance(obj, dict):
         if obj.get("ok") is False or obj.get("error"):
-            err = str(obj.get("error") or "失败")
-            return "失败：" + " ".join(err.split())[:limit]
+            err = str(obj.get("error") or t("tool.failed"))
+            msg = " ".join(err.split())[:limit]
+            return t("tool.failed_prefix", msg=msg)
         bits = []
         path = obj.get("path")
         if path:
             bits.append(Path(str(path)).name or str(path))
-        for key, label in (("items", "项"), ("hits", "条命中"),
-                           ("matches", "个匹配"), ("rows", "行")):
+        for key, label in (("items", t("tool.items")), ("hits", t("tool.hits")),
+                           ("matches", t("tool.matches")), ("rows", t("tool.rows"))):
             val = obj.get(key)
             if isinstance(val, list):
                 bits.append(f"{len(val)} {label}")
@@ -230,17 +231,17 @@ def _tool_result_summary(text: str, limit: int = 90) -> str:
         out = obj.get("output") or obj.get("stdout")
         if isinstance(out, str) and out.strip():
             bits.append(" ".join(out.split())[:40])
-        return " · ".join(bits)[:limit] if bits else "完成"
+        return " · ".join(bits)[:limit] if bits else t("tool.done")
     if isinstance(obj, list):
-        return f"{len(obj)} 项"
+        return f"{len(obj)} {t('tool.items')}"
     return " ".join(raw.split())[:limit]
 
 
 def _tool_status(result: str | None) -> str:
     if result is None:
-        return "等待结果"
+        return t("tool.waiting")
     summary = _tool_result_summary(result)
-    return summary if summary.startswith("失败") else "✓ " + summary
+    return summary if summary.startswith(t("tool.failed")) else "✓ " + summary
 
 
 def _looks_unreadable_text(text: str) -> bool:
@@ -258,8 +259,7 @@ def _display_text(value, limit: int = 400, path: str = "") -> str:
     """工具详情用：控制字符可见化，长文本/二进制只显示摘要，不铺原始 JSON。"""
     s = str(value if value is not None else "")
     if _looks_unreadable_text(s):
-        return (f"[不可读/二进制内容，{len(s)} 字符，"
-                f"{_binary_format(s, path)}]")
+        return t("tool.unreadable", n=len(s), fmt=_binary_format(s, path))
     out = []
     for ch in s:
         o = ord(ch)
@@ -271,7 +271,7 @@ def _display_text(value, limit: int = 400, path: str = "") -> str:
             out.append(ch)
     s = "".join(out)
     if len(s) > limit:
-        s = s[:limit] + f"\n…（+{len(s) - limit} 字符）"
+        s = s[:limit] + t("tool.truncated_chars", n=len(s) - limit)
     return s
 
 
@@ -282,7 +282,7 @@ def _fmt_value(value, limit: int = 300) -> str:
     if isinstance(value, list):
         head = ", ".join(_fmt_value(v, max(60, limit // 2)) for v in value[:6])
         more = f" …(+{len(value) - 6})" if len(value) > 6 else ""
-        return f"[{len(value)} 项] {head}{more}"
+        return t("tool.items_count", n=len(value)) + f" {head}{more}"
     if isinstance(value, str):
         return _display_text(value, limit)
     return json.dumps(value, ensure_ascii=False) if value is not None else "null"
@@ -290,7 +290,7 @@ def _fmt_value(value, limit: int = 300) -> str:
 
 def _fmt_args(args) -> str:
     if not args:
-        return "（无）"
+        return t("tool.none")
     if not isinstance(args, dict):
         return _fmt_value(args, 1200)
     lines = []
@@ -310,7 +310,7 @@ def _fmt_tool_result(result) -> str:
     except Exception:
         return _display_text(raw, 5000)
     if isinstance(obj, list):
-        return f"[{len(obj)} 项]\n" + "\n".join(
+        return t("tool.items_count", n=len(obj)) + "\n" + "\n".join(
             f"  {i + 1}. {_fmt_value(v, 400)}" for i, v in enumerate(obj[:20]))
     if not isinstance(obj, dict):
         return _display_text(obj, 5000)
@@ -328,13 +328,13 @@ def _fmt_tool_result(result) -> str:
                 else:
                     lines.append(f"  {i}. {_fmt_value(h, 300)}")
             if len(v) > 20:
-                lines.append(f"  … 还有 {len(v) - 20} 条")
+                lines.append(t("tool.more_hits", n=len(v) - 20))
         elif k == "items" and isinstance(v, list):
             lines.append(f"items: {len(v)}")
             for i, it in enumerate(v[:30], 1):
                 lines.append(f"  {i}. {_fmt_value(it, 240)}")
             if len(v) > 30:
-                lines.append(f"  … 还有 {len(v) - 30} 项")
+                lines.append(t("tool.more_items", n=len(v) - 30))
         elif k in ("content", "text") and isinstance(v, str):
             lines.append(f"{k}: {_display_text(v, 600, rpath)}")
         elif k in ("output", "stdout", "stderr", "error") and isinstance(v, str):
@@ -347,10 +347,10 @@ def _fmt_tool_result(result) -> str:
 def _tool_detail_text(args, result: str | None, limit: int = 6000) -> str:
     """折叠块展开后的审计视图：参数 + 结果，结构化、转义控制字符，不铺原始 JSON。"""
     args_s = _fmt_args(args)
-    result_s = "（尚未返回）" if result is None else _fmt_tool_result(result)
+    result_s = t("tool.not_returned") if result is None else _fmt_tool_result(result)
     text = f"args\n{args_s}\n\nresult\n{result_s}"
     if len(text) > limit:
-        text = text[:limit] + "\n…（详情已截断；需要原文可让 agent 重新读取）"
+        text = text[:limit] + t("tool.detail_truncated")
     return text
 
 
@@ -1042,7 +1042,7 @@ class HarnessGUI:
         tk.Label(head, text=t("sessions"), bg=SIDE_BG, fg=CYAN,
                  font=(UI_FONT, 10, "bold")).pack(side="left")
         # 会话搜索框：Canvas 自绘圆角胶囊 + 内嵌 Entry + 右侧放大镜
-        self.SEARCH_HINT = t("search.placeholder") if "search.placeholder" in i18n.TEXT else "搜索会话…"
+        self.SEARCH_HINT = t("search.placeholder")
         self.search_pill = tk.Canvas(head, height=26, bg=SIDE_BG,
                                      highlightthickness=0, bd=0)
         self.search_pill.pack(side="left", fill="x", expand=True, padx=(10, 0))
@@ -1737,7 +1737,8 @@ class HarnessGUI:
         if not files:
             self._toast(t("memory.archive_none"))
             return
-        names = "\n".join(f"· {f['name']}（{f['entries']} 条，更新于 {f['updated'][:10]}）"
+        names = "\n".join(t("memory.dormant_line", name=f["name"],
+                                n=f["entries"], date=f["updated"][:10])
                           for f in files)
         msg = t("memory.archive_ask", names=names)
         try:
@@ -4220,7 +4221,7 @@ class HarnessGUI:
         start = self._align_turn_start(msgs, start)
         self._chat_start = start
         if start > 0:
-            self.chat.insert("end", f"↑ 加载更早（还有 {start} 条）\n",
+            self.chat.insert("end", t("history.load_earlier", n=start) + "\n",
                              ("loadearlier", "bubble_sys", "msg_gap"))
             self.chat.tag_configure("loadearlier", foreground=CYAN_DARK,
                                     font=(UI_FONT, 11, "bold"))
@@ -4378,7 +4379,7 @@ class HarnessGUI:
         if p.exists():
             _open_path(p)
         else:
-            self._toast(f"文件不存在：{url}", error=True)
+            self._toast(t("file.not_found", path=url), error=True)
 
     def _expand_lazy_table(self, tag: str, rows: list[list[str]]):
         ranges = self.chat.tag_ranges(tag)
@@ -4399,7 +4400,7 @@ class HarnessGUI:
             self._table_ph_seq = getattr(self, "_table_ph_seq", 0) + 1
             tag = f"tableph_{self._table_ph_seq}"
             self.chat.insert(at or "end",
-                             f"▦ 表格（{len(rows)} 行 × {ncols} 列，点击展开）\n",
+                             t("table.lazy", rows=len(rows), cols=ncols) + "\n",
                              (tag, "bubble_sys", "md_tool"))
             self.chat.tag_configure(tag, foreground=MUTED,
                                     font=(UI_FONT, 10, "bold"))
@@ -4844,7 +4845,7 @@ class HarnessGUI:
         self.chat.configure(state="normal")
         self.chat.delete(ranges[0], ranges[-1])
         if photo is None:
-            self.chat.insert(at, f"[无法预览 {p.name}]", "system")
+            self.chat.insert(at, t("media.preview_fail", name=p.name), "system")
         else:
             self.chat.image_create(at, image=photo, padx=14, pady=4)
         self.chat.configure(state="disabled")
@@ -4858,7 +4859,7 @@ class HarnessGUI:
             self.chat.insert("end", "\n", "system")
             if lazy:
                 label = (t("video.chip", name=p.name) if is_video
-                         else f"🖼 {p.name}（点击加载）")
+                         else t("media.image_chip", name=p.name))
                 self.chat.insert("end", "  " + label + "  ", tag)
                 self.chat.insert("end", "\n")
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
@@ -5169,7 +5170,7 @@ class HarnessGUI:
         if result is not None:
             status = _tool_status(result)
         else:
-            status = "等待结果" if live else "未记录结果"
+            status = t("tool.waiting") if live else t("tool.not_recorded")
         info = {
             "hdr": hdr, "det": det, "open": False, "live": live,
             "group_det": group["det"] if group else "",
@@ -5199,7 +5200,8 @@ class HarnessGUI:
             if info.get("result") is not None:
                 status = _tool_status(info["result"])
             else:
-                status = "等待结果" if info.get("live", True) else "未记录结果"
+                status = (t("tool.waiting") if info.get("live", True)
+                          else t("tool.not_recorded"))
             info["status"] = status
         return f"{arrow} ⚙ {info['name']}({preview}) · {status}\n"
 

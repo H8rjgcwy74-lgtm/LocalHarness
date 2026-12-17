@@ -254,6 +254,47 @@ class SandboxTests(Base):
             os.environ.pop("OPENAI_API_KEY", None)
 
 
+class I18nTests(unittest.TestCase):
+    """英文界面不出现中文（用户输入/模型输出除外）。"""
+
+    def test_every_key_has_both_languages(self):
+        import i18n
+        bad = []
+        for k, v in i18n.TEXT.items():
+            if k == "backend.target.auto":
+                continue      # 空占位：表示“不指定目标”
+            if not isinstance(v, dict) or not v.get("zh") or not v.get("en"):
+                bad.append(k)
+        self.assertEqual(bad, [])
+
+    def test_tool_status_helpers_are_localized(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        import i18n
+        old = i18n.current()
+        i18n.set_lang("en", None, persist=False)
+        try:
+            samples = [
+                hg._tool_summary(""),
+                hg._tool_summary("ok"),
+                hg._tool_result_summary("{}"),
+                hg._tool_result_summary('{"ok": false, "error": "boom"}'),
+                hg._tool_result_summary('{"items": [1, 2], "hits": [1]}'),
+                hg._display_text("\x00" * 16, path="a.bin"),
+                hg._fmt_value([1, 2, 3]),
+                hg._fmt_args({}),
+                hg._fmt_tool_result('{"items": [1, 2]}'),
+                hg._tool_detail_text({"a": 1}, None),
+                hg._tool_status(None),
+            ]
+            for s in samples:
+                self.assertNotRegex(str(s), r"[\u4e00-\u9fff]", str(s))
+        finally:
+            i18n.set_lang(old, None, persist=False)
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()
