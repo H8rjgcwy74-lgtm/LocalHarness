@@ -2694,7 +2694,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return _serr
             if not _ask_confirm("python", code):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
-            import subprocess, sys
+            import subprocess
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
                 r = subprocess.run(wrapped, cwd=str(Path.home()), env=env,

@@ -202,6 +202,34 @@ class SandboxTests(Base):
             os.environ.pop("OPENAI_API_KEY", None)
 
 
+    def test_run_python_works_and_denies_protected_reads(self):
+        if os.name == "nt":
+            self.skipTest("run_python sandbox is POSIX-only")
+        import sandbox
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_sbx_py_"))
+        (ws / "audit").mkdir()
+        (ws / "audit" / "secret.txt").write_text("TOPSECRET", encoding="utf-8")
+        st = sandbox.status(ws, self.VALS)
+        if st.effective == "off":
+            self.skipTest(f"sandbox unavailable: {st.detail}")
+        import config_store
+        old = config_store.read_values
+        config_store.read_values = lambda *a, **k: dict(self.VALS)
+        try:
+            tools = hc.build_tools(ws, hc.CloudBridge(ws), allow_exec=True,
+                                   confirm_fn=lambda kind, detail: True)
+            run_python = next(t for t in tools
+                              if getattr(t, "name", "") == "run_python")
+            good = run_python.invoke({"code": "print('PY_OK')"})
+            self.assertTrue(good.get("ok"), good)
+            self.assertIn("PY_OK", good.get("output", ""))
+            bad = run_python.invoke(
+                {"code": f"print(open(r'{ws}/audit/secret.txt').read())"})
+            self.assertNotIn("TOPSECRET", bad.get("output", ""))
+        finally:
+            config_store.read_values = old
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()
