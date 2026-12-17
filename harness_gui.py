@@ -29,6 +29,7 @@ from harness_core import (
 )
 import config_store
 import error_log
+import font_manager
 import backends as _backends
 import skill_manager
 import tts
@@ -696,6 +697,9 @@ class HarnessGUI:
         self._pending_auto_turn = False
         self._skip_auto_once = False
         self._ui_no_session = True
+        self._font_downloading = False
+        self._font_prompted = False
+        self._font_fallback = False
         self._resize_job = None
         self._view_sid = None          # 回合进行中只读查看的会话（None = 跟随 agent 活动会话）
         self._unread_sids: set[str] = set()   # 在其他会话里完成回复的会话标记
@@ -719,6 +723,11 @@ class HarnessGUI:
         self._mcp_dirty = False   # 回复期间改过 MCP 勾选 → 回复结束后再重建工具
         # 语言：从 .env / 环境载入（在任何 t() 调用之前）
         i18n.load_from_env(self.env_path)
+        # 没有中文字体时先显示英文，避免整屏方框；不写回 .env，装好字体重启后恢复中文。
+        self._font_missing = not font_manager.has_cjk_font(root)
+        if self._font_missing and i18n.current() == "zh":
+            i18n.set_lang("en", self.env_path, persist=False)
+            self._font_fallback = True
 
         self.logo = tk.PhotoImage(file=str(ASSETS / "logo.png"))
         self.logo_side = tk.PhotoImage(file=str(ASSETS / "logo_side_round.png"))
@@ -744,6 +753,8 @@ class HarnessGUI:
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+        if self._font_fallback:
+            root.after(800, self._maybe_prompt_font)
 
     def _tk_exception(self, exc_type, exc, tb):
         import traceback as _tb
@@ -809,10 +820,135 @@ class HarnessGUI:
         if self._busy_guard():
             return
         new = "en" if i18n.current() == "zh" else "zh"
+        if new == "zh" and not font_manager.has_cjk_font(self.root):
+            path = font_manager.font_file_installed()
+            if path is not None:
+                messagebox.showinfo(t("font.title"), t("font.file_pending"))
+            elif messagebox.askyesno(
+                    t("font.title"),
+                    t("font.prompt", name=font_manager.FONT_VERSION,
+                      size=t("font.size"), license=font_manager.LICENSE_NAME)):
+                self._download_font()
+            else:
+                self._toast(t("font.switch_need"))
+            return
         i18n.set_lang(new, self.env_path, persist=True)
         self._build_ui()
         # 重建后 toast_lbl 是新的，提示切换结果
         self._toast(t("toast.lang"))
+
+    def _maybe_prompt_font(self):
+        """启动时缺中文字体：提示一次下载（不阻塞启动，不写回语言）。"""
+        if self._font_prompted or self._font_downloading:
+            return
+        if font_manager.has_cjk_font(self.root):
+            self._font_missing = False
+            return
+        self._font_prompted = True
+        path = font_manager.font_file_installed()
+        if path is not None:
+            messagebox.showinfo(t("font.title"), t("font.file_pending"))
+            return
+        if messagebox.askyesno(
+                t("font.title"),
+                t("font.prompt_startup", name=font_manager.FONT_VERSION,
+                  size=t("font.size"), license=font_manager.LICENSE_NAME)):
+            self._download_font()
+        else:
+            self._toast(t("font.missing"))
+
+    def _font_dialog(self):
+        """侧栏「字体」按钮：查看状态 / 按需下载。"""
+        if font_manager.has_cjk_font(self.root):
+            messagebox.showinfo(t("font.title"),
+                                t("font.installed", name=font_manager.FONT_VERSION))
+            return
+        path = font_manager.font_file_installed()
+        if path is not None:
+            messagebox.showinfo(t("font.title"), t("font.file_pending"))
+            return
+        if messagebox.askyesno(
+                t("font.title"),
+                t("font.prompt", name=font_manager.FONT_VERSION,
+                  size=t("font.size"), license=font_manager.LICENSE_NAME)):
+            self._download_font()
+
+    def _download_font(self):
+        """后台下载 + 校验 + 安装；进度窗留在 GUI 线程更新。"""
+        if self._font_downloading:
+            return
+        if font_manager.font_file_installed() and not font_manager.has_cjk_font(self.root):
+            messagebox.showinfo(t("font.title"), t("font.file_pending"))
+            return
+        self._font_downloading = True
+        win = tk.Toplevel(self.root)
+        win.title(t("font.download_title"))
+        win.transient(self.root)
+        win.resizable(False, False)
+        frame = tk.Frame(win, bg=CARD)
+        frame.pack(fill="both", expand=True, padx=18, pady=16)
+        lbl = tk.Label(frame, text=t("font.downloading",
+                                     name=font_manager.FONT_VERSION, pct=0),
+                       bg=CARD, fg=TEXT, font=(UI_FONT, 11),
+                       justify="left", wraplength=360)
+        lbl.pack(anchor="w")
+        bar = ttk.Progressbar(frame, maximum=100, length=360)
+        bar.pack(fill="x", pady=(10, 0))
+        q: queue.Queue = queue.Queue()
+        cancel = threading.Event()
+
+        def worker():
+            try:
+                ok, err = font_manager.download_and_install(
+                    progress=lambda pct: q.put(("p", pct)), cancel=cancel)
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"
+            q.put(("d", ok, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def close():
+            cancel.set()
+            try:
+                win.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui._download_font.close", e)
+            self._font_downloading = False
+
+        def poll():
+            try:
+                while True:
+                    item = q.get_nowait()
+                    if item[0] == "p":
+                        pct = int(item[1])
+                        bar["value"] = pct
+                        lbl.configure(text=t("font.downloading",
+                                             name=font_manager.FONT_VERSION, pct=pct))
+                    elif item[0] == "d":
+                        _, ok, err = item
+                        close()
+                        if ok:
+                            self._font_missing = not font_manager.has_cjk_font(self.root)
+                            messagebox.showinfo(t("font.title"),
+                                                t("font.installed_restart"))
+                        else:
+                            messagebox.showerror(t("font.title"),
+                                                 t("font.fail", err=str(err)[:300]))
+                        return
+            except queue.Empty:
+                pass
+            try:
+                if win.winfo_exists():
+                    win.after(100, poll)
+            except Exception as e:
+                error_log.swallow("harness_gui._download_font.poll", e)
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.after(100, poll)
+        try:
+            win.grab_set()
+        except Exception as e:
+            error_log.swallow("harness_gui._download_font.grab", e)
 
     def _switch_theme(self):
         """切换深色/浅色主题：更新全局配色 + 重建界面。"""
@@ -1134,6 +1270,9 @@ class HarnessGUI:
         # 主题切换：深色 / 浅色（默认跟随系统，点按手动覆盖）
         theme_text = ("☀ " + t("theme.light")) if theme.is_dark() else ("☾ " + t("theme.dark"))
         self._btn(lang_row, theme_text, self._switch_theme, kind="side",
+                  parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
+                  font=(UI_FONT, 9, "bold")).pack(side="left", padx=(6, 0))
+        self._btn(lang_row, t("font.button"), self._font_dialog, kind="side",
                   parent_bg=SIDE_BG, radius=9, padx=10, pady=5,
                   font=(UI_FONT, 9, "bold")).pack(side="left", padx=(6, 0))
 

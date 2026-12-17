@@ -86,6 +86,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 - Upload/drop files above the input box. With "Generate media directly" ticked, the text skips the language model and is submitted to the configured media backend as a background task.
 - Pasting more than 200 characters at once saves them to `uploads/paste_*.txt` in the current session; the input box keeps only a file link.
 - Five tabs: Chat / Tasks / Skills / Settings / Logs.
+- **Chinese font**: if no CJK font is found, the UI starts in English; use the "Font" button in the sidebar to download Noto Sans CJK SC (~16 MB, SIL OFL 1.1). Restart to apply the Chinese UI.
 - Context compacts automatically at 80%; you can also click "Compress context". Send, compress and upload are disabled with no session.
 - Long sessions render only the latest page, with "Load earlier" at the top. Tool blocks expand on click and release their content when collapsed again.
 - Background/media tasks are managed in Tasks; skills are imported and trusted in Skills; logs are filtered and exported in Logs.

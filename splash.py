@@ -13,6 +13,7 @@ from pathlib import Path
 
 import i18n
 import app_paths
+import font_manager
 from i18n import t
 
 ASSETS = app_paths.resource("assets")
@@ -39,6 +40,9 @@ def main() -> None:
     i18n.load_from_env(env_path)
 
     root = tk.Tk()
+    # 没有中文字体时先显示英文启动画面，避免整屏方框；语言选择不写回 .env。
+    if i18n.current() == "zh" and not font_manager.has_cjk_font(root):
+        i18n.set_lang("en", env_path, persist=False)
     root.overrideredirect(True)
     root.configure(bg="white")
     w, h = 420, 260

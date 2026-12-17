@@ -62,6 +62,8 @@
 2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`; LM Studio, Ollama or any OpenAI-compatible server). Changes apply on save.
 3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
 
+> **Chinese font**: if no CJK font is found, the UI starts in English; use the "Font" button in the sidebar to download Noto Sans CJK SC (~16 MB, SIL OFL 1.1) into your user font directory. Restart to apply the Chinese UI.
+
 No local model yet? See "Settings". Prefer launching a real app? See "User Guide → Launch it like an application".
 
 <br />

@@ -295,6 +295,60 @@ class I18nTests(unittest.TestCase):
             i18n.set_lang(old, None, persist=False)
 
 
+class FontTests(unittest.TestCase):
+    """中文字体按需下载：校验、安装、失败清理（用本地 HTTP mock，不联网）。"""
+
+    def _server(self, payload: bytes):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_port}/font"
+
+    def test_download_verify_and_install(self):
+        import hashlib
+        import font_manager as fm
+        payload = b"FONT-DATA"
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="lh_font_"))
+        srv, url = self._server(payload)
+        old = (fm.FONT_SIZE, fm.FONT_SHA256, fm.FONT_URLS, fm.install_dir)
+        fm.FONT_SIZE, fm.FONT_SHA256 = len(payload), hashlib.sha256(payload).hexdigest()
+        fm.FONT_URLS, fm.install_dir = (url,), lambda: tmp
+        try:
+            ok, err = fm.download_and_install()
+            self.assertTrue(ok, err)
+            target = tmp / fm.FONT_FILENAME
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertIsNotNone(fm.font_file_installed())
+            target.unlink()
+            fm.FONT_SHA256 = "0" * 64
+            ok, err = fm.download_and_install()
+            self.assertFalse(ok)
+            self.assertIn("SHA-256", err)
+            self.assertFalse(target.exists())
+        finally:
+            fm.FONT_SIZE, fm.FONT_SHA256, fm.FONT_URLS, fm.install_dir = old
+            srv.shutdown()
+            srv.server_close()
+
+    def test_font_constants(self):
+        import font_manager as fm
+        self.assertEqual(len(fm.FONT_SHA256), 64)
+        self.assertGreater(fm.FONT_SIZE, 0)
+        self.assertTrue(fm.FONT_URLS)
+
+
 class SessionTests(Base):
     def test_append_load_search_and_sqlite(self):
         sid = self.store.active_id()
@@ -1518,6 +1572,36 @@ class MediaSleepTests(Base):
 
 
 class GuiSmokeTests(unittest.TestCase):
+    def test_english_fallback_when_no_cjk_font(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_font_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        import i18n
+        old = (hg.font_manager.has_cjk_font, i18n.current())
+        hg.font_manager.has_cjk_font = lambda r: False
+        i18n.set_lang("zh", None, persist=False)
+        try:
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            self.assertEqual(i18n.current(), "en")
+            self.assertTrue(gui._font_fallback)
+        finally:
+            hg.font_manager.has_cjk_font, old_lang = old[0], old[1]
+            i18n.set_lang(old_lang, None, persist=False)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_english_fallback_when_no_cjk_font", e)
+
     def test_windowed_chat_and_toggle_geometry(self):
         if _SKIP_GUI:
             self.skipTest("HARNESS_SKIP_GUI=1")
