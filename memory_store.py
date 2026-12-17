@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -134,10 +136,36 @@ def _fresh_id(used: set[str]) -> str:
 
 
 def _atomic_write(path: Path, text: str):
-    """原子写：先写临时文件再 replace，崩溃不会留下截断的目标文件。"""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    """原子写：先写临时文件再 replace，崩溃不会留下截断的目标文件。
+
+    两个跨平台/并发细节：
+    * 临时文件名带 pid + 线程号：多个写入者（子代理进程、GUI 线程）同时写同一个
+      文件时不会互相抢同一个 .tmp（共用临时名会互相截断，甚至一个线程 replace
+      掉另一个线程刚写好的临时文件）。
+    * Windows 上目标文件正被别处读取（GUI 面板、另一个进程）时 replace 会抛
+      PermissionError(WinError 5)；这里做有限重试再放弃，避免偶发写失败。
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    last: Exception | None = None
+    for attempt in range(6):
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(0.02 * (attempt + 1))
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise last if last is not None else OSError("atomic write failed")
 
 
 @dataclass
@@ -755,11 +783,15 @@ class MemoryStore:
         return {"ok": True, "pending": True, "pid": pid, "op": op, "file": file}
 
     def list_pending(self) -> list[dict]:
-        p = self._pending_path()
-        if not p.is_file():
-            return []
+        # 读也走同一把锁：写入方在锁内做 tmp+replace，锁外读会撞上 Windows 的
+        # 「目标文件正被占用 → replace 报 WinError 5」。RLock 可重入，锁内调用无妨。
+        with self._lock:
+            p = self._pending_path()
+            if not p.is_file():
+                return []
+            raw = p.read_text(encoding="utf-8", errors="replace")
         out = []
-        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        for ln in raw.splitlines():
             m = _PEND_RE.match(ln.strip())
             if not m:
                 continue
@@ -939,9 +971,7 @@ class MemoryStore:
                         relabeled += 1
                     used.add(it.entry.id)
             body = doc.render() if relabeled else raw.rstrip() + "\n"
-            tmp = p.with_suffix(".md.tmp")
-            tmp.write_text(body, encoding="utf-8")
-            tmp.replace(p)
+            _atomic_write(p, body)
             self._touch(name)
             self._write_index()
             try:
