@@ -556,6 +556,7 @@ class RoundWidget(tk.Canvas):
             self._active_fill = fill
         if fg is not None:
             self._fg = fg
+            self._active_fg = fg
         if font is not None:
             self._font = tkfont.Font(font=font)
         self.draw()
@@ -660,6 +661,29 @@ def _audit_parts(e: dict) -> str:
         label = t("k." + k) if ("k." + k) in i18n.TEXT else k
         parts.append(f"{label}={_audit_value(v)}")
     return " · ".join(parts)
+
+
+_DANGER_CMD_RE = re.compile(
+    r"(?i)(?:"
+    r"\brm\s|\bsudo\b|\bdoas\b|\bshutdown\b|\breboot\b|\bhalt\b|\bpoweroff\b|"
+    r"\bmkfs(?:\.\w+)?\b|\bfdisk\b|\bparted\b|\bdiskutil\s+erase\b|"
+    r"\bformat\s+[a-z]:|\bdiskpart\b|\bwipefs\b|\bshred\b|"
+    r"\bdel\s+/[fsq]|\berase\s+/[fsq]|\brd\s+/s|\brmdir\s+/s|"
+    r"\btaskkill\b|\bkill(?:all)?\s+-9\b|\bpkill\b|"
+    r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f)|"
+    r"\b(?:chmod|chown|chgrp)\s+-R\b|"
+    r"(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python)\b|"
+    r">\s*/dev/(?:sd|disk|nvme|rdisk)|"
+    r"\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir)\s*\(|"
+    r"\bsubprocess\.[a-z]+\s*\([^\n)]*(?:\brm\b|\bdd\b|\bmkfs\b)"
+    r")")
+
+
+def _is_high_risk(kind: str, detail: str) -> bool:
+    """执行确认的风险分级：只用于 UI 区分，不改变是否允许执行。"""
+    if kind not in ("bash", "cmd", "python"):
+        return False
+    return bool(_DANGER_CMD_RE.search(str(detail or "")))
 
 
 class HarnessGUI:
@@ -987,6 +1011,8 @@ class HarnessGUI:
         s.configure("Settings.Field.TLabel", background=CARD, foreground=TEXT,
                     font=(UI_FONT, 11))
         s.configure("Settings.Section.TLabel", background=CARD, foreground=CYAN_DARK,
+                    font=(UI_FONT, 11, "bold"))
+        s.configure("Danger.TLabel", background=CARD, foreground=WARN_FG,
                     font=(UI_FONT, 11, "bold"))
         s.configure("TLabel", background=BG, foreground=TEXT, font=(UI_FONT, 11))
         # 输入框（设置页等 ttk.Entry）：跟随主题，深色主题不再刺眼白底。
@@ -1323,10 +1349,13 @@ class HarnessGUI:
         self.confirm_bar = tk.Frame(area, bg=CARD)
         self.confirm_lbl = ttk.Label(self.confirm_bar, text="", style="Field.TLabel")
         self.confirm_lbl.pack(side="left", padx=14, pady=8)
-        self._btn(self.confirm_bar, t("cancel"), self._hide_confirm, parent_bg=CARD).pack(
-            side="right", padx=(4, 14), pady=6)
-        self._btn(self.confirm_bar, t("confirm"), self._confirm_yes, kind="accent",
-                  parent_bg=CARD, radius=10).pack(side="right", padx=4, pady=6)
+        self.confirm_cancel_btn = self._btn(
+            self.confirm_bar, t("cancel"), self._hide_confirm, parent_bg=CARD)
+        self.confirm_cancel_btn.pack(side="right", padx=(4, 14), pady=6)
+        self.confirm_yes_btn = self._btn(
+            self.confirm_bar, t("confirm"), self._confirm_yes, kind="accent",
+            parent_bg=CARD, radius=10)
+        self.confirm_yes_btn.pack(side="right", padx=4, pady=6)
         self.confirm_bar.pack_forget()
 
         # 决策卡（ask_user 多选一）：独立 bar，选项按钮动态生成
@@ -3622,18 +3651,41 @@ class HarnessGUI:
         self.audit_view.configure(state="disabled")
 
     # ---------------- 提示 / 确认 ----------------
-    def _toast(self, text, error=False):
+    def _toast(self, text, error=False, ms=5000):
         self._toast_seq += 1
         seq = self._toast_seq
         self.toast_lbl.configure(text=text, fg=WARN_FG if error else MUTED)
-        self.root.after(5000, lambda: self._clear_toast(seq))
+        self.root.after(ms, lambda: self._clear_toast(seq))
+
+    def _security_warning(self, text: str):
+        """被拦截的可疑操作：给用户一个明显的红色警告（比普通提示停留更久）。"""
+        self._toast(str(text)[:240], error=True, ms=9000)
+
+    def _on_log_line(self, s: str):
+        s = str(s or "")
+        if s.startswith("[keyword_blocked]"):
+            self._security_warning(t("security.blocked_keyword", detail=s[:160]))
+        elif s.startswith("[source_blocked]"):
+            self._security_warning(t("security.blocked_source", detail=s[:160]))
+        elif s.startswith("[sandbox_blocked]"):
+            self._security_warning(t("security.blocked_sandbox", detail=s[:160]))
 
     def _clear_toast(self, seq):
         if seq == self._toast_seq:
             self.toast_lbl.configure(text="", fg=MUTED)
 
+    def _reset_confirm_style(self):
+        """恢复到普通确认样式（普通/高危共用同一条 bar）。"""
+        try:
+            self.confirm_lbl.configure(style="Field.TLabel")
+            self.confirm_yes_btn.set_text(t("confirm"))
+            self.confirm_yes_btn.set_colors(fill=CYAN, fg=NAVY_DEEP)
+        except Exception as e:
+            error_log.swallow("harness_gui._reset_confirm_style", e)
+
     def _confirm(self, text, action):
         self._pending_action = action
+        self._reset_confirm_style()
         self.confirm_lbl.configure(text=text)
         self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
@@ -3643,9 +3695,11 @@ class HarnessGUI:
         if ev is not None:
             self._exec_confirm_event = None
             self._exec_confirm_result = False
+            self._reset_confirm_style()
             ev.set()
             return
         self._pending_action = None
+        self._reset_confirm_style()
         self.confirm_bar.pack_forget()
 
     def _confirm_yes(self):
@@ -3654,6 +3708,7 @@ class HarnessGUI:
         if ev is not None:
             self._exec_confirm_event = None
             self._exec_confirm_result = True
+            self._reset_confirm_style()
             ev.set()
             return
         action = self._pending_action
@@ -3668,9 +3723,20 @@ class HarnessGUI:
         # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
         label = t(f"confirm.kind.{kind}") if kind in (
             "bash", "cmd", "python", "memory", "mcp", "history") else kind
-        preview = str(detail).replace("\n", " ")[:180]
+        high = _is_high_risk(kind, detail)
+        preview = str(detail).replace("\n", " ")[:(300 if high else 180)]
         # history 用自己的句式（"执行 翻查…"读起来别扭）
-        tpl = "confirm.history" if kind == "history" else "confirm.exec"
+        if kind == "history":
+            tpl = "confirm.history"
+        elif high:
+            tpl = "confirm.exec_danger"
+        else:
+            tpl = "confirm.exec"
+        self._reset_confirm_style()
+        if high:
+            self.confirm_lbl.configure(style="Danger.TLabel")
+            self.confirm_yes_btn.set_text(t("confirm.allow_anyway"))
+            self.confirm_yes_btn.set_colors(fill=WARN_FG, fg="white")
         self.confirm_lbl.configure(text=t(tpl, label=label, preview=preview))
         self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
@@ -6679,7 +6745,7 @@ class HarnessGUI:
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
-                    pass
+                    self._on_log_line(str(payload or ""))
                 elif kind == "stream":
                     if not self._readonly_viewing():
                         self._stream_append(str(payload or ""))

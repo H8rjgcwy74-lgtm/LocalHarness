@@ -2649,6 +2649,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 # 完整保留 stdout/stderr：截断会丢掉 cat/grep 等命令的关键行。
                 out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
                                           if r.stderr else "")
+                err_l = (r.stderr or "").lower()
+                if (st.effective != "off" and r.returncode != 0
+                        and ("operation not permitted" in err_l
+                             or "permission denied" in err_l)):
+                    emit(f"[sandbox_blocked] tool={kind}\n")
                 emit(f"[{kind}] rc={r.returncode} sandbox={st.effective} cmd={command[:120]}\n")
                 if audit is not None:
                     try:
@@ -2703,6 +2708,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 # 完整保留 stdout/stderr，便于模型拿到全部打印结果。
                 out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
                                           if r.stderr else "")
+                err_l = (r.stderr or "").lower()
+                if (st.effective != "off" and r.returncode != 0
+                        and ("operation not permitted" in err_l
+                             or "permission denied" in err_l)):
+                    emit("[sandbox_blocked] tool=python\n")
                 emit(f"[run_python] rc={r.returncode} sandbox={st.effective} code={code[:120]}\n")
                 if audit is not None:
                     try:
@@ -4117,6 +4127,15 @@ class Agent:
             text = "[JOB_ERROR] " + text
         if not text.strip():
             text = f"[JOB_RESULT] empty output (rc={rc}, {elapsed}s)"
+        err_l = (err or "").lower()
+        if (st is not None and st.effective != "off" and rc != 0
+                and ("operation not permitted" in err_l
+                     or "permission denied" in err_l)):
+            if emit:
+                try:
+                    emit("[sandbox_blocked] tool=spawn_job\n")
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._run_exec", e)
         # 审计 exec 事件（带 digest，不记原始命令全文）
         if self.audit is not None:
             try:

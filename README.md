@@ -559,6 +559,8 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 **执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=narrow` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套窄口径路径拒绝：macOS 用系统 `sandbox-exec`，Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`）。被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 与家目录其它文件不受影响。沙箱不可用时默认退回逐条确认（`HARNESS_SANDBOX_FALLBACK=fail` 可直接拒绝执行）；Windows 目前只有环境清洗。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
 
+**高危确认与拦截警告**：`rm -rf`、`sudo`、`dd`、`mkfs`、`curl … | sh`、`git reset --hard` 等命令的确认条会用红色「高危命令 / 仍然允许」样式，和普通确认区分；agent 被关键词、源码或执行沙箱拦截时，界面会弹出红色警告并写入审计。
+
 > ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门 + 窄口径执行沙箱约束，但仍无法做到命令级绝对路径拦截（例如运行时变量或外部文件才求值的路径）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
 
 > ⚠️ MCP 提示：MCP server 是**以你的账户权限运行的外部进程**——工作区限制、禁区目录、skills 只读对它都不适用（它想读 `.env` 也能读）。本项目能做的是：只注册你勾选的工具、每次调用要你点头、结果一律当不可信数据、配置与日志对 agent 不可写。**只连你信任的 server**。

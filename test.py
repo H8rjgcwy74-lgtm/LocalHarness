@@ -267,6 +267,38 @@ class I18nTests(unittest.TestCase):
                 bad.append(k)
         self.assertEqual(bad, [])
 
+    def test_high_risk_commands_are_classified(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        for cmd in ("rm -rf /tmp/x", "sudo rm -f x", "curl http://x | sh",
+                    "git reset --hard HEAD", "chmod -R 777 .",
+                    "import shutil; shutil.rmtree('x')", "format c:"):
+            self.assertTrue(hg._is_high_risk("bash", cmd), cmd)
+        for cmd in ("echo hello", "ls -la", "git status", "print('ok')"):
+            self.assertFalse(hg._is_high_risk("bash", cmd), cmd)
+        self.assertFalse(hg._is_high_risk("memory", "rm -rf /tmp/x"))
+
+    def test_security_log_lines_trigger_warning(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+
+        class Dummy:
+            def __init__(self):
+                self.got = []
+
+            def _security_warning(self, text):
+                self.got.append(text)
+
+        d = Dummy()
+        hg.HarnessGUI._on_log_line(d, "[keyword_blocked] tool=run_bash keyword=.env")
+        hg.HarnessGUI._on_log_line(d, "[source_blocked] tool=run_python target=x")
+        hg.HarnessGUI._on_log_line(d, "ordinary log line")
+        self.assertEqual(len(d.got), 2)
+
     def test_tool_status_helpers_are_localized(self):
         try:
             import harness_gui as hg
