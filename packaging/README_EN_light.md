@@ -70,7 +70,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 |---|---|---|---|
 | macOS | Double-click `make_app.command` | `Local Harness.app` (can stay in the Dock) | `assets/logo.icns` |
 | Windows | Double-click `make_app.bat` | `Local Harness.lnk` (pin to taskbar/Start) | `assets/logo.ico` |
-| Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo.png` |
+| Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo_linux.png` |
 
 - The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch, so after launching once via the starter you can just double-click the app.
 - Adding `--install` attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.

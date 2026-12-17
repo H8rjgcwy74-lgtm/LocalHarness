@@ -37,6 +37,50 @@ def _need_pillow():
         raise SystemExit(1)
 
 
+
+
+def _desktop_tile(size: int = 1024):
+    """Windows/Linux 桌面图标：仿 macOS 的浅灰圆角底 + 透明 logo。
+
+    macOS 26 会自己合成这个底色，所以 macOS 仍用透明 logo.icns；
+    Windows/Linux 不会，这里把同一观感烘焙进 ICO / Linux PNG。
+    """
+    from PIL import Image, ImageDraw, ImageFilter
+    S = 1024
+    margin, radius = 44, 210
+    box = (margin, margin, S - margin, S - margin)
+    # 自上而下的浅灰渐变，接近 macOS 自动底色
+    grad = Image.new("RGBA", (S, S))
+    g = ImageDraw.Draw(grad)
+    c0, c1 = (246, 246, 246), (214, 214, 214)
+    for y in range(S):
+        t = y / (S - 1)
+        c = tuple(round(c0[i] * (1 - t) + c1[i] * t) for i in range(3))
+        g.line([(0, y), (S, y)], fill=c + (255,))
+    # 左上柔和高光
+    hl = Image.new("L", (S, S), 0)
+    dh = ImageDraw.Draw(hl)
+    dh.ellipse((-260, -340, 760, 520), fill=70)
+    hl = hl.filter(ImageFilter.GaussianBlur(120))
+    white = Image.new("RGBA", (S, S), (255, 255, 255, 0))
+    white.putalpha(hl)
+    grad = Image.alpha_composite(grad, Image.composite(
+        white, Image.new("RGBA", (S, S), (0, 0, 0, 0)), hl.point(lambda v: 255 if v else 0)))
+    # 细边
+    border = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(border).rounded_rectangle(
+        box, radius=radius, outline=(255, 255, 255, 90), width=3)
+    grad = Image.alpha_composite(grad, border)
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(box, radius=radius, fill=255)
+    grad.putalpha(mask)
+    hi = Image.open(HI).convert("RGBA")
+    target = int((S - 2 * margin) * 0.62)
+    logo = hi.resize((target, target), Image.LANCZOS)
+    grad.alpha_composite(logo, ((S - target) // 2, (S - target) // 2))
+    return grad.resize((size, size), Image.LANCZOS) if size != S else grad
+
+
 def make_png_assets():
     """从高分辨率透明源生成各平台需要的 PNG。"""
     _need_pillow()
@@ -47,16 +91,16 @@ def make_png_assets():
     hi = Image.open(HI).convert("RGBA")
     hi.resize((180, 180), Image.LANCZOS).save(ASSETS / "logo.png")
     hi.resize((64, 64), Image.LANCZOS).save(ASSETS / "logo_icon.png")
+    _desktop_tile(512).save(ASSETS / "logo_linux.png")
     print("  PNG 资源已更新")
 
 
 def make_ico():
-    """Windows 快捷方式用的多尺寸 ICO。"""
+    """Windows 快捷方式用的多尺寸 ICO（带仿 macOS 浅灰底）。"""
     _need_pillow()
-    from PIL import Image
-    hi = Image.open(HI).convert("RGBA")
+    tile = _desktop_tile(1024)
     sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    hi.save(ASSETS / "logo.ico", format="ICO", sizes=sizes)
+    tile.save(ASSETS / "logo.ico", format="ICO", sizes=sizes)
     print(f"  {ASSETS / 'logo.ico'}")
 
 
@@ -239,7 +283,7 @@ def make_linux_desktop(install: bool = False):
     entry = ROOT / f"{APP_NAME}.desktop"
     entry.write_text(DESKTOP.format(
         exec_path=str(ROOT / "start.sh"), root=str(ROOT),
-        icon=str(ASSETS / "logo.png")), encoding="utf-8")
+        icon=str(ASSETS / "logo_linux.png")), encoding="utf-8")
     entry.chmod(0o755)
     print(f"  {entry}")
     if install and sys.platform.startswith("linux"):

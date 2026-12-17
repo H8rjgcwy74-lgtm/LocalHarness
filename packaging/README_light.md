@@ -71,7 +71,7 @@
 |---|---|---|---|
 | macOS | 双击 `make_app.command` | `Local Harness.app`（Dock 可常驻） | `assets/logo.icns` |
 | Windows | 双击 `make_app.bat` | `Local Harness.lnk`（可固定到任务栏/开始菜单） | `assets/logo.ico` |
-| Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo.png` |
+| Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo_linux.png` |
 
 - 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本。`start.command/.bat/sh` 首次启动会自动调用它生成外壳，所以双击启动器一次后即可一直双击应用启动。
 - 加 `--install` 会尝试装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
