@@ -148,6 +148,9 @@ _SECRET_EXACT = {
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DASHSCOPE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
     "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    # 不是密钥本身，但能让子进程借用用户的 SSH agent / askpass 凭证。
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS",
+    "GIT_ASKPASS",
 }
 
 
@@ -155,8 +158,9 @@ def sanitize_env(env: dict[str, str] | None = None,
                  allow: set[str] | list[str] | tuple[str, ...] = ()) -> tuple[dict[str, str], int]:
     """复制一份环境并剔除密钥类变量，返回 (env, 剔除数量)。
 
-    采用“按名字剔除”而不是白名单重写：保留 PATH/HOME/代理/SSH_AUTH_SOCK 等，
-    避免把 git/ssh/pip 的正常用法一起弄坏。值不做任何改写。
+    采用“按名字剔除”而不是白名单重写：保留 PATH/HOME/普通代理等；
+    SSH_AUTH_SOCK / SSH_ASKPASS / GIT_ASKPASS 等凭证转发变量默认剔除，
+    需要时可用 allow（HARNESS_EXEC_ENV_ALLOW）显式加回。值不做任何改写。
     """
     src = dict(os.environ if env is None else env)
     allowed = {str(x) for x in allow if str(x).strip()}
@@ -198,8 +202,10 @@ def status(ws: Path, values: dict | None = None) -> SandboxStatus:
     values = values or {}
     requested = str(values.get("HARNESS_EXEC_SANDBOX", "narrow") or "narrow").strip().lower()
     if requested not in REQUESTED_MODES:
-        # full 属于 L2，本期未实现；非法值按 narrow 处理，交给可用性检测。
-        requested = "narrow" if requested == "full" else "narrow"
+        # full 属于 L2，本期未实现；非法值统一按 narrow 处理，交给可用性检测。
+        if requested == "full":
+            error_log.swallow("sandbox.status", "HARNESS_EXEC_SANDBOX=full is not implemented; using narrow")
+        requested = "narrow"
     if requested == "off":
         return SandboxStatus("off", "off", "none", "disabled")
 
@@ -275,7 +281,15 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
     # 文件：用 /dev/null 遮蔽；目录：tmpfs 空目录（写入不落在真实目录）
     for p in paths["read_deny"]:
         if not p.exists():
-            continue
+            # SQLite WAL/SHM 启动时可能还没创建；先补空占位再遮蔽，
+            # 否则 GUI 稍后写出的 WAL 会在子进程里可见（Linux 竞态）。
+            if p.name in ("harness.db-wal", "harness.db-shm"):
+                try:
+                    p.touch(exist_ok=True)
+                except OSError:
+                    continue
+            else:
+                continue
         if p.is_dir():
             args += ["--tmpfs", str(p)]
         else:

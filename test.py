@@ -274,8 +274,8 @@ class SandboxTests(Base):
         }, [])
         self.assertIn("PATH", env)
         self.assertIn("HOME", env)
-        self.assertIn("SSH_AUTH_SOCK", env)
-        self.assertIn("GIT_ASKPASS", env)
+        self.assertNotIn("SSH_AUTH_SOCK", env)
+        self.assertNotIn("GIT_ASKPASS", env)
         self.assertIn("GPG_KEY", env)
         self.assertIn("SIGNING_KEY", env)
         self.assertNotIn("OPENAI_API_KEY", env)
@@ -287,7 +287,11 @@ class SandboxTests(Base):
         self.assertNotIn("AUTHORIZATION", env)
         self.assertNotIn("NPM_CONFIG__AUTH", env)
         self.assertIn("NO_PROXY", env)
-        self.assertEqual(removed, 8)
+        self.assertEqual(removed, 10)
+        env2, removed2 = sandbox.sanitize_env(
+            {"SSH_AUTH_SOCK": "/tmp/s", "PATH": "/bin"}, ["SSH_AUTH_SOCK"])
+        self.assertIn("SSH_AUTH_SOCK", env2)
+        self.assertEqual(removed2, 0)
 
     def test_protected_paths_exclude_workspace_from_source_rule(self):
         import sandbox
@@ -334,6 +338,18 @@ class SandboxTests(Base):
         self.assertIn(allow, profile)
         self.assertLess(profile.index(deny), profile.index(allow))
         self.assertLess(profile.index(allow), profile.index(str(ws / "audit")))
+
+    def test_bwrap_masks_missing_sqlite_wal_files(self):
+        import sandbox
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_sbx_wal_"))
+        db = ws / "harness.db"
+        db.write_text("", encoding="utf-8")
+        st = sandbox.SandboxStatus("narrow", "narrow", "bwrap", "", "/bin/true")
+        argv = sandbox._bwrap_argv(["true"], ws, st)
+        for name in ("harness.db-wal", "harness.db-shm"):
+            p = str((ws / name).resolve())
+            self.assertIn(p, argv)
+            self.assertTrue((ws / name).exists())
 
     def test_readonly_whitelist_rejects_file_reading_options(self):
         if os.name == "nt":
@@ -1689,6 +1705,11 @@ class ConfigHelperTests(unittest.TestCase):
         self.assertEqual(d["HARNESS_SANDBOX_BWRAP"], "")
         self.assertEqual(d["HARNESS_DENY_DIRS"], '[\"/tmp/a#b\"]')
         self.assertEqual(d["HARNESS_BLOCK_KEYWORDS"], ".env,sk-")
+        example = (pathlib.Path(__file__).resolve().parent / ".env.example").read_text(encoding="utf-8")
+        parsed = config_store._parse(example)
+        self.assertEqual(parsed.get("HARNESS_EXEC_ENV_CLEAN"), "1")
+        self.assertEqual(parsed.get("HARNESS_SANDBOX_BWRAP"), "")
+        self.assertEqual(parsed.get("HARNESS_SANDBOX_FALLBACK"), "confirm")
 
     def test_close_to_background_defaults_and_override(self):
         import config_store as cs
