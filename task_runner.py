@@ -26,6 +26,7 @@ from typing import Any, Callable
 import error_log
 
 MAX_KEPT_RUNS = 200          # 索引里最多保留多少条已结束任务
+CANCEL_FINALIZE_SECONDS = 1.5  # cancel 后等执行器收尾的上限；超时强制落 cancelled
 
 
 def _now() -> str:
@@ -400,6 +401,23 @@ class TaskRunner:
             self._cond.notify_all()
             self._prune()
 
+    def _cancel_watchdog(self, run_id: str):
+        """取消后给执行器一点收尾时间；Windows 上 taskkill 之后线程可能晚于
+        测试/界面轮询才退出，不能让状态无限停在 running。"""
+        deadline = time.monotonic() + max(0.05, CANCEL_FINALIZE_SECONDS)
+        while time.monotonic() < deadline:
+            with self._lock:
+                rec = self._runs.get(run_id)
+                if rec is None or rec.get("status") not in ("pending", "running"):
+                    return
+            time.sleep(0.05)
+        with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is None or rec.get("status") not in ("pending", "running"):
+                return
+        # _finish 自身幂等；执行器稍后返回时会发现状态已终结而不再收尾。
+        self._finish(run_id, "", ok=False, cancelled=True)
+
     def cancel(self, run_id: str) -> bool:
         with self._lock:
             rec = self._runs.get(run_id)
@@ -415,6 +433,9 @@ class TaskRunner:
         # 杀整个进程组——bash 命令常派生子进程，只杀主进程会留孤儿。
         if proc is not None:
             self._kill_proc(proc)
+        # 不让状态卡在 running：给执行器 1.5s 自己收尾，超时强制终结。
+        threading.Thread(target=self._cancel_watchdog, args=(run_id,),
+                         daemon=True, name=f"lh-cancel-{run_id[:8]}").start()
         return True
 
     def inject_user(self, text: str, session_id: str = ""):

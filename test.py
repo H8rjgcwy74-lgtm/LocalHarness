@@ -76,6 +76,42 @@ class PathAndToolTests(Base):
         self.assertFalse(h.invoke({"path": ".env"})["ok"])
 
 
+class ToolPolicyTests(Base):
+    def test_full_access_is_captured_per_toolset(self):
+        outside = self.ws.parent / f"outside_{self.ws.name}.txt"
+        try:
+            full = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                                  full_access=True)
+            limited = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                                     full_access=False)
+            write_full = next(t for t in full if t.name == "write_file")
+            write_limited = next(t for t in limited if t.name == "write_file")
+
+            self.assertTrue(write_full.invoke(
+                {"path": str(outside), "content": "full"})["ok"])
+            self.assertTrue(outside.is_file())
+            self.assertFalse(write_limited.invoke(
+                {"path": str(outside), "content": "limited"})["ok"])
+            self.assertTrue(write_limited.invoke(
+                {"path": "workspace/inside.txt", "content": "inside"})["ok"])
+        finally:
+            outside.unlink(missing_ok=True)
+
+    def test_keyword_gate_covers_plain_file_writers(self):
+        tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                               block_keywords=".env,sk-")
+        by = {t.name: t for t in tools}
+        self.assertTrue(by["write_file"].invoke(
+            {"path": "workspace/a.txt", "content": "token=.env"})["blocked"])
+        self.assertTrue(by["append_to_file"].invoke(
+            {"path": "workspace/a.txt", "content": "sk-secret"})["blocked"])
+        self.assertTrue(by["write_document"].invoke(
+            {"path": "workspace/a.docx", "kind": "docx",
+             "spec": {"title": ".env"}})["blocked"])
+        self.assertTrue(by["edit_file"].invoke(
+            {"path": "workspace/a.txt", "old": "x", "new": "sk-secret"})["blocked"])
+
+
 class KeywordNormalizeTests(Base):
     """执行类工具的关键词闸门：先做词法还原再匹配（拼接/编码绕法）。"""
 
@@ -1056,6 +1092,37 @@ class TaskRunnerTests(Base):
             time.sleep(0.02)
         self.assertEqual(r.detail(rec["id"])["status"], "cancelled")
         r.shutdown()
+
+    def test_cancel_forces_terminal_state_if_executor_stalls(self):
+        from task_runner import TaskRunner
+        import task_runner
+        r = TaskRunner(self.ws)
+        started = threading.Event()
+        release = threading.Event()
+
+        def ex(p, rid, ev, payload):
+            started.set()
+            release.wait(5)
+            return "late"
+
+        old_timeout = task_runner.CANCEL_FINALIZE_SECONDS
+        task_runner.CANCEL_FINALIZE_SECONDS = 0.1
+        try:
+            r.set_exec_executor(ex)
+            rec = r.submit("job", kind="exec", payload={})
+            self.assertTrue(started.wait(2))
+            self.assertTrue(r.cancel(rec["id"]))
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                if (r.detail(rec["id"]) or {}).get("status") == "cancelled":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(r.detail(rec["id"])["status"], "cancelled")
+            self.assertFalse(r.cancel(rec["id"]))
+        finally:
+            task_runner.CANCEL_FINALIZE_SECONDS = old_timeout
+            release.set()
+            r.shutdown()
 
     def test_delete_refuses_active_and_inbox_is_idempotent(self):
         from task_runner import TaskRunner

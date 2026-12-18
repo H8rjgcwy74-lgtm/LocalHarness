@@ -21,6 +21,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -423,23 +424,25 @@ def _scan_speech_models(cfg_bundle: str = "") -> list[dict]:
         if (p / "llm.safetensors").is_file():
             add(p, "bundle", "cosyvoice")
 
-    # 2) speech CLI 下载缓存（HF 结构：models/<org>/<repo>）
-    cache = Path.home() / "Library" / "Caches" / "qwen3-speech" / "models"
-    try:
-        for org in sorted(cache.iterdir()):
-            if not org.is_dir():
-                continue
-            for repo in sorted(org.iterdir()):
-                if not repo.is_dir():
-                    continue
-                if _dir_size(repo) < 20 * 1024 * 1024:   # 空壳/半截下载
-                    continue
-                eng = _engine_of(repo.name)
-                if not eng:                              # speaker 编码器等组件
-                    continue
-                add(repo, "cache", eng)
-    except Exception as e:
-        error_log.swallow("backends._scan_speech_models", e)
+    # 2) speech CLI 下载缓存（HF 结构：models/<org>/<repo>）；仅 macOS 有这个路径
+    if sys.platform == "darwin":
+        cache = Path.home() / "Library" / "Caches" / "qwen3-speech" / "models"
+        if cache.is_dir():
+            try:
+                for org in sorted(cache.iterdir()):
+                    if not org.is_dir():
+                        continue
+                    for repo in sorted(org.iterdir()):
+                        if not repo.is_dir():
+                            continue
+                        if _dir_size(repo) < 20 * 1024 * 1024:   # 空壳/半截下载
+                            continue
+                        eng = _engine_of(repo.name)
+                        if not eng:                              # speaker 编码器等组件
+                            continue
+                        add(repo, "cache", eng)
+            except Exception as e:
+                error_log.swallow("backends._scan_speech_models", e)
 
     # 3) 标准 HuggingFace 缓存（refs 目录没有权重，只有 snapshot 才算）
     hub = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")) / "hub"
