@@ -28,6 +28,13 @@ ASSETS = ROOT / "assets"
 APP_NAME = "Local Harness"
 HI = ASSETS / "logo_hi.png"
 
+# Windows 控制台可能是 cp1252/GBK；路径含中文时 print 不能因编码错误中断。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, OSError, ValueError):
+        continue
+
 
 def _need_pillow():
     try:

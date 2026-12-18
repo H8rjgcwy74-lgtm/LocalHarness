@@ -10,6 +10,7 @@ i18n.py — Local Harness 界面双语字典（中文 / English）。
 
 from __future__ import annotations
 import error_log
+from atomic_write import atomic_write
 
 import os
 from pathlib import Path
@@ -836,11 +837,7 @@ def _write_env(path: Path, lang: str) -> None:
             out.append(line)
     if not found:
         out.append(f"HARNESS_LANG={lang}")
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except Exception as e:
-        error_log.swallow("i18n._write_env", e)
+    atomic_write(path, "\n".join(out) + "\n", mode=0o600, unique=False)
 
 
 def t(key: str, **kwargs: Any) -> str:

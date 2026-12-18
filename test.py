@@ -136,6 +136,10 @@ class AtomicWriteTests(unittest.TestCase):
                 for _ in range(80):
                     try:
                         target.read_text(encoding="utf-8")
+                    except PermissionError:
+                        # Windows 上读取方偶尔会撞上 replace 的短暂锁；真实调用点
+                        # （TaskRunner.detail）已内存优先，不应把读方异常算写失败。
+                        continue
                     except Exception as e:
                         errors.append(e)
 
