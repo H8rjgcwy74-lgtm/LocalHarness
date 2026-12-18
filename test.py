@@ -336,6 +336,8 @@ class SandboxTests(Base):
         self.assertLess(profile.index(allow), profile.index(str(ws / "audit")))
 
     def test_readonly_whitelist_rejects_file_reading_options(self):
+        if os.name == "nt":
+            self.skipTest("readonly auto-approve is POSIX-only")
         import harness_core as hc
         ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_ro_"))
         self.assertIsNotNone(hc._safe_readonly_argv("cat workspace/a.txt", ws))
