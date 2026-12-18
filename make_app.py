@@ -333,6 +333,22 @@ def win_shortcut_spec(root: Path | None = None) -> tuple[Path, str, int]:
     return root / "start.bat", "", 1
 
 
+def _shortcut_link_path(link: Path) -> tuple[Path, Path | None]:
+    """中文/非 ASCII 最终路径先写到 ASCII 临时 .lnk，再移动过去。
+
+    某些 Windows + PowerShell 5.1 组合下 WScript.Shell.Save() 对非 ASCII
+    目标路径会失败；先把 COM 的落点放在纯 ASCII 临时目录，最后用 Python
+    移动，目标快捷方式内容仍由 PowerShell 正常生成。
+    """
+    if str(link).isascii():
+        return link, None
+    fd, name = tempfile.mkstemp(prefix="lh_link_", suffix=".lnk")
+    os.close(fd)
+    tmp = Path(name)
+    tmp.unlink(missing_ok=True)
+    return tmp, tmp
+
+
 def _encode_shortcut_ps(ps: str) -> str:
     """把 PowerShell 脚本编码成 -EncodedCommand 参数。
 
@@ -350,8 +366,9 @@ def make_win_shortcut(install: bool = False):
     link = ROOT / f"{APP_NAME}.lnk"
     target, arguments, window_style = win_shortcut_spec()
 
+    link_to_create, move_from = _shortcut_link_path(link)
     ps = PS_CREATE_LINK.format(
-        link=_ps_lit(link), target=_ps_lit(target), root=_ps_lit(ROOT),
+        link=_ps_lit(link_to_create), target=_ps_lit(target), root=_ps_lit(ROOT),
         arguments=_ps_lit(arguments), icon=_ps_lit(f"{ASSETS / 'logo.ico'},0"),
         window_style=window_style)
     try:
@@ -362,10 +379,19 @@ def make_win_shortcut(install: bool = False):
         if r.returncode != 0:
             detail = (r.stderr or r.stdout or "unknown PowerShell error").strip()
             raise RuntimeError(detail[:300])
+        if not link_to_create.is_file():
+            raise RuntimeError(f"PowerShell returned success but shortcut is missing: {link_to_create}")
+        if move_from is not None:
+            shutil.move(str(link_to_create), str(link))
         if not link.is_file():
-            raise RuntimeError(f"PowerShell returned success but shortcut is missing: {link}")
+            raise RuntimeError(f"shortcut move failed: {link}")
         print(f"  {link}")
     except Exception as e:
+        if move_from is not None:
+            try:
+                link_to_create.unlink(missing_ok=True)
+            except OSError:
+                pass
         print(f"  ⚠️ 快捷方式生成失败: {e}")
     if install:
         desktop = Path.home() / "Desktop"
