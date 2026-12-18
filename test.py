@@ -266,6 +266,11 @@ class SandboxTests(Base):
             "GIT_ASKPASS": "/usr/bin/askpass", "LOCAL_API_KEY": "local",
             "GPG_KEY": "A1B2C3", "SIGNING_KEY": "A1B2C3",
             "HARNESS_ALLOW_EXEC": "1",
+            "HTTP_PROXY": "http://user:pass@proxy:8080",
+            "DATABASE_URL": "postgres://u:p@db/x",
+            "AUTHORIZATION": "Bearer sk-abc",
+            "NPM_CONFIG__AUTH": "base64",
+            "NO_PROXY": "localhost",
         }, [])
         self.assertIn("PATH", env)
         self.assertIn("HOME", env)
@@ -277,7 +282,12 @@ class SandboxTests(Base):
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
         self.assertNotIn("LOCAL_API_KEY", env)
-        self.assertEqual(removed, 4)
+        self.assertNotIn("HTTP_PROXY", env)
+        self.assertNotIn("DATABASE_URL", env)
+        self.assertNotIn("AUTHORIZATION", env)
+        self.assertNotIn("NPM_CONFIG__AUTH", env)
+        self.assertIn("NO_PROXY", env)
+        self.assertEqual(removed, 8)
 
     def test_protected_paths_exclude_workspace_from_source_rule(self):
         import sandbox
@@ -307,6 +317,33 @@ class SandboxTests(Base):
             self.assertIn("--tmpfs", argv)
             self.assertIn(str(ws / "audit"), argv)
             self.assertEqual(argv[-3:], ["/bin/sh", "-c", "echo x"])
+
+    def test_profile_denies_program_root_but_allows_workspace(self):
+        import sandbox
+        import harness_core as hc
+        ws = hc.program_roots()[0] / "data"
+        st = sandbox.status(ws, self.VALS)
+        if st.provider != "seatbelt":
+            self.skipTest("macOS seatbelt only")
+        profile = sandbox.sbpl_profile(ws)
+        root = str(hc.program_roots()[0].resolve())
+        ws_r = str(ws.resolve())
+        deny = f'(deny file-write* (subpath "{root}"))'
+        allow = f'(allow file-write* (subpath "{ws_r}"))'
+        self.assertIn(deny, profile)
+        self.assertIn(allow, profile)
+        self.assertLess(profile.index(deny), profile.index(allow))
+        self.assertLess(profile.index(allow), profile.index(str(ws / "audit")))
+
+    def test_readonly_whitelist_rejects_file_reading_options(self):
+        import harness_core as hc
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_ro_"))
+        self.assertIsNotNone(hc._safe_readonly_argv("cat workspace/a.txt", ws))
+        for cmd in ("file --files-from=/etc/hosts",
+                    "wc --files0-from=/etc/hosts",
+                    "grep -f /etc/passwd workspace/a",
+                    "cat @/etc/hosts"):
+            self.assertIsNone(hc._safe_readonly_argv(cmd, ws), cmd)
 
     def test_run_bash_denies_protected_reads_and_scrubs_env(self):
         if os.name == "nt":
@@ -500,6 +537,10 @@ class FontTests(unittest.TestCase):
             target = tmp / fm.FONT_FILENAME
             self.assertEqual(target.read_bytes(), payload)
             self.assertIsNotNone(fm.font_file_installed())
+            corrupt = bytearray(target.read_bytes())
+            corrupt[0] ^= 1
+            target.write_bytes(bytes(corrupt))
+            self.assertIsNone(fm.font_file_installed())
             target.unlink()
             fm.FONT_SHA256 = "0" * 64
             ok, err = fm.download_and_install()
@@ -551,8 +592,12 @@ class DenyDirTests(Base):
             self.assertIn("protected folder", why)
             config_store.deny_dirs = lambda values=None: [
                 {"path": str(secret), "recursive": False}]
-            self.assertEqual(hc.safe_resolve(self.ws, "secret/a.txt"),
-                             (secret / "a.txt").resolve())
+            with self.assertRaises(PermissionError):
+                hc.safe_resolve(self.ws, "secret/a.txt")
+            (secret / "sub").mkdir()
+            (secret / "sub" / "b.txt").write_text("y", encoding="utf-8")
+            self.assertEqual(hc.safe_resolve(self.ws, "secret/sub/b.txt"),
+                             (secret / "sub" / "b.txt").resolve())
             with self.assertRaises(PermissionError):
                 hc.safe_resolve(self.ws, "secret")
         finally:
@@ -1631,6 +1676,18 @@ class SingleInstanceTests(unittest.TestCase):
 
 
 class ConfigHelperTests(unittest.TestCase):
+    def test_inline_comments_are_stripped(self):
+        import config_store
+        d = config_store._parse(
+            "HARNESS_EXEC_ENV_CLEAN=1   # L0 comment\n"
+            "HARNESS_SANDBOX_BWRAP=     # optional\n"
+            "HARNESS_DENY_DIRS=[\"/tmp/a#b\"]  # JSON\n"
+            "HARNESS_BLOCK_KEYWORDS=.env,sk-\n")
+        self.assertEqual(d["HARNESS_EXEC_ENV_CLEAN"], "1")
+        self.assertEqual(d["HARNESS_SANDBOX_BWRAP"], "")
+        self.assertEqual(d["HARNESS_DENY_DIRS"], '[\"/tmp/a#b\"]')
+        self.assertEqual(d["HARNESS_BLOCK_KEYWORDS"], ".env,sk-")
+
     def test_close_to_background_defaults_and_override(self):
         import config_store as cs
         self.assertTrue(cs.close_to_background({}, "darwin"))

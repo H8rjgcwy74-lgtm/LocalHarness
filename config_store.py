@@ -185,6 +185,26 @@ def close_to_background(values: dict[str, str], platform: str | None = None) -> 
     return str(plat) == "darwin"
 
 
+def _parse_value(raw: str) -> str:
+    """去行内注释（只认空白后的 `#`，引号内的 # 保留），并去外层引号。"""
+    s = str(raw or "").strip()
+    out: list[str] = []
+    quote = ""
+    for i, ch in enumerate(s):
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+        elif ch == "#" and (i == 0 or s[i - 1].isspace()):
+            break
+        else:
+            out.append(ch)
+    return "".join(out).strip().strip('"\'')
+
+
 def _parse(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for line in text.splitlines():
@@ -194,7 +214,7 @@ def _parse(text: str) -> dict[str, str]:
         k, v = s.split("=", 1)
         k = k.strip()
         if k in DEFAULTS:
-            out[k] = v.strip().strip('"\'')
+            out[k] = _parse_value(v)
     return out
 
 

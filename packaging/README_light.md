@@ -144,7 +144,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 
 | 注册条件 | 工具 | 说明 |
 |---|---|---|
-| 常驻（16 个） | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` | `hash_file` / `compare_files` 只返回大小与摘要，不返回文件内容；`calculate` 是安全数学表达式 |
+| 常驻（17 个） | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` / `backend_status` | `hash_file` / `compare_files` 只返回大小与摘要，不返回文件内容；`calculate` 是安全数学表达式 |
 | 允许执行代码和命令行 | `run_bash`（POSIX）/ `run_cmd`（Windows，cmd.exe）/ `run_python` | 每次调用都要 GUI 确认 |
 | 允许新建技能 | `create_skill` | 只能新建，不能覆盖已有 skill、不能写 `.trusted` |
 | 允许抓取网页 | `web_fetch` | 仅公网 http(s)，防护见「技术细节 → 配置参考」 |

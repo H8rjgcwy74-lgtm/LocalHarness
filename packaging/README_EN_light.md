@@ -144,7 +144,7 @@ It covers path guards, hashing/comparison, SQLite session and audit migration, s
 
 | Registered when | Tools | Notes |
 |---|---|---|
-| Always (16) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` | `hash_file` / `compare_files` return only size and digest, never contents; `calculate` handles safe math |
+| Always (17) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` / `backend_status` | `hash_file` / `compare_files` return only size and digest, never contents; `calculate` handles safe math |
 | Code & shell execution allowed | `run_bash` (POSIX) / `run_cmd` (Windows, cmd.exe) / `run_python` | Every call needs GUI confirmation |
 | Skill creation allowed | `create_skill` | New skills only; cannot overwrite or write `.trusted` |
 | Web fetch allowed | `web_fetch` | Public http(s) only; guards in Technical Details → Configuration reference |

@@ -98,7 +98,7 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
         for entry in config_store.deny_dirs():
             if not entry.get("recursive", True):
                 continue
-            p = Path(entry["path"]).expanduser()
+            p = Path(entry["path"]).expanduser().resolve()
             read_deny.append(p)
             write_deny.append(p)
     except Exception as e:
@@ -137,7 +137,13 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
 # ---------------------------------------------------------------- L0
 _SECRET_NAME_RE = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|secret|token|passw|credential|"
-    r"private[_-]?key|encryption[_-]?key)")
+    r"private[_-]?key|encryption[_-]?key|authorization|cookie|"
+    r"npm_config__?auth)")
+# 变量名不敏感但值里带凭据：URL 的 user:pass@、Bearer、key=value。
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(?:[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"
+    r"|\bbearer\s+\S+"
+    r"|(?:password|passwd|secret|token|api[_-]?key)\s*=\s*\S+)")
 _SECRET_EXACT = {
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DASHSCOPE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
@@ -158,7 +164,8 @@ def sanitize_env(env: dict[str, str] | None = None,
     for key in list(src):
         if key in allowed:
             continue
-        if key in _SECRET_EXACT or _SECRET_NAME_RE.search(key):
+        if (key in _SECRET_EXACT or _SECRET_NAME_RE.search(key)
+                or _SECRET_VALUE_RE.search(str(src.get(key, "")))):
             src.pop(key, None)
             removed += 1
     return src, removed
@@ -224,6 +231,18 @@ def _sbpl_quote(s: str) -> str:
 def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
     paths = protected_paths(ws, env_path)
     lines = ["(version 1)", "(allow default)"]
+    ws_r = _real(ws)
+    # 源码根目录整体禁止写入（否则可在源码目录新建 sitecustomize.py 之类文件，
+    # 现有条目枚举不到）；源码模式下 workspace 位于根目录内部，再单独允许它。
+    for root in _program_roots():
+        if _under(ws_r, root):
+            q = _sbpl_quote(str(root))
+            lines.append(f'(deny file-write* (subpath "{q}"))')
+    for root in _program_roots():
+        if _under(ws_r, root):
+            q = _sbpl_quote(str(ws_r))
+            lines.append(f'(allow file-write* (subpath "{q}"))')
+            break
     for p in paths["read_deny"]:
         q = _sbpl_quote(str(p))
         lines.append(f'(deny file-read* file-write* (subpath "{q}"))')

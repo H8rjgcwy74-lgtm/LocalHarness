@@ -67,11 +67,15 @@ def install_dir() -> Path:
 def font_file_installed() -> Path | None:
     p = install_dir() / FONT_FILENAME
     try:
-        if p.is_file() and p.stat().st_size == FONT_SIZE:
-            return p
+        if not p.is_file() or p.stat().st_size != FONT_SIZE:
+            return None
+        h = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return p if h.hexdigest() == FONT_SHA256 else None
     except OSError:
-        pass
-    return None
+        return None
 
 
 def _download_one(url: str, dest: Path, progress=None, cancel=None) -> None:
