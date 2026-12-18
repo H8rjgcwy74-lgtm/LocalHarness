@@ -12,6 +12,7 @@ test.py — Local Harness 核心回归测试（标准库 unittest，无外部依
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pathlib
@@ -1669,13 +1670,10 @@ class WindowsLauncherTests(unittest.TestCase):
         self.assertEqual(make_app._ps_lit("C:\\O'Brien"),
                          "'C:\\O''Brien'")
 
-    def test_dynamic_shortcut_ps_has_bom(self):
-        tmp = make_app._write_shortcut_ps("Write-Output ok")
-        try:
-            data = tmp.read_bytes()
-            self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
-        finally:
-            tmp.unlink(missing_ok=True)
+    def test_dynamic_shortcut_ps_is_encoded_utf16(self):
+        ps = "Write-Output '本地路径'"
+        encoded = make_app._encode_shortcut_ps(ps)
+        self.assertEqual(base64.b64decode(encoded).decode("utf-16-le"), ps)
 
     def test_batch_files_enable_utf8(self):
         root = pathlib.Path(__file__).resolve().parent

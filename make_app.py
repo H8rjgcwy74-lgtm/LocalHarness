@@ -16,6 +16,7 @@ make_app.py — 把 Local Harness 变成"像一个应用"的启动器（跨平�
 
 from __future__ import annotations
 
+import base64
 import os
 import sys
 import shutil
@@ -332,16 +333,14 @@ def win_shortcut_spec(root: Path | None = None) -> tuple[Path, str, int]:
     return root / "start.bat", "", 1
 
 
-def _write_shortcut_ps(ps: str) -> Path:
-    """写临时 PowerShell 脚本。
+def _encode_shortcut_ps(ps: str) -> str:
+    """把 PowerShell 脚本编码成 -EncodedCommand 参数。
 
-    PowerShell 5.1 对无 BOM 的 UTF-8 按系统 ANSI（简中 GBK）解码；路径含中文时
-    会乱码，CreateShortcut 直接失败。动态脚本必须带 UTF-8 BOM。
+    比临时 .ps1 更稳：PowerShell 5.1 对无 BOM UTF-8 按系统 ANSI（GBK）
+    解码，中文路径会乱码；-EncodedCommand 固定按 UTF-16LE 传输，不受
+    控制台代码页和 BOM 影响。
     """
-    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False,
-                                     encoding="utf-8-sig") as f:
-        f.write(ps)
-        return Path(f.name)
+    return base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
 
 
 def make_win_shortcut(install: bool = False):
@@ -355,20 +354,19 @@ def make_win_shortcut(install: bool = False):
         link=_ps_lit(link), target=_ps_lit(target), root=_ps_lit(ROOT),
         arguments=_ps_lit(arguments), icon=_ps_lit(f"{ASSETS / 'logo.ico'},0"),
         window_style=window_style)
-    tmp = _write_shortcut_ps(ps)
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-File", str(tmp)],
+             "-EncodedCommand", _encode_shortcut_ps(ps)],
             capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             detail = (r.stderr or r.stdout or "unknown PowerShell error").strip()
             raise RuntimeError(detail[:300])
+        if not link.is_file():
+            raise RuntimeError(f"PowerShell returned success but shortcut is missing: {link}")
         print(f"  {link}")
     except Exception as e:
         print(f"  ⚠️ 快捷方式生成失败: {e}")
-    finally:
-        tmp.unlink(missing_ok=True)
     if install:
         desktop = Path.home() / "Desktop"
         if desktop.exists():
