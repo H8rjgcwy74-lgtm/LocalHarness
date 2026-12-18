@@ -405,7 +405,10 @@ class PillScrollbar(tk.Canvas):
     """
     def __init__(self, master, command=None, *, width=8, bg="#1E1E1E",
                  thumb="#6B7280", thumb_active="#8A93A0", pad=2):
-        super().__init__(master, width=width, bg=bg, highlightthickness=0, bd=0)
+        # height=1：Canvas 默认高度约 265px，会把会话列表的最小高度撑大，
+        # 窗口变矮时把底部状态/语言栏挤出侧栏。实际高度由 grid sticky='ns' 决定。
+        super().__init__(master, width=width, height=1, bg=bg,
+                         highlightthickness=0, bd=0)
         self._cmd = command
         self._bg = bg
         self._thumb = thumb
