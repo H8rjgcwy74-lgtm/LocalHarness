@@ -1,4 +1,4 @@
-# Windows 的 Python 探测与免管理员安装（由 start.bat / make_app.bat 调用）
+﻿# Windows 的 Python 探测与免管理员安装（由 start.bat / make_app.bat 调用）
 # 用法: $py = & .\ensure_python.ps1 -Root "包目录"
 # uv 兜底一律装固定版本 3.13.15；PATH 找不到时主动扫描全局安装路径。
 param([string]$Root = (Get-Location).Path)
@@ -45,7 +45,7 @@ if (-not $py) {
         "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
         "C:\Python313\python.exe",
         "C:\Program Files\Python313\python.exe",
-        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
     )
     foreach ($g in $globals) {
         if (Test-Path $g) {

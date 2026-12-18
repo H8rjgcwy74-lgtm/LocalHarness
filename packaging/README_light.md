@@ -77,6 +77,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 | Linux | 双击 `make_app.sh` | `Local Harness.desktop`（右键设为可执行，拖到停靠栏） | `assets/logo_linux.png` |
 
 - 生成器 `make_app.py` 自动识别当前系统；`.command/.bat/.sh` 为双击包装脚本。`start.command/.bat/.sh` 首次启动会自动调用它生成外壳，之后直接双击应用即可。
+- Windows 首次双击 `start.bat` 会显示安装控制台；依赖装好后生成的 `.lnk` 直接调用 `pythonw.exe`，之后双击不再弹终端。
 - 加 `--install` 会尝试装到用户级目录：macOS `~/Applications`、Windows 桌面、Linux `~/.local/share/applications`。
 - Windows 的 `.lnk` 和 Linux 的 `.desktop` 需在对应系统上现场生成（路径写本机绝对路径）。
 - ⚠️ 外壳指向本文件夹里的程序，**不能单独移动 `.app` / `.lnk` / `.desktop`**；整个文件夹挪位置后，重新双击一次 `make_app.command/.bat/.sh` 即可重新指向。

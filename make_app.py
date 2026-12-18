@@ -295,15 +295,34 @@ def make_linux_desktop(install: bool = False):
 
 
 PS_CREATE_LINK = '''$ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut("{link}")
-$sc.TargetPath = "{target}"
-$sc.WorkingDirectory = "{root}"
-$sc.Arguments = ""
-$sc.IconLocation = "{icon},0"
+$sc = $ws.CreateShortcut({link})
+$sc.TargetPath = {target}
+$sc.WorkingDirectory = {root}
+$sc.Arguments = {arguments}
+$sc.IconLocation = {icon}
 $sc.Description = "Local Harness - local-first private agent"
-$sc.WindowStyle = 7
+$sc.WindowStyle = {window_style}
 $sc.Save()
 '''
+
+
+def _ps_lit(value) -> str:
+    """PowerShell 单引号字符串；路径里有单引号也能正确处理。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def win_shortcut_spec(root: Path | None = None) -> tuple[Path, str, int]:
+    """返回 (目标, 参数, 窗口样式)。
+
+    依赖装好后直接指向 pythonw.exe：双击不再出现控制台。
+    还没准备环境时退回 start.bat，让首次安装过程可见。
+    """
+    root = root or ROOT
+    pyw = root / ".venv" / "Scripts" / "pythonw.exe"
+    ready = pyw.exists() and (root / ".venv" / ".deps_ok").exists()
+    if ready:
+        return pyw, f'"{root / "splash.py"}"', 1
+    return root / "start.bat", "", 1
 
 
 def make_win_shortcut(install: bool = False):
@@ -311,9 +330,12 @@ def make_win_shortcut(install: bool = False):
         print("  Windows .lnk 只在 Windows 上生成（本平台跳过）")
         return
     link = ROOT / f"{APP_NAME}.lnk"
+    target, arguments, window_style = win_shortcut_spec()
+
     ps = PS_CREATE_LINK.format(
-        link=str(link), target=str(ROOT / "start.bat"), root=str(ROOT),
-        icon=str(ASSETS / "logo.ico"))
+        link=_ps_lit(link), target=_ps_lit(target), root=_ps_lit(ROOT),
+        arguments=_ps_lit(arguments), icon=_ps_lit(f"{ASSETS / 'logo.ico'},0"),
+        window_style=window_style)
     with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as f:
         f.write(ps)
         tmp = Path(f.name)
@@ -336,17 +358,21 @@ def make_win_shortcut(install: bool = False):
 def main():
     print(f"== 生成 {APP_NAME} 应用启动器 ==")
     print(f"文件夹: {ROOT}")
-    if not ASSETS.exists():
-        ASSETS.mkdir(parents=True)
-    make_png_assets()
-    make_ico()
-    make_icns()
+    shortcut_only = "--shortcut-only" in sys.argv
+    if not shortcut_only:
+        if not ASSETS.exists():
+            ASSETS.mkdir(parents=True)
+        make_png_assets()
+        make_ico()
+        make_icns()
     if sys.platform == "darwin":
-        make_mac_app("--install" in sys.argv)
+        if not shortcut_only:
+            make_mac_app("--install" in sys.argv)
     elif sys.platform == "win32":
         make_win_shortcut("--install" in sys.argv)
     else:
-        make_linux_desktop("--install" in sys.argv)
+        if not shortcut_only:
+            make_linux_desktop("--install" in sys.argv)
     print("\n完成。Mac 双击 Local Harness.app；Windows 双击 Local Harness.lnk；"
           "Linux 右键 Local Harness.desktop 设为可执行后拖到停靠栏。")
     print("注意：应用外壳指向本文件夹里的程序，别把 .app/.lnk 单独搬走；"

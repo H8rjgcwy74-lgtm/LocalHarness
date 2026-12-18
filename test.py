@@ -29,6 +29,7 @@ import error_log
 import harness_core as hc
 import lh_db
 import build_app
+import make_app
 from audit_log import get_audit, read_events, verify_chain
 from session_store import SessionStore
 
@@ -1468,6 +1469,50 @@ class ConfigHelperTests(unittest.TestCase):
             {"CLOSE_TO_BACKGROUND": "off"}, "darwin"))
         self.assertIn("CLOSE_TO_BACKGROUND", cs.DEFAULTS)
         self.assertIn("HARNESS_CHILD_TIMEOUT", cs.DEFAULTS)
+
+
+class WindowsLauncherTests(unittest.TestCase):
+    def test_batch_files_are_crlf(self):
+        root = pathlib.Path(__file__).resolve().parent
+        for name in ("start.bat", "make_app.bat"):
+            data = (root / name).read_bytes()
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""),
+                             f"{name} 含单独的 LF")
+            self.assertNotIn(b"\r", data.replace(b"\r\n", b""),
+                             f"{name} 含单独的 CR")
+            self.assertIn(b"\r\n", data)
+
+    def test_powershell_has_bom_and_valid_array(self):
+        root = pathlib.Path(__file__).resolve().parent
+        data = (root / "ensure_python.ps1").read_bytes()
+        self.assertTrue(data.startswith(b"\xef\xbb\xbf"), "ps1 缺少 UTF-8 BOM")
+        text = data.decode("utf-8-sig")
+        block = text.split("$globals = @(", 1)[1].split(")", 1)[0]
+        self.assertFalse(block.rstrip().endswith(","), "数组末尾不应有逗号")
+
+    def test_win_shortcut_uses_pythonw_when_ready(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            scripts = root / ".venv" / "Scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "pythonw.exe").write_text("", encoding="utf-8")
+            (root / ".venv" / ".deps_ok").write_text("ok", encoding="utf-8")
+            target, args, style = make_app.win_shortcut_spec(root)
+            self.assertEqual(target, scripts / "pythonw.exe")
+            self.assertEqual(args, f'"{root / "splash.py"}"')
+            self.assertEqual(style, 1)
+
+    def test_win_shortcut_falls_back_to_start_bat(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            target, args, style = make_app.win_shortcut_spec(root)
+            self.assertEqual(target, root / "start.bat")
+            self.assertEqual(args, "")
+            self.assertEqual(style, 1)
+
+    def test_powershell_literal_escapes_quotes(self):
+        self.assertEqual(make_app._ps_lit("C:\\O'Brien"),
+                         "'C:\\O''Brien'")
 
 
 class BuildAppTests(unittest.TestCase):

@@ -1,0 +1,8 @@
+# Windows 批处理/PowerShell 必须用 CRLF；否则 cmd 的标签、括号块和 for 循环会解析异常。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+# Unix 启动器保持 LF。
+*.sh text eol=lf
+*.command text eol=lf

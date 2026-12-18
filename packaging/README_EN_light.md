@@ -76,6 +76,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 | Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo_linux.png` |
 
 - The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch to create the shell; afterwards you can just double-click the app.
+- On Windows, the first `start.bat` run shows a setup console; once dependencies are ready, the generated `.lnk` calls `pythonw.exe` directly, so later launches show no terminal.
 - Adding `--install` attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
 - The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** (they contain machine-specific absolute paths).
 - The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more.
