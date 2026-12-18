@@ -36,6 +36,8 @@ DEFAULTS = {
     "DATA_BASE_URL": "",
     "DATA_MODEL": "",
     "DASHSCOPE_API_KEY": "",
+    # ask_cloud 查询上限：达到该长度即拒绝；默认 20（即最多 19 字符）
+    "HARNESS_CLOUD_QUERY_LIMIT": "20",
     # 高级权限开关（默认关闭；agent 无法修改本文件，见 harness_core 禁区）
     "HARNESS_FULL_ACCESS": "0",   # 1 = agent 可读写账户权限范围内的任意文件
     "HARNESS_ALLOW_EXEC": "0",    # 1 = 注册 run_bash/run_python（每条仍需 GUI 确认）
@@ -123,6 +125,7 @@ DEFAULTS = {
 }
 SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY", "TTS_API_KEY"}
 CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
+DEFAULT_CLOUD_QUERY_LIMIT = 20
 
 
 def env_path(path: str | None = None) -> Path:
@@ -273,6 +276,17 @@ def cloud_ready(values: dict[str, str]) -> bool:
         v = str(values.get(k, "")).strip()
         return bool(v) and "你的真实" not in v
     return all(filled(k) for k in CLOUD_KEYS)
+
+
+def cloud_query_limit(values: dict[str, str] | None = None) -> int:
+    """ask_cloud 的查询上限（达到即拒绝）。非法值回默认，限制在 1..100000。"""
+    vals = values if values is not None else read_values()
+    raw = str(vals.get("HARNESS_CLOUD_QUERY_LIMIT", "")).strip()
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = DEFAULT_CLOUD_QUERY_LIMIT
+    return max(1, min(100_000, n))
 
 
 def build_cloud(values: dict[str, str]):

@@ -164,7 +164,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 设置页保存后立即生效，写入脚本同级 `.env`（0600、已 gitignore；agent 无权修改）：
 
 - 本地模型：`LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout。默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`；任意 OpenAI 兼容端点（Ollama、LM Studio 等）均可。
-- 云模型：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`，仅用于 `ask_cloud`；留空则自动禁用。
+- 云模型：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`，仅用于 `ask_cloud`；留空则自动禁用。查询长度上限由 `HARNESS_CLOUD_QUERY_LIMIT` 控制（默认 20，设置页可改）。
 - 也可复制 `.env.example` 为 `.env` 手动编辑；`--model` / `--base-url` 可临时覆盖。
 - 界面语言：`HARNESS_LANG` 设为 `zh` 或 `en`。
 - 媒体生成、语音朗读、任务超时、高级权限的完整字段与默认值见「技术细节 → 配置参考」。
@@ -366,7 +366,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 > 另有两条出网路径默认关闭、需手动开启：`web_fetch`（`HARNESS_ALLOW_WEB_FETCH=1`，限制见「技术细节 → 配置参考」）与代码/Bash 执行（`HARNESS_ALLOW_EXEC=1`；shell 可自行联网，靠逐条确认 + 关键词闸门 + 窄口径执行沙箱约束，仍无法做命令级拦截）。开启 MCP（`HARNESS_ALLOW_MCP=1`）后还会多出第三条：MCP server 进程以你的账户权限运行，可自行联网与读写。
 
-1. `len(query) >= 20` → 拒绝（无法传入长密钥或整段文件）
+1. `len(query) >= HARNESS_CLOUD_QUERY_LIMIT` → 拒绝（默认 20，即最多 19 字符；设置页「云模型 → ask_cloud 查询上限」可改）
 2. 敏感模式：私钥头 / `sk-` / `api_key=` / 疑似 base64 块 → 拒绝
 3. 云输出强制 JSON `{"answer","confidence","sources"}`，代码层 fail-closed（不合规则丢弃）
 4. 随机 nonce 包裹：`[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"

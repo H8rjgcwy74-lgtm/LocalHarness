@@ -164,7 +164,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 Saving applies immediately and writes the `.env` next to the scripts (0600, gitignored; the agent cannot modify it):
 
 - Local model: `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout. Defaults to `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`; any OpenAI-compatible endpoint (Ollama, LM Studio, …) works.
-- Cloud model: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`, used only by `ask_cloud`; leave empty to disable.
+- Cloud model: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`, used only by `ask_cloud`; leave empty to disable. Query length is controlled by `HARNESS_CLOUD_QUERY_LIMIT` (default 20; editable in Settings).
 - You can also copy `.env.example` to `.env` by hand; `--model` / `--base-url` override temporarily.
 - UI language: set `HARNESS_LANG` to `zh` or `en`.
 - Media, speech, task timeouts and advanced permissions are documented in Technical Details → Configuration reference.
@@ -366,7 +366,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 
 > Two more egress paths exist but are off by default and must be enabled by hand: `web_fetch` (`HARNESS_ALLOW_WEB_FETCH=1`, restrictions in Technical Details → Configuration reference) and code/Bash execution (`HARNESS_ALLOW_EXEC=1`; a shell can reach the network on its own, so it is constrained by per-call confirmation, the keyword gate and the narrow exec sandbox — there is still no command-level interception). Enabling MCP (`HARNESS_ALLOW_MCP=1`) adds a third: MCP server processes run with your account's privileges and can reach the network and read/write on their own.
 
-1. `len(query) >= 20` → rejected (no long keys or whole files can be smuggled out)
+1. `len(query) >= HARNESS_CLOUD_QUERY_LIMIT` → rejected (default 20, i.e. max 19 chars; change it under Cloud model → ask_cloud query limit)
 2. Sensitive patterns: private key headers / `sk-` / `api_key=` / suspected base64 blocks → rejected
 3. Cloud output is forced into JSON `{"answer","confidence","sources"}`; the code layer fails closed (non-conforming output is discarded)
 4. Random nonce wrapper: `[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"

@@ -2805,6 +2805,10 @@ class HarnessGUI:
         fldR(t("field.base_url"), "DATA_BASE_URL")
         fldR(t("field.model"), "DATA_MODEL")
         fldR(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
+        fldR(t("field.cloud_query_limit"), "HARNESS_CLOUD_QUERY_LIMIT")
+        fullR(tk.Label(right, text=t("cloud.limit_hint"), bg=CARD, fg=MUTED,
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
+              pady="hint_y")
 
         # ---- 媒体生成（直接生成 / 原生工具）----
         secM(t("section.media"))
@@ -6056,10 +6060,13 @@ class HarnessGUI:
         if not new["LOCAL_BASE_URL"] or not new["LOCAL_MODEL"]:
             self._toast(t("toast.config_empty"), error=True)
             return
+        new["HARNESS_CLOUD_QUERY_LIMIT"] = str(
+            config_store.cloud_query_limit(new))
         try:
             path = config_store.save_values(new, self.env_path)
             self.agent.apply_local_config(config_store.local_config(new))
-            self.agent.apply_cloud_config(config_store.build_cloud(new))
+            self.agent.apply_cloud_config(config_store.build_cloud(new),
+                                          config_store.cloud_query_limit(new))
             # 权限开关热更新（全访问切模块开关；执行开关会重建 tool 列表和 graph）
             self.agent.set_permissions(
                 config_store.enabled(new, "HARNESS_FULL_ACCESS"),

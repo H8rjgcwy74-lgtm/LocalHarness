@@ -266,11 +266,11 @@ TEXT: dict[str, dict[str, str]] = {
                     "en": "Local only · Private workspace"},
     "welcome.lines": {"zh": [
                           "在下面输入任务，agent 会在工作区内读写文件",
-                          "需要外部知识时走受限 ask_cloud（query < 20 字符）",
+                          "需要外部知识时走受限 ask_cloud（query < 可配置上限，默认 20）",
                           "所有工具调用与云请求都会落盘审计，数据只在本机"],
                       "en": [
                           "Type a task below; the agent reads/writes files in the workspace",
-                          "External knowledge goes through restricted ask_cloud (query < 20 chars)",
+                          "External knowledge goes through restricted ask_cloud (query < configurable limit, default 20)",
                           "All tool calls and cloud requests are audited on disk; data stays local"]},
 
     # ---- 对话 tab ----
@@ -646,6 +646,12 @@ TEXT: dict[str, dict[str, str]] = {
     "field.base_url": {"zh": "Base URL", "en": "Base URL"},
     "field.model": {"zh": "Model", "en": "Model"},
     "field.api_key": {"zh": "API key", "en": "API key"},
+    "field.cloud_query_limit": {"zh": "ask_cloud 查询上限（字符）",
+                                "en": "ask_cloud query limit (chars)"},
+    "cloud.limit_hint": {
+        "zh": "达到该长度即拒绝；默认 20（即最多 19 字符）。只限制查询长度，不改变敏感信息过滤。",
+        "en": "Queries at or above this length are rejected; default 20 (max 19 chars). "
+              "This changes length only, not sensitive-data filtering."},
 
     # ---- 日志 tab ----
     "logs.title": {"zh": "日 志", "en": "LOGS"},

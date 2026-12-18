@@ -102,6 +102,27 @@ class ProcTreeTests(unittest.TestCase):
                 proc.kill()
 
 
+class CloudQueryLimitTests(Base):
+    def test_default_limit_and_custom_limit(self):
+        self.assertIsNone(hc.validate_cloud_query("x" * 19))
+        self.assertIn(">= 20", hc.validate_cloud_query("x" * 20))
+        self.assertIsNone(hc.validate_cloud_query("x" * 29, 30))
+        self.assertIn(">= 30", hc.validate_cloud_query("x" * 30, 30))
+
+    def test_config_parse_and_bridge_use_limit(self):
+        import config_store
+        self.assertEqual(config_store.cloud_query_limit(
+            {"HARNESS_CLOUD_QUERY_LIMIT": "35"}), 35)
+        self.assertEqual(config_store.cloud_query_limit(
+            {"HARNESS_CLOUD_QUERY_LIMIT": "bad"}), 20)
+        self.assertEqual(config_store.cloud_query_limit(
+            {"HARNESS_CLOUD_QUERY_LIMIT": "0"}), 1)
+        bridge = hc.CloudBridge(self.ws, None, query_limit=5)
+        res = bridge.invoke("12345")
+        self.assertFalse(res["ok"])
+        self.assertIn(">= 5", res["error"])
+
+
 class AtomicWriteTests(unittest.TestCase):
     def test_retries_permission_error(self):
         with tempfile.TemporaryDirectory() as td:
