@@ -325,6 +325,18 @@ def win_shortcut_spec(root: Path | None = None) -> tuple[Path, str, int]:
     return root / "start.bat", "", 1
 
 
+def _write_shortcut_ps(ps: str) -> Path:
+    """写临时 PowerShell 脚本。
+
+    PowerShell 5.1 对无 BOM 的 UTF-8 按系统 ANSI（简中 GBK）解码；路径含中文时
+    会乱码，CreateShortcut 直接失败。动态脚本必须带 UTF-8 BOM。
+    """
+    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False,
+                                     encoding="utf-8-sig") as f:
+        f.write(ps)
+        return Path(f.name)
+
+
 def make_win_shortcut(install: bool = False):
     if sys.platform != "win32":
         print("  Windows .lnk 只在 Windows 上生成（本平台跳过）")
@@ -336,13 +348,15 @@ def make_win_shortcut(install: bool = False):
         link=_ps_lit(link), target=_ps_lit(target), root=_ps_lit(ROOT),
         arguments=_ps_lit(arguments), icon=_ps_lit(f"{ASSETS / 'logo.ico'},0"),
         window_style=window_style)
-    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as f:
-        f.write(ps)
-        tmp = Path(f.name)
+    tmp = _write_shortcut_ps(ps)
     try:
-        subprocess.check_call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                               "-File", str(tmp)],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(tmp)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or "unknown PowerShell error").strip()
+            raise RuntimeError(detail[:300])
         print(f"  {link}")
     except Exception as e:
         print(f"  ⚠️ 快捷方式生成失败: {e}")

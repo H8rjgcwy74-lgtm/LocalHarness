@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import error_log
+from atomic_write import replace_with_retry
 
 FONT_FILENAME = "NotoSansCJKsc-Regular.otf"
 FONT_FAMILY = "Noto Sans CJK SC"
@@ -165,7 +166,7 @@ def download_and_install(progress=None, cancel=None) -> tuple[bool, str]:
         tmp = Path(tmp_name)
         try:
             _download_one(url, tmp, progress=progress, cancel=cancel)
-            os.replace(tmp, target)
+            replace_with_retry(tmp, target)
             try:
                 os.chmod(target, 0o644)
             except OSError:

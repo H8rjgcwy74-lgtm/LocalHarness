@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 
@@ -30,6 +31,9 @@ import harness_core as hc
 import lh_db
 import build_app
 import make_app
+import tts
+from atomic_write import atomic_write as atomic_write_text
+from proc_tree import kill_process_tree, popen_kwargs
 from audit_log import get_audit, read_events, verify_chain
 from session_store import SessionStore
 
@@ -74,6 +78,75 @@ class PathAndToolTests(Base):
         tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws))
         h = next(t for t in tools if getattr(t, "name", "") == "hash_file")
         self.assertFalse(h.invoke({"path": ".env"})["ok"])
+
+
+class WindowsArgumentTests(unittest.TestCase):
+    def test_tts_args_preserve_windows_backslashes(self):
+        raw = r'--model C:\Users\A\models\qwen.gguf'
+        with mock.patch.object(tts.os, "name", "nt"):
+            parts = tts._split_extra_args(raw)
+        self.assertEqual(parts, ["--model", r"C:\Users\A\models\qwen.gguf"])
+
+
+class ProcTreeTests(unittest.TestCase):
+    def test_kill_process_tree_terminates_child(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            **popen_kwargs())
+        try:
+            kill_process_tree(proc)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_retries_permission_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td) / "state.json"
+            calls = {"n": 0}
+            real = pathlib.Path.replace
+
+            def flaky(self, dst):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise PermissionError("WinError 5 (simulated)")
+                return real(self, dst)
+
+            with mock.patch.object(pathlib.Path, "replace", flaky):
+                atomic_write_text(target, '{"ok": true}')
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}')
+            self.assertGreaterEqual(calls["n"], 3)
+
+    def test_concurrent_readers_do_not_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td) / "state.json"
+            atomic_write_text(target, '{"n": 0}')
+            errors = []
+
+            def writer():
+                for i in range(20):
+                    try:
+                        atomic_write_text(target, f'{{"n": {i}}}')
+                    except Exception as e:
+                        errors.append(e)
+
+            def reader():
+                for _ in range(80):
+                    try:
+                        target.read_text(encoding="utf-8")
+                    except Exception as e:
+                        errors.append(e)
+
+            threads = [threading.Thread(target=writer),
+                       threading.Thread(target=reader)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertIn('"n": 19', target.read_text(encoding="utf-8"))
 
 
 class ToolPolicyTests(Base):
@@ -1093,6 +1166,17 @@ class TaskRunnerTests(Base):
         self.assertEqual(r.detail(rec["id"])["status"], "cancelled")
         r.shutdown()
 
+    def test_detail_prefers_memory_over_stale_disk(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        rid = "r_stale"
+        with r._lock:
+            r._runs[rid] = {"id": rid, "status": "cancelled"}
+        (r.dir / f"{rid}.json").write_text(
+            '{"id": "r_stale", "status": "running"}', encoding="utf-8")
+        self.assertEqual(r.detail(rid)["status"], "cancelled")
+        r.shutdown()
+
     def test_cancel_forces_terminal_state_if_executor_stalls(self):
         from task_runner import TaskRunner
         import task_runner
@@ -1580,6 +1664,42 @@ class WindowsLauncherTests(unittest.TestCase):
     def test_powershell_literal_escapes_quotes(self):
         self.assertEqual(make_app._ps_lit("C:\\O'Brien"),
                          "'C:\\O''Brien'")
+
+    def test_dynamic_shortcut_ps_has_bom(self):
+        tmp = make_app._write_shortcut_ps("Write-Output ok")
+        try:
+            data = tmp.read_bytes()
+            self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def test_batch_files_enable_utf8(self):
+        root = pathlib.Path(__file__).resolve().parent
+        for name in ("start.bat", "make_app.bat"):
+            self.assertIn("chcp 65001", (root / name).read_text(encoding="utf-8"))
+
+    def test_bootstrap_has_python312_candidate(self):
+        root = pathlib.Path(__file__).resolve().parent
+        self.assertIn("Python312", (root / "bootstrap.py").read_text(encoding="utf-8"))
+        self.assertIn("3.12+", (root / "make_app.bat").read_text(encoding="utf-8"))
+
+    def test_gitattributes_defaults_lf(self):
+        root = pathlib.Path(__file__).resolve().parent
+        self.assertIn("* text=auto eol=lf",
+                      (root / ".gitattributes").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows shortcut integration")
+    def test_chinese_path_shortcut_generation(self):
+        with tempfile.TemporaryDirectory(prefix="本地_") as td:
+            root = pathlib.Path(td)
+            (root / "assets").mkdir()
+            old_root, old_assets = make_app.ROOT, make_app.ASSETS
+            make_app.ROOT, make_app.ASSETS = root, root / "assets"
+            try:
+                make_app.make_win_shortcut()
+                self.assertTrue((root / "Local Harness.lnk").is_file())
+            finally:
+                make_app.ROOT, make_app.ASSETS = old_root, old_assets
 
 
 class BuildAppTests(unittest.TestCase):

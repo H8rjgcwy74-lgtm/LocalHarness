@@ -10,8 +10,10 @@
 """
 from __future__ import annotations
 import error_log
+from atomic_write import replace_with_retry
 
 import hashlib
+import os
 import json
 import re
 import shutil
@@ -125,6 +127,19 @@ def _find_tokenizer(cfg: dict, bundle: Path) -> str:
     return ""
 
 
+def _split_extra_args(extra: str) -> list[str]:
+    """解析 TTS_SPEECH_ARGS；Windows 保留路径反斜杠。"""
+    extra = str(extra or "").strip()
+    if not extra:
+        return []
+    import shlex
+    if os.name == "nt":
+        parts = shlex.split(extra, posix=False)
+        return [p[1:-1] if len(p) >= 2 and p[0] == p[-1]
+                and p[0] in ("'", '"') else p for p in parts]
+    return shlex.split(extra)
+
+
 def _synth_speech(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     cli = resolve_cli(cfg)
     engine = str(cfg.get("TTS_SPEECH_ENGINE") or "cosyvoice").strip().lower()
@@ -170,10 +185,7 @@ def _synth_speech(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
             if ref.is_file():
                 cmd += ["--voice-sample", str(ref)]
 
-    extra = str(cfg.get("TTS_SPEECH_ARGS") or "").strip()
-    if extra:
-        import shlex
-        cmd += shlex.split(extra)
+    cmd += _split_extra_args(cfg.get("TTS_SPEECH_ARGS") or "")
 
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
@@ -298,10 +310,10 @@ def synthesize(text: str, cfg: dict, cache_dir: Path) -> Path:
         out = _synth_say(spoken, cfg, cache_dir, tmp)
     if out != tmp:
         # openai 返回 mp3 时：out 已有正确后缀
-        out.replace(cache_dir / f"{key}{out.suffix}")
+        replace_with_retry(out, cache_dir / f"{key}{out.suffix}")
         dest = cache_dir / f"{key}{out.suffix}"
     else:
-        tmp.replace(cache_dir / f"{key}.wav")
+        replace_with_retry(tmp, cache_dir / f"{key}.wav")
         dest = cache_dir / f"{key}.wav"
     try:
         files = sorted(cache_dir.glob("*.*"), key=lambda p: p.stat().st_mtime,

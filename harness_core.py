@@ -57,6 +57,7 @@ from session_store import SessionStore
 import config_store
 import error_log
 import sandbox
+from proc_tree import kill_process_tree
 import vision_bridge
 import file_bridge
 
@@ -4616,27 +4617,8 @@ class Agent:
 
     @staticmethod
     def _kill_proc_group(proc):
-        """整组强制结束：POSIX 用 SIGKILL 杀进程组；Windows 用 taskkill /T 杀进程树
-        （Windows 没有进程组语义，killpg 不可用，只 kill 主进程会留孤儿）。"""
-        import os, signal
-        if os.name == "nt":
-            try:
-                import subprocess
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                               capture_output=True, timeout=10)
-                return
-            except Exception as e:
-                error_log.swallow("harness_core.Agent._kill_proc_group", e)
-        else:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                return
-            except Exception as e:
-                error_log.swallow("harness_core.Agent._kill_proc_group", e)
-        try:
-            proc.kill()
-        except Exception as e:
-            error_log.swallow("harness_core.Agent._kill_proc_group", e)
+        """整组强制结束：POSIX 用 SIGKILL 杀进程组；Windows 用 taskkill /T 杀进程树。"""
+        kill_process_tree(proc)
 
     def set_wake_callback(self, cb: Callable[[str], None] | None) -> None:
         """GUI 注册：后台任务完成且当前空闲时，用它触发一次自动汇总轮。"""

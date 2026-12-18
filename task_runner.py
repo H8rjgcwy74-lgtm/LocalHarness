@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import error_log
+from atomic_write import atomic_write
+from proc_tree import kill_process_tree
 
 MAX_KEPT_RUNS = 200          # 索引里最多保留多少条已结束任务
 CANCEL_FINALIZE_SECONDS = 1.5  # cancel 后等执行器收尾的上限；超时强制落 cancelled
@@ -77,9 +79,7 @@ class TaskRunner:
         return self.dir / f"{run_id}.out.txt"
 
     def _atomic_write(self, path: Path, text: str):
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        atomic_write(path, text)
 
     def _load_index(self) -> dict:
         """读索引；损坏或缺失时用逐条 run 文件重建，不再静默清空。"""
@@ -142,7 +142,8 @@ class TaskRunner:
                 self._run_path(run_id),
                 json.dumps(rec, ensure_ascii=False, indent=2))
         except Exception as e:
-            error_log.swallow("task_runner._persist", e)
+            # 保留内存状态，磁盘稍后可由下一次写入修复；但必须留下可诊断记录。
+            error_log.report_error("task_runner", "_persist", e, level="warning")
         for i, old in enumerate(self._index["runs"]):
             if old.get("id") == run_id:
                 self._index["runs"][i] = rec
@@ -309,21 +310,7 @@ class TaskRunner:
     @staticmethod
     def _kill_proc(proc: Any):
         """杀掉子进程所在的整个进程组（POSIX）或进程树（Windows）。"""
-        if proc is None:
-            return
-        try:
-            import os, signal
-            if os.name == "nt":
-                import subprocess as _sp
-                _sp.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                        capture_output=True, timeout=10)
-            else:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception as e:
-                error_log.swallow("task_runner.TaskRunner._kill_proc", e)
+        kill_process_tree(proc)
 
     def register_proc(self, run_id: str, proc: Any):
         """exec 执行器启动子进程后登记句柄，供 cancel() 精确杀进程。
@@ -556,6 +543,12 @@ class TaskRunner:
             return [dict(r) for r in runs[:limit]]
 
     def detail(self, run_id: str) -> dict | None:
+        # 内存状态是权威：Windows 上磁盘 replace 可能被并发读短暂挡住，
+        # 不能让 GUI/测试因为读盘竞态看到过期的 running。
+        with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is not None:
+                return dict(rec)
         p = self._run_path(run_id)
         if not p.exists():
             return None

@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from atomic_write import atomic_write as _atomic_write
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -133,39 +134,6 @@ def _fresh_id(used: set[str]) -> str:
         if cand not in used:
             return cand
     return uuid.uuid4().hex[:6]
-
-
-def _atomic_write(path: Path, text: str):
-    """原子写：先写临时文件再 replace，崩溃不会留下截断的目标文件。
-
-    两个跨平台/并发细节：
-    * 临时文件名带 pid + 线程号：多个写入者（子代理进程、GUI 线程）同时写同一个
-      文件时不会互相抢同一个 .tmp（共用临时名会互相截断，甚至一个线程 replace
-      掉另一个线程刚写好的临时文件）。
-    * Windows 上目标文件正被别处读取（GUI 面板、另一个进程）时 replace 会抛
-      PermissionError(WinError 5)；这里做有限重试再放弃，避免偶发写失败。
-    """
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    last: Exception | None = None
-    for attempt in range(6):
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(path)
-            return
-        except PermissionError as e:
-            last = e
-            time.sleep(0.02 * (attempt + 1))
-        except BaseException:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-    try:
-        tmp.unlink(missing_ok=True)
-    except OSError:
-        pass
-    raise last if last is not None else OSError("atomic write failed")
 
 
 @dataclass

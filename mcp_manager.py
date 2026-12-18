@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import app_paths
+from atomic_write import atomic_write
 from mcp_client import MCPServer, MCPError, MCPServerKilled
 
 MAX_TOOL_NAME = 64
@@ -81,14 +82,8 @@ def save_config(cfg: dict, path: Path | None = None) -> Path:
     """原子写 + 0600（配置里可能有 server 的环境变量/令牌）。"""
     p = Path(path) if path else config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
-    try:
-        tmp.chmod(0o600)
-    except Exception as e:
-        error_log.swallow("mcp_manager.save_config", e)
-    tmp.replace(p)
+    atomic_write(p, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                 mode=0o600, unique=False)
     return p
 
 

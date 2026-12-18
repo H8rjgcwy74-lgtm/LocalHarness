@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 import error_log
+from proc_tree import kill_process_tree
 
 import json
 import os
@@ -764,7 +765,10 @@ def stop(b: Backend, ws: Path, timeout: float = 20.0) -> dict:
                 except Exception as e:
                     error_log.swallow("backends.stop", e)
         if not _wait(b, ws, False, 8):
-            if os.name != "nt":
+            if os.name == "nt":
+                # 第一次 taskkill 可能只结束了 shim/主进程；再精确打一次进程树。
+                kill_process_tree(pid)
+            else:
                 try:
                     os.killpg(os.getpgid(pid), signal.SIGKILL)
                 except Exception:
@@ -773,9 +777,13 @@ def stop(b: Backend, ws: Path, timeout: float = 20.0) -> dict:
                     except Exception as e:
                         error_log.swallow("backends.stop", e)
     ok = _wait(b, ws, False, timeout)
-    _clear_pidfile(ws, b.name)
+    alive = bool(pid and _alive(pid))
+    if ok or not alive:
+        _clear_pidfile(ws, b.name)
     clear_cache()
-    return {"ok": ok, "error": "" if ok else "stop_timeout", "status": status(b, ws)}
+    return {"ok": ok, "error": "" if ok else
+            ("stop_timeout; pid still alive" if alive else "stop_timeout"),
+            "status": status(b, ws)}
 
 
 def free_comfy(vals: dict) -> dict:

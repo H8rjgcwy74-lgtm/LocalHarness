@@ -98,3 +98,22 @@ jobs:
 
       - name: Run full test suite including Tk smoke
         run: python -m unittest -v test
+
+  gui-smoke-windows:
+    name: Tk smoke (Windows)
+    # Windows runner 有真实桌面；只在手动触发时跑，避免日常成本。
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+      - name: Run Tk GUI smoke
+        run: python -m unittest -v test.GuiSmokeTests

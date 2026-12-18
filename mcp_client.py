@@ -26,6 +26,7 @@ mcp_client.py — 极简 MCP stdio 客户端（零第三方依赖）
 """
 from __future__ import annotations
 import error_log
+from proc_tree import kill_process_tree, popen_kwargs
 
 import json
 import os
@@ -194,7 +195,7 @@ class MCPServer:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 cwd=self.cwd or None, env=augmented_env(self.env),
-                start_new_session=True)   # 独立进程组 → killpg 精确杀整棵树
+                **popen_kwargs())   # 独立进程组/会话 → 可精确杀整棵树
         except FileNotFoundError as e:
             self._set_error(f"找不到可执行文件 {self.command!r}（{e}）。"
                             f"npx 需要 Node、uvx 需要 uv；请确认已安装且路径正确。")
@@ -247,17 +248,7 @@ class MCPServer:
         with self._lock:
             proc = self._proc
         if proc is not None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception as e:
-                    error_log.swallow("mcp_client.MCPServer.kill", e)
-            try:
-                proc.wait(timeout=5)
-            except Exception as e:
-                error_log.swallow("mcp_client.MCPServer.kill", e)
+            kill_process_tree(proc)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 try:
                     if stream is not None:

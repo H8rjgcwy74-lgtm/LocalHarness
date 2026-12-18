@@ -26,6 +26,7 @@ from langchain_core.messages import message_to_dict, messages_from_dict
 
 import lh_db
 import error_log
+from atomic_write import atomic_write
 
 
 def _now() -> str:
@@ -188,10 +189,8 @@ class SessionStore:
         return base
 
     def _save_index(self):
-        tmp = self.index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.index, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
-        tmp.replace(self.index_path)
+        atomic_write(self.index_path,
+                     json.dumps(self.index, ensure_ascii=False, indent=2))
 
     def _meta(self, sid: str) -> dict | None:
         for s in self.index["sessions"]:
@@ -237,9 +236,7 @@ class SessionStore:
                "summary": str(summary or "").strip(),
                "upto": max(0, int(upto)),
                "updated_at": _now()}
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        atomic_write(p, json.dumps(obj, ensure_ascii=False, indent=2))
         self._log("session.memory_write", sid, {"chars": len(obj["text"]),
                                                 "summary_chars": len(obj["summary"]),
                                                 "upto": obj["upto"]})

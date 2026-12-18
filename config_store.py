@@ -21,6 +21,7 @@ from typing import Any
 log = logging.getLogger("harness")
 
 import app_paths
+from atomic_write import atomic_write
 
 # 打包后 .env 不能放 bundle（可能只读/每次重置），统一写到用户数据目录
 ENV_PATH = app_paths.env_path()
@@ -242,13 +243,7 @@ def save_values(values: dict[str, str], path: str | None = None) -> Path:
     for k in DEFAULTS:
         if k not in seen:
             out.append(f"{k}={str(values.get(k, DEFAULTS[k]))}")
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
-    try:
-        tmp.chmod(0o600)          # API key 只有本用户可读
-    except Exception as e:
-        error_log.swallow("config_store.save_values", e)
-    tmp.replace(p)
+    atomic_write(p, "\n".join(out).rstrip() + "\n", mode=0o600, unique=False)
     for k in DEFAULTS:
         os.environ[k] = str(values.get(k, DEFAULTS[k]))
     return p

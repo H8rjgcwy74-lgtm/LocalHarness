@@ -49,6 +49,7 @@ def _global_python() -> str | None:
             os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python313\python.exe"),
             r"C:\Python313\python.exe",
             r"C:\Program Files\Python313\python.exe",
+            os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312\python.exe"),
         ]
     else:
         cands = [
