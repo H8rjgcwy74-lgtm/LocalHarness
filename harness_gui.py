@@ -760,6 +760,8 @@ class HarnessGUI:
         root.title(t("app.title"))
         root.geometry("1320x820")
         root.minsize(1100, 700)
+        self._sidebar_min_w = 300
+        self._sidebar_max_w = 380
 
         # 加载 tkdnd 到现有 root（require 专为现有 root 设计，不需换主窗口类）
         if _DND_AVAILABLE:
@@ -804,8 +806,7 @@ class HarnessGUI:
         main = ttk.Frame(root, style="Main.TFrame")
         main.pack(fill="both", expand=True)
 
-        side = tk.Frame(main, bg=SIDE_BG,
-                        width=max(1, int(root.winfo_width() * 0.21)))
+        side = tk.Frame(main, bg=SIDE_BG, width=getattr(self, "_sidebar_min_w", 300))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         area = ttk.Frame(main, style="Main.TFrame")
@@ -4340,8 +4341,9 @@ class HarnessGUI:
                 return
             side = getattr(self, "sidebar", None)
             if side is not None and side.winfo_exists():
-                # 全屏下不要无限变宽；窗口缩回时也不会保留全屏宽度。
-                new_w = max(1, int(w * 0.21))
+                # 侧栏宽度按窗口 21% 自适应，但设上下限，避免窄窗口被压到看不见。
+                new_w = max(getattr(self, "_sidebar_min_w", 300),
+                            min(getattr(self, "_sidebar_max_w", 380), int(w * 0.21)))
                 if getattr(self, "_sidebar_w", None) != new_w:
                     side.configure(width=new_w)
                     self._sidebar_w = new_w
