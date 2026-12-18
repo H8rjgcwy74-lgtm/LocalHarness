@@ -2596,33 +2596,86 @@ class HarnessGUI:
                 self.setting_entries[k].configure(show="" if show.get() else "*")
         ttk.Checkbutton(top, style="Settings.TCheckbutton", text=t("show.key"), variable=show,
                         command=toggle).pack(side="right", padx=14, pady=10)
-        # 三个子页：模型 / 权限与关键词 / 上下文。Qoder 那轮加了 MCP 开关 +
-        # 上下文压缩两块后，单页内容涨到 820px+，底部保存按钮被窗口截掉。
-        # 用三个等宽按钮切换页面（Notebook 标签宽度随文字变、三个会宽窄不一）；
-        # 内容区一个容器叠放三页、tkraise 切换，保存按钮固定在下方恒可见。
+        # 七个子页（模型 / 权限 / 上下文 / 媒体 / 任务 / 语音 / 后端）用等宽按钮切换；
+        # 每个子页独立滚动（模型等普通页统一 Canvas + Scrollbar），保存按钮固定在下方。
         sub_bar = tk.Frame(tab, bg=BG)
         sub_bar.pack(side="top", fill="x", padx=14, pady=(2, 6))
         body = tk.Frame(tab, bg=BG)
         body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
-        model_page = tk.Frame(body, bg=BG)
-        perm_page = tk.Frame(body, bg=BG)
-        ctx_page = tk.Frame(body, bg=BG)
-        media_page = tk.Frame(body, bg=BG)
-        task_page = tk.Frame(body, bg=BG)
+        self._settings_canvases = {}
+        scroll_pages = {}
+
+        def _scroll_page(key):
+            """给设置子页套 Canvas + Scrollbar（与对话区/TTS/后端页同款细条）。"""
+            outer = tk.Frame(body, bg=BG)
+            outer.place(relx=0, rely=0, relwidth=1, relheight=1)
+            canvas = tk.Canvas(outer, bg=BG, highlightthickness=0, bd=0)
+            sb = tk.Scrollbar(outer, orient="vertical", command=canvas.yview,
+                              width=10, bg=BG, troughcolor=BG, relief="flat",
+                              bd=0, highlightthickness=0)
+            canvas.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            content = tk.Frame(canvas, bg=BG)
+            win = canvas.create_window((0, 0), window=content, anchor="nw")
+
+            def _update_sb(*_):
+                try:
+                    bbox = canvas.bbox("all")
+                    need = bool(bbox and bbox[3] > canvas.winfo_height() + 1)
+                    if need and not sb.winfo_manager():
+                        sb.pack(side="right", fill="y", before=canvas)
+                    elif not need and sb.winfo_manager():
+                        sb.pack_forget()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._settings_scroll_update", e)
+
+            def _content_cfg(*_):
+                canvas.configure(scrollregion=canvas.bbox("all"))
+                _update_sb()
+
+            def _canvas_cfg(e):
+                canvas.itemconfigure(win, width=max(1, e.width))
+                _update_sb()
+
+            def _wheel(e):
+                step = -1 if getattr(e, "delta", 0) > 0 else 1
+                canvas.yview_scroll(step, "units")
+                return "break"
+
+            content.bind("<Configure>", _content_cfg)
+            canvas.bind("<Configure>", _canvas_cfg)
+            canvas.bind("<MouseWheel>", _wheel)
+            content.bind("<MouseWheel>", _wheel)
+            sb.bind("<MouseWheel>", _wheel)
+            self._settings_canvases[key] = canvas
+            scroll_pages[key] = outer
+            return content
+
+        model_page = _scroll_page("model")
+        perm_page = _scroll_page("perm")
+        ctx_page = _scroll_page("context")
+        media_page = _scroll_page("media")
+        task_page = _scroll_page("task")
         tts_page = tk.Frame(body, bg=BG)
         backend_page = tk.Frame(body, bg=BG)
-        for p in (model_page, perm_page, ctx_page, media_page, task_page,
-                  tts_page, backend_page):
-            p.place(relx=0, rely=0, relwidth=1, relheight=1)   # 叠放，靠 tkraise 切换
+        for p in (tts_page, backend_page):
+            p.place(relx=0, rely=0, relwidth=1, relheight=1)
 
         sub_buttons = {}
-        sub_pages = {"model": model_page, "perm": perm_page,
-                     "context": ctx_page, "media": media_page,
-                     "task": task_page, "tts": tts_page,
+        sub_pages = {"model": scroll_pages["model"], "perm": scroll_pages["perm"],
+                     "context": scroll_pages["context"], "media": scroll_pages["media"],
+                     "task": scroll_pages["task"], "tts": tts_page,
                      "backend": backend_page}
         def show_sub(key):
             sub_pages[key].tkraise()
             self._settings_sub = key
+            c = self._settings_canvases.get(key)
+            if c is not None:
+                try:
+                    c.yview_moveto(0)
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI.show_sub", e)
             for k, b in sub_buttons.items():
                 b.configure(style=("Settings.SubActive.TButton" if k == key
                                    else "Settings.Sub.TButton"))
@@ -2643,9 +2696,7 @@ class HarnessGUI:
             sub_buttons[key] = b
         show_sub("model")
 
-        # 模型子页：本地 / 云两卡片上下堆叠，按内容自然高度排布、整体靠上。
-        # 不给 expand / 弹性行——否则本地卡（6 字段）会把高度吃光，云卡（3 字段）
-        # 被挤到只剩一行、Model 和 API key 看不到。
+        # 模型子页：本地 / 云两卡片上下堆叠，按内容自然高度排布；超出视口滚动。
         left = tk.Frame(model_page, bg=CARD)
         left.pack(side="top", fill="x", pady=(0, 8))
         right = tk.Frame(model_page, bg=CARD)
@@ -2663,9 +2714,7 @@ class HarnessGUI:
         self.setting_vars["HARNESS_MEMORY_CONFIRM"] = tk.StringVar(
             value=config_store.DEFAULTS["HARNESS_MEMORY_CONFIRM"])
 
-        # 尺寸令牌：所有间距以设计单位表示，实际像素 = 单位 × scale。
-        # scale 由内容区可用高度动态求出（见文件末尾的 _auto_scale），
-        # 因此代码里不散落写死的布局 px——窗口高就舒展、窗口矮就收紧。
+        # 尺寸令牌：所有间距以设计单位表示，实际像素 = 单位 × scale（当前固定 1.0）。
         M = {
             "pad_x": 20,           # 卡片左右内边距
             "field_y": 5,          # 字段行上下
@@ -2757,6 +2806,7 @@ class HarnessGUI:
         task_card.pack(side="top", fill="x")
         secT, fldT, fullT, rT = make_builder(task_card)
         tts_canvas = tk.Canvas(tts_page, bg=BG, highlightthickness=0, bd=0)
+        self._settings_canvases["tts"] = tts_canvas
         tts_sb = tk.Scrollbar(tts_page, orient="vertical", command=tts_canvas.yview,
                               width=10, bg=BG, troughcolor=BG, relief="flat",
                               bd=0, highlightthickness=0)
@@ -2786,9 +2836,12 @@ class HarnessGUI:
 
         tts_card.bind("<Configure>", _tts_card_cfg)
         tts_canvas.bind("<Configure>", _tts_canvas_cfg)
+        def _tts_wheel(e):
+            tts_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            return "break"
+
         for _w in (tts_canvas, tts_card):
-            _w.bind("<MouseWheel>", lambda e: tts_canvas.yview_scroll(
-                -1 if e.delta > 0 else 1, "units"))
+            _w.bind("<MouseWheel>", _tts_wheel)
         secV, fldV, fullV, rV = make_builder(tts_card)
 
         # ---- 左列：本地模型 ----
@@ -3115,10 +3168,8 @@ class HarnessGUI:
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
 
-        # ---- 自适应缩放：唯一输入是内容区可用高度，唯一输出是 scale ----
-        # 每个间距都注册为 (控件, 令牌名)，实际像素 = 令牌 × scale，没有散落的
-        # 写死 px。scale = clamp(可用高度 / 所需高度, MIN_SCALE, 1)，
-        # 窗口高就舒展、窗口矮就按比例收紧，三个子页全部字段始终可见。
+        # ---- 间距/字号缩放工具（当前固定 1.0；内容超出时由各子页滚动）----
+        # 每个间距注册为 (控件, 令牌名)，实际像素 = 令牌 × scale。
         _style = ttk.Style(self.root)
         self._setting_scale_last = [None]
 
@@ -3148,24 +3199,6 @@ class HarnessGUI:
         _apply_scale(1.0)
         tab.update_idletasks()
         _tts_sync()
-        needed = max(p.winfo_reqheight()
-                     for p in (model_page, perm_page, ctx_page, media_page,
-                               task_page))
-
-        def _auto_scale(event=None):
-            avail = event.height if event is not None else body.winfo_height()
-            if avail <= 0 or needed <= 0:
-                return
-            f = min(1.0, avail / needed * FIT_RATIO)
-            prev = self._setting_scale_last[0]
-            if prev is not None and abs(prev - f) < SCALE_EPS:
-                return
-            self._setting_scale_last[0] = f
-            _apply_scale(f)
-
-        body.bind("<Configure>", _auto_scale, add="+")
-        # 首次显示时页面还没映射，reqheight 可能不准；稍后再强制算一次
-        self.root.after(300, _auto_scale)
 
         # 后端页：状态是探活出来的，切换/点击都会异步刷新
         self._build_backend_page(backend_page)
@@ -3197,6 +3230,8 @@ class HarnessGUI:
         card = tk.Frame(canvas, bg=CARD)
         win = canvas.create_window((0, 0), window=card, anchor="nw")
         self._backend_canvas = canvas
+        if hasattr(self, "_settings_canvases"):
+            self._settings_canvases["backend"] = canvas
 
         def _wheel(e):
             step = -1 if getattr(e, "delta", 0) > 0 else 1
@@ -4105,15 +4140,53 @@ class HarnessGUI:
         if self._wheel_over_chat(event):
             self._chat_wheel_scroll(event)
             return "break"
-        if self._wheel_over_backend(event):
+        c = self._settings_canvas_at(event)
+        if c is not None:
             try:
                 delta = int(getattr(event, "delta", 0) or 0)
             except Exception:
                 delta = 0
             if delta:
-                self._backend_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+                c.yview_scroll(-1 if delta > 0 else 1, "units")
             return "break"
         return None
+
+    def _settings_canvas_at(self, event=None):
+        """当前设置子页的滚动 Canvas（指针落在其中才返回）。"""
+        if getattr(self, "current_tab", "") != "settings":
+            return None
+        key = getattr(self, "_settings_sub", "")
+        c = getattr(self, "_settings_canvases", {}).get(key)
+        if c is None and key == "backend":
+            c = getattr(self, "_backend_canvas", None)
+        if c is None:
+            return None
+        try:
+            if not c.winfo_exists() or not c.winfo_ismapped():
+                return None
+        except Exception:
+            return None
+        x = y = 0
+        if event is not None:
+            x = int(getattr(event, "x_root", 0) or 0)
+            y = int(getattr(event, "y_root", 0) or 0)
+        if not x and not y:
+            try:
+                x, y = self.root.winfo_pointerxy()
+            except Exception:
+                return None
+        try:
+            w = self.root.winfo_containing(x, y)
+            if w is not None and w.winfo_toplevel() is not self.root:
+                return None
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._settings_canvas_at", e)
+        try:
+            cx, cy = c.winfo_rootx(), c.winfo_rooty()
+            cw, ch = c.winfo_width(), c.winfo_height()
+        except Exception:
+            return None
+        return c if (cx <= x < cx + cw and cy <= y < cy + ch) else None
 
     def _wheel_over_backend(self, event=None):
         """指针是否落在后端页的滚动区里（决定滚轮要不要接管）。"""
