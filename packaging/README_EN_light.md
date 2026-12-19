@@ -6,7 +6,7 @@ There is exactly one outbound channel by default: the restricted `ask_cloud` too
 
 - `web_fetch`: public http(s) only, guarded by SSRF and keyword checks (see Technical Details → Configuration reference);
 - code/shell execution: `run_bash` (`run_cmd` on Windows); the shell itself can reach the network, so it is constrained by per-call confirmation plus the L0/L1 exec sandbox;
-- MCP: server processes run with your account's privileges and are not bound by the workspace or the forbidden paths (see "MCP tool interface").
+- MCP (BETA): server processes run with your account's privileges, outside the exec sandbox, and are not bound by the workspace or the forbidden paths (see "MCP tool interface").
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
 
@@ -301,7 +301,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 5. The audit log records only hashes and lengths, never content
 6. **No call-count limit**; identical queries use the cache to save tokens
 
-## MCP tool interface (off by default)
+## MCP tool interface (BETA, off by default)
 
 A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from the Settings tab; a "MCP tool manager" button sits next to it.
 

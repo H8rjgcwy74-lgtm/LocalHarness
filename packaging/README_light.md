@@ -6,7 +6,7 @@
 
 - `web_fetch`：仅公网 http(s)，受 SSRF 与关键词闸门约束（见「技术细节 → 配置参考」）；
 - 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，靠逐条确认 + 执行沙箱（L0/L1）约束；
-- MCP：server 以你的账户权限运行，不受工作区与禁区限制（见「MCP 工具接口」）。
+- MCP（BETA）：server 以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「MCP 工具接口」）。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
@@ -301,7 +301,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 5. 审计只记哈希与长度，不记正文
 6. **无调用次数限制**；相同 query 使用缓存以节省 token
 
-## MCP 工具接口（默认关）
+## MCP 工具接口（BETA，默认关）
 
 通用 MCP（Model Context Protocol）接口：让 agent 调用**本地 stdio MCP server** 提供的工具。总开关 `HARNESS_ALLOW_MCP` 默认 `0`，在「设置」tab 勾选后生效；开关旁有「MCP 工具管理」按钮。
 

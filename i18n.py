@@ -88,14 +88,14 @@ TEXT: dict[str, dict[str, str]] = {
                            "en": "Auto-approve read-only commands (ls / cat / grep, workspace only)"},
     "perm.auto_readonly_hint": {"zh": "仅 POSIX；拒绝管道、重定向、通配符、~ 和 workspace 外路径；其余命令仍需确认。",
                                 "en": "POSIX only; pipes, redirects, globs, ~ and paths outside the workspace are refused; everything else still asks."},
-    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（只注册你勾选的工具，每次调用都需你确认）",
-                       "en": "Allow the agent to call MCP tools (only tools you tick are registered; every call needs your confirmation)"},
-    "mcp.manage": {"zh": "管理 MCP 工具…", "en": "Manage MCP tools…"},
-    "mcp.title": {"zh": "MCP 工具管理", "en": "MCP tools"},
-    "mcp.warn": {"zh": "⚠ MCP server 是以你的账户权限运行的外部进程：工作区限制、禁区目录、"
+    "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（BETA；只注册你勾选的工具，每次调用都需你确认）",
+                       "en": "Allow the agent to call MCP tools (BETA; only tools you tick are registered, every call needs your confirmation)"},
+    "mcp.manage": {"zh": "管理 MCP 工具（BETA）…", "en": "Manage MCP tools (BETA)…"},
+    "mcp.title": {"zh": "MCP 工具管理（BETA）", "en": "MCP tools (BETA)"},
+    "mcp.warn": {"zh": "⚠ BETA 功能。MCP server 是以你的账户权限运行的外部进程：不受执行沙箱约束，工作区限制、禁区目录、"
                        "skills 只读对它都不适用。只有你勾选的工具才会注册给 agent，"
                        "每次调用仍需你确认；返回结果一律当作不可信数据。",
-                 "en": "⚠ An MCP server is an external process running with your account privileges: "
+                 "en": "⚠ BETA feature. An MCP server is an external process running with your account privileges, outside the exec sandbox: "
                        "workspace limits, forbidden paths and read-only skills do NOT apply to it. "
                        "Only tools you tick are registered, every call still needs your confirmation, "
                        "and results are always treated as untrusted data."},
@@ -105,7 +105,7 @@ TEXT: dict[str, dict[str, str]] = {
                  "en": "No servers in mcp.json yet. Add one (see README format), then press Refresh."},
     "mcp.off": {"zh": "MCP 总开关当前关闭：这里可以先勾工具，保存总开关后才会真正启动 server。",
                 "en": "The MCP master switch is off: you can pre-tick tools here; servers only start once the switch is saved."},
-    "mcp.section": {"zh": "MCP server 进程", "en": "MCP server processes"},
+    "mcp.section": {"zh": "MCP server 进程（BETA）", "en": "MCP server processes (BETA)"},
     "mcp.summary": {"zh": "MCP server：{total} 个，{active} 个运行中",
                     "en": "MCP servers: {total}, {active} running"},
     "mcp.enabled": {"zh": "启用", "en": "Enabled"},
@@ -234,7 +234,7 @@ TEXT: dict[str, dict[str, str]] = {
     "confirm.kind.cmd": {"zh": "CMD", "en": "cmd"},
     "confirm.kind.python": {"zh": "Python", "en": "Python"},
     "confirm.kind.memory": {"zh": "长期记忆", "en": "memory save"},
-    "confirm.kind.mcp": {"zh": "MCP 工具", "en": "an MCP tool"},
+    "confirm.kind.mcp": {"zh": "MCP 工具（BETA）", "en": "an MCP tool (BETA)"},
     "you": {"zh": "你", "en": "You"},
     "agent": {"zh": "agent", "en": "agent"},
     "theme.dark": {"zh": "深色", "en": "Dark"},
