@@ -3348,17 +3348,28 @@ class HarnessGUI:
 
     # ---------------- 获取本地后端（设置 → 后端 下方） ----------------
     @staticmethod
-    def _guide_sig_of(items: list) -> str:
+    def _guide_sig_of(items: list, can_ask: bool = False) -> str:
         keys = ("id", "state", "endpoint", "found_at", "command")
-        return json.dumps([[i.get(k) for k in keys] for i in items],
-                          ensure_ascii=False)
+        data = [[i.get(k) for k in keys] for i in items]
+        return json.dumps([data, bool(can_ask)], ensure_ascii=False)
+
+    def _guide_assistant_available(self, items: list) -> bool:
+        """有正在运行的本地模型服务才谈得上「让助手帮我装」（云端模型仅用于搜索）。"""
+        for x in items:
+            if x.get("group") == "llm" and x.get("state") == "running":
+                return True
+        for b in getattr(self, "_backend_items", []) or []:
+            if b.get("name") == "llm" and b.get("running"):
+                return True
+        return False
 
     def _render_guide(self, items: list):
         frame = getattr(self, "_guide_rows_frame", None)
         if frame is None:
             return
         items = list(items or [])
-        sig = self._guide_sig_of(items)
+        can_ask = self._guide_assistant_available(items)
+        sig = self._guide_sig_of(items, can_ask)
         if sig == getattr(self, "_guide_sig_value", None):
             return
         self._guide_sig_value = sig
@@ -3378,10 +3389,11 @@ class HarnessGUI:
                 tk.Label(frame, text=t("guide.group." + grp), bg=CARD, fg=MUTED,
                          font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(4, 2))
                 last_group = grp
-            self._build_guide_row(frame, info).pack(fill="x", pady=(0, 8))
+            self._build_guide_row(frame, info, can_ask).pack(fill="x", pady=(0, 8))
         self._bind_backend_wheel(frame)
 
-    def _build_guide_row(self, parent: tk.Frame, info: dict) -> tk.Frame:
+    def _build_guide_row(self, parent: tk.Frame, info: dict,
+                         can_ask: bool = False) -> tk.Frame:
         eid = str(info.get("id") or "")
         state = str(info.get("state") or "missing")
         endpoint = str(info.get("endpoint") or "")
@@ -3410,7 +3422,7 @@ class HarnessGUI:
                       parent_bg=CARD, radius=8, padx=10,
                       pady=4).pack(side="right", padx=(6, 0))
         else:
-            if state == "missing":
+            if state == "missing" and can_ask:
                 self._btn(head, t("guide.ask"),
                           lambda i=info: self._guide_ask(i),
                           parent_bg=CARD, radius=8, padx=10,

@@ -1241,6 +1241,31 @@ class BackendGuideTests(unittest.TestCase):
         sig = hg.HarnessGUI._guide_sig_of([{"id": "ollama", "state": "running"},
                                            {"id": "vllm", "state": "missing"}])
         self.assertIn("ollama", sig)
+        # 助手可用性变化必须改变签名，触发重新渲染显示/隐藏「让助手帮我装」
+        self.assertNotEqual(sig, hg.HarnessGUI._guide_sig_of(
+            [{"id": "ollama", "state": "running"},
+             {"id": "vllm", "state": "missing"}], can_ask=True))
+
+    def test_assistant_available_only_with_running_llm(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+
+        class Dummy:
+            _backend_items = []
+            _guide_assistant_available = hg.HarnessGUI._guide_assistant_available
+
+        d = Dummy()
+        missing = [{"id": "ollama", "group": "llm", "state": "missing"},
+                   {"id": "lmstudio", "group": "llm", "state": "installed"}]
+        self.assertFalse(d._guide_assistant_available(missing))
+        running = [{"id": "lmstudio", "group": "llm", "state": "running"}]
+        self.assertTrue(d._guide_assistant_available(running))
+        d._backend_items = [{"name": "llm", "running": True}]
+        self.assertTrue(d._guide_assistant_available(missing))
+        d._backend_items = [{"name": "llm", "running": False}]
+        self.assertFalse(d._guide_assistant_available(missing))
 
 
 class ContextHelperTests(unittest.TestCase):
