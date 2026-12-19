@@ -1869,6 +1869,118 @@ class SourceHygieneTests(unittest.TestCase):
         self.assertEqual(bad, [], f"silent except-pass found: {bad[:10]}")
 
 
+class DSHPluginCompatTests(Base):
+    """DSH/Cordis 插件兼容层（实验性）：Node 不可用时跳过。"""
+
+    def _node(self):
+        try:
+            import dsh_plugin_manager as dm
+        except Exception as e:
+            self.skipTest(f"dsh_plugin_manager unavailable: {e}")
+        node = dm.find_node()
+        if not node:
+            self.skipTest("Node.js not available")
+        return dm, node
+
+    def _example(self, dm, node):
+        root = pathlib.Path(__file__).resolve().parent / "examples" / "dsh_plugins" / "hello-world"
+        cfg = self.ws / "plugins.json"
+        logs = self.ws / "plugin_logs"
+        m = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node, auto_start=False)
+        pid = m.add_plugin(root)
+        live = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node, auto_start=True)
+        self.addCleanup(live.kill_all, "test-cleanup")
+        return pid, live
+
+    def test_host_loads_example_and_calls_tool(self):
+        dm, node = self._node()
+        pid, live = self._example(dm, node)
+        states = live.status_all()
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]["state"], "ready", states[0].get("error"))
+        specs = live.tool_specs()
+        exposed = {x["tool"]: x["exposed"] for x in specs}
+        self.assertIn("greet", exposed)
+        self.assertTrue(exposed["greet"].startswith("dsh_"))
+        r = live.call(pid, "greet", {"name": "Ada"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["text"], "Hello, Ada!")
+        bad = live.call(pid, "greet", {})
+        self.assertFalse(bad["ok"])
+        self.assertIn("missing required argument", bad["text"])
+
+    def test_tools_require_confirmation_and_pass_gates(self):
+        dm, node = self._node()
+        pid, live = self._example(dm, node)
+        seen = []
+
+        def confirm(kind, detail):
+            seen.append((kind, detail))
+            return True
+
+        audit = get_audit(self.ws)
+        tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                               confirm_fn=confirm, audit=audit, dsh_plugins=live)
+        get = lambda n: next(t for t in tools if getattr(t, "name", "") == n)
+        name = getattr(next(t for t in tools if getattr(t, "name", "").endswith("_greet")), "name")
+        r = get(name).invoke({"name": "Ada"})
+        self.assertTrue(r["ok"], r)
+        self.assertIn("Hello, Ada!", r["content"])
+        self.assertIn("DSH_PLUGIN_RESULT_", r["content"])
+        self.assertEqual(seen[0][0], "dsh_plugin")
+        blocked = get(name).invoke({"name": "sk-secret"})
+        self.assertFalse(blocked["ok"])
+        self.assertIn("keyword policy", blocked["error"])
+        # 确认拒绝
+        tools_deny = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                                    confirm_fn=lambda k, d: False, audit=audit,
+                                    dsh_plugins=live)
+        deny_tool = next(t for t in tools_deny if getattr(t, "name", "").endswith("_greet"))
+        denied = deny_tool.invoke({"name": "Ada"})
+        self.assertFalse(denied["ok"])
+        self.assertTrue(denied.get("cancelled"))
+        # 源码路径闸门（通过 workspace_list 的 path 参数）
+        wl = next(t for t in tools if getattr(t, "name", "").endswith("_workspace_list"))
+        src = str(hc.program_roots()[0])
+        src_blocked = wl.invoke({"path": src})
+        self.assertFalse(src_blocked["ok"])
+        self.assertTrue(src_blocked.get("source_blocked"))
+        events = [e["event"] for e in read_events(self.ws, 50)]
+        self.assertIn("dsh_plugin.call", events)
+
+    def test_missing_node_reports_error(self):
+        import dsh_plugin_manager as dm
+        cfg = self.ws / "plugins.json"
+        m = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=self.ws / "logs",
+                                node="/nonexistent/node-binary", auto_start=False)
+        root = pathlib.Path(__file__).resolve().parent / "examples" / "dsh_plugins" / "hello-world"
+        m.add_plugin(root)
+        live = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=self.ws / "logs",
+                                   node="/nonexistent/node-binary", auto_start=True)
+        states = live.status_all()
+        self.assertEqual(states[0]["state"], "error")
+        self.assertIn("Node.js not found", states[0]["error"])
+        self.assertEqual(live.tool_specs(), [])
+        self.assertFalse(live.call(states[0]["id"], "greet", {"name": "x"})["ok"])
+
+    def test_typescript_entry_is_rejected_cleanly(self):
+        dm, node = self._node()
+        src = pathlib.Path(tempfile.mkdtemp(prefix="lh_dsh_ts_"))
+        (src / "package.json").write_text(json.dumps({"name": "ts-demo", "main": "index.ts"}),
+                                          encoding="utf-8")
+        (src / "index.ts").write_text("export function apply(ctx) {}\n", encoding="utf-8")
+        cfg = self.ws / "plugins.json"
+        logs = self.ws / "plugin_logs"
+        m = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node, auto_start=False)
+        m.add_plugin(src)
+        live = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node, auto_start=True)
+        self.addCleanup(live.kill_all, "test-cleanup")
+        st = live.status_all()[0]
+        self.assertEqual(st["state"], "error")
+        self.assertIn("TypeScript", st["error"])
+        self.assertEqual(live.tool_specs(), [])
+
+
 class MediaSleepTests(Base):
     """MEDIA_SLEEP_LLM 守卫：只在空闲时休眠、不重复卸载、休眠期延后汇总/手动对话早退。"""
 

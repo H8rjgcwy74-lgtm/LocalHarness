@@ -87,6 +87,7 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
     read_deny = [
         env, env.with_name(env.name + ".tmp"),
         ud / "mcp.json", ud / "mcp.json.tmp", ud / "mcp_logs",
+        ud / "plugins.json", ud / "plugins.json.tmp", ud / "plugin_logs",
         ws / "audit", ws / "sessions", ws / "logs",
         db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"),
     ]

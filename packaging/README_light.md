@@ -2,11 +2,12 @@
 
 本地运行的桌面 agent：工作区自由读写，数据只在本机，会话与日志全程可校验。单窗口桌面应用，名称 **Local Harness**，使用随附 Logo 图标。
 
-对外通道默认只有一条：受限的 `ask_cloud`（仅搜索，需人工配好云端模型）。另外三条都可选、默认关闭，且都需要你逐次确认：
+对外通道默认只有一条：受限的 `ask_cloud`（仅搜索，需人工配好云端模型）。另外四条都可选、默认关闭，且都需要你逐次确认：
 
 - `web_fetch`：仅公网 http(s)，受 SSRF 与关键词闸门约束（见「技术细节 → 配置参考」）；
 - 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，靠逐条确认 + 执行沙箱（L0/L1）约束；
-- MCP（BETA）：server 以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「MCP 工具接口」）。
+- MCP（BETA）：server 以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「MCP 工具接口」）；
+- DSH 插件（BETA，实验性）：独立 Node sidecar 加载 DSH/Cordis 插件，以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「DSH / Cordis 插件兼容层」）。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
@@ -342,6 +343,42 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 **依赖**：零新增依赖——客户端是自带的极简 stdio 实现（`mcp_client.py` / `mcp_manager.py`），不引入官方 `mcp` SDK（它会拖进 starlette / uvicorn / pyjwt 等一串服务端依赖，且进程 pid 藏在 anyio task group 里不好强杀）。server 自己需要它的运行时：`npx` 要 Node、`uvx` 要 uv，找不到可执行文件时给出明确报错。打包成 app 从 Finder 启动时 PATH 很短，程序会自动补一次登录 shell 的 PATH + 常见 bin 目录。
 
 **局限**：MCP server 以你的账户权限运行，工作区限制、禁区目录、skills 只读对它**都不适用**。本项目不假装能约束它，只保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到。
+
+## DSH / Cordis 插件兼容层（BETA，实验性，默认关）
+
+v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风格的 Cordis 插件**（导出 `apply(ctx)` / 默认导出对象或 `Service` 子类）运行在独立的 Node sidecar 中，通过 `ctx.tools.register(defineTool(...))` 注册的工具会出现在 LocalHarness 工具列表中。总开关 `HARNESS_ALLOW_DSH_PLUGINS` 默认 `0`，在「设置」→「权限与关键词」勾选后生效；旁边「管理 DSH 插件（BETA）…」可在 GUI 里添加本地插件目录、启用/停用与重新加载。
+
+**前置条件**：系统需已安装 Node.js（不随应用打包；可用环境变量 `LOCAL_HARNESS_NODE` / `HARNESS_NODE` 指定可执行文件路径）。只支持 Node 可直接加载的 JavaScript 插件（`.mjs/.js/.cjs` 或 `package.json` 指向已构建 JS 的包）；TypeScript 源码需先构建，不支持 UI 扩展点、远程插件或未导出 `apply` 的模块。
+
+**配置**：与 `.env` 同级的 `plugins.json`（权限 0600，**agent 不可读写**，同属禁区）：
+
+```json
+{
+  "version": 1,
+  "plugins": {
+    "hello-dsh-plugin": {
+      "name": "hello-dsh-plugin",
+      "path": "/absolute/path/to/plugin",
+      "enabled": true,
+      "config": {}
+    }
+  }
+}
+```
+
+仓库自带一个最小示例：[`examples/dsh_plugins/hello-world`](examples/dsh_plugins/hello-world)（`greet` 与 `workspace_list` 两个工具）。
+
+**兼容接口**：`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-tools` 的导入由 sidecar 的 ESM loader 映射到本地兼容层。支持 `Context`（`provide` / `set` / `get` / `on` / `emit` / `effect` / `plugin` / `inject`）、`Service` 子类、`Schema` 占位、`defineTool`，以及内置服务 `tools`、`logger`、`workspace`（仅限工作区内的路径）、`storage`（内存态）、`scheduler`（随插件卸载清理）。`inject` 依赖缺失、模块无法加载或使用了不支持的接口时，会在管理窗显示明确错误，不会静默成功。
+
+**治理链**（与 MCP 同一套，每次调用）：
+
+1. 关键词闸门 → 源码篡改闸门 → 用户禁止文件夹路径闸门；命中直接拒绝
+2. **每次调用都要 GUI 确认**（无确认通道一律拒绝）
+3. 仅在插件状态为 `loaded` 且工具存在时调用 sidecar；结果包进 `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块
+4. 工具对模型暴露名为 `dsh_<plugin>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
+5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error`（入参与结果只记长度 + SHA256）
+
+**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行，没有内核沙箱，也不受执行沙箱、工作区限制和禁止文件夹约束，也能读取其账户权限内可读的文件（包括 `.env`）；环境已按 `sanitize_env` 清洗，但只加载你信任的插件。** 兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
 ## 配置参考（媒体 / 语音 / 权限 / 任务）
 

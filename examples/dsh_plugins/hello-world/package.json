@@ -1,0 +1,8 @@
+{
+  "name": "hello-dsh-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "description": "Minimal Local Harness DSH/Cordis compatibility example plugin"
+}

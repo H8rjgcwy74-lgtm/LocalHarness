@@ -748,6 +748,7 @@ class HarnessGUI:
         self._toast_seq = 0
         self.current_tab = "chat"
         self._mcp_dirty = False   # 回复期间改过 MCP 勾选 → 回复结束后再重建工具
+        self._dsh_dirty = False   # 回复期间重载过 DSH 插件 → 回复结束后再重建工具
         # 语言：从 .env / 环境载入（在任何 t() 调用之前）
         i18n.load_from_env(self.env_path)
         # 没有中文字体时先显示英文，避免整屏方框；不写回 .env，装好字体重启后恢复中文。
@@ -1198,7 +1199,7 @@ class HarnessGUI:
         tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=(UI_FONT, 9)).pack(anchor="w", pady=(3, 0))
         # 版本号（logo 标题下方）
-        tk.Label(txt, text="v1.0.5", bg=SIDE_BG, fg=SIDE_MUTED,
+        tk.Label(txt, text="v1.0.6-BETA", bg=SIDE_BG, fg=SIDE_MUTED,
                  font=(UI_FONT, 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
@@ -3097,6 +3098,20 @@ class HarnessGUI:
                         onvalue="1", offvalue="0").pack(side="left")
         self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
                   parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        # DSH/Cordis 插件兼容层（BETA，实验性，默认关）
+        dsh_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(dsh_row, rB[0])
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_ALLOW_DSH_PLUGINS", config_store.DEFAULTS["HARNESS_ALLOW_DSH_PLUGINS"]))
+        self.setting_vars["HARNESS_ALLOW_DSH_PLUGINS"] = var
+        ttk.Checkbutton(dsh_row, style="Settings.TCheckbutton", text=t("perm.allow_dsh_plugins"),
+                        variable=var, onvalue="1", offvalue="0").pack(side="left")
+        self._btn(dsh_row, t("dsh.manage"), self._open_dsh_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        fullB(tk.Label(lower_perm, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left",
+                       wraplength=900), pady="hint_y")
         # 只读命令自动放行（默认关）：减少确认噪音，但仍限 workspace、拒绝元字符
         auto_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(auto_row, rB[0])
@@ -6152,6 +6167,7 @@ class HarnessGUI:
                 allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
                 allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
+                allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             # 上下文窗口 / 自动折叠 / 历史回查开关热更新
@@ -6331,6 +6347,154 @@ class HarnessGUI:
                          anchor="w", font=(UI_FONT, 9)).pack(fill="x", pady=(4, 0))
 
         render()
+        self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")
+
+    # ---------------- DSH 插件兼容层（BETA，默认关） ----------------
+    def _dsh_mgr_for_ui(self):
+        """返回 (manager, live)。live=False = 总开关关着：只能改配置，不能起 sidecar。"""
+        mgr = getattr(self.agent, "dsh_plugins", None)
+        if mgr is not None:
+            return mgr, True
+        import dsh_plugin_manager
+        return dsh_plugin_manager.DSHPluginManager(self.ws, audit=None), False
+
+    def _after_dsh_change(self):
+        if self.busy:
+            self._dsh_dirty = True
+            self._toast(t("dsh.busy"), error=True)
+            return
+        try:
+            self.agent.refresh_tools()
+            self._dsh_dirty = False
+        except Exception as e:
+            self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+
+    def _open_dsh_window(self):
+        win = tk.Toplevel(self.root)
+        win.title(t("dsh.title"))
+        win.geometry("940x640")
+        win.transient(self.root)
+        tk.Label(win, text=t("dsh.warn"), anchor="w", justify="left", wraplength=900,
+                 fg=WARN_FG, font=(UI_FONT, 10)).pack(fill="x", padx=16, pady=(14, 6))
+        import dsh_plugin_manager as _dm
+        tk.Label(win, text=t("dsh.path_hint", p=str(_dm.config_path())), anchor="w",
+                 fg=MUTED, font=(UI_FONT, 9)).pack(fill="x", padx=16, pady=(0, 8))
+        wrap = tk.Frame(win, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=16, pady=4)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        body = tk.Frame(canvas, bg=BG)
+        body.bind("<Configure>",
+                  lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=body, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def render():
+            for w in list(body.winfo_children()):
+                w.destroy()
+            mgr, live = self._dsh_mgr_for_ui()
+            if not live:
+                tk.Label(body, text=t("dsh.off"), bg=BG, fg=MUTED, anchor="w",
+                         justify="left", wraplength=880,
+                         font=(UI_FONT, 10)).pack(fill="x", pady=(0, 8))
+            states = mgr.status_all()
+            if not states:
+                tk.Label(body, text=t("dsh.none"), bg=BG, fg=MUTED, anchor="w",
+                         wraplength=880, font=(UI_FONT, 10)).pack(fill="x")
+                return
+            for st in states:
+                pid = st["id"]
+                d = mgr.plugin_def(pid)
+                card = tk.Frame(body, bg=CARD, padx=12, pady=8)
+                card.pack(fill="x", pady=(0, 8))
+                head = tk.Frame(card, bg=CARD)
+                head.pack(fill="x")
+                en = tk.BooleanVar(value=bool(d.get("enabled")))
+
+                def _toggle(p=pid, var=en):
+                    def work():
+                        m2, _ = self._dsh_mgr_for_ui()
+                        m2.set_enabled(p, bool(var.get()))
+                    try:
+                        work()
+                    except Exception as e:
+                        self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+                    try:
+                        self.root.after(0, self._after_dsh_change)
+                        win.after(0, render)
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._open_dsh_window.toggle", e)
+
+                ttk.Checkbutton(head, text=t("dsh.enabled"), variable=en,
+                                command=_toggle).pack(side="left")
+                st_txt = t(f"dsh.state.{st.get('state', 'stopped')}")
+                tk.Label(head, text=f"{st.get('name') or pid}   [{st_txt}]", bg=CARD,
+                         fg=HEADING_FG, font=(UI_FONT, 11, "bold")).pack(side="left", padx=(10, 0))
+                tk.Label(card, text=f"{pid} · {st.get('path', '')}", bg=CARD, fg=MUTED,
+                         anchor="w", wraplength=860, justify="left",
+                         font=(UI_FONT, 9)).pack(fill="x", pady=(2, 0))
+                if st.get("error"):
+                    tk.Label(card, text=str(st["error"])[:300], bg=CARD, fg=WARN_FG,
+                             anchor="w", wraplength=860, justify="left",
+                             font=(UI_FONT, 9)).pack(fill="x", pady=(2, 0))
+                tools = st.get("tools") or []
+                tk.Label(card, text=t("dsh.tools"), bg=CARD, fg=MUTED, anchor="w",
+                         font=(UI_FONT, 9)).pack(fill="x", pady=(6, 2))
+                if not tools:
+                    tk.Label(card, text=t("dsh.no_tools"), bg=CARD, fg=MUTED, anchor="w",
+                             font=(UI_FONT, 9)).pack(fill="x")
+                for td in tools:
+                    desc = (td.get("description") or "").replace("\n", " ")[:110]
+                    txt = f"{td.get('exposed', td.get('name'))}" + (f" — {desc}" if desc else "")
+                    tk.Label(card, text=txt, bg=CARD, fg=MUTED, anchor="w",
+                             wraplength=860, justify="left",
+                             font=(UI_FONT, 9)).pack(fill="x")
+                if tools:
+                    tk.Label(card, text=t("dsh.loaded_n", n=len(tools)), bg=CARD, fg=MUTED,
+                             anchor="w", font=(UI_FONT, 9)).pack(fill="x", pady=(4, 0))
+
+        def run_bg(fn):
+            def worker():
+                try:
+                    fn()
+                except Exception as e:
+                    self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
+                try:
+                    self.root.after(0, self._after_dsh_change)
+                    win.after(0, render)
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._open_dsh_window.run_bg", e)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def add_plugin():
+            p = filedialog.askdirectory(parent=win, title=t("dsh.add_title"))
+            if not p:
+                return
+            def work():
+                m2, _ = self._dsh_mgr_for_ui()
+                try:
+                    pid = m2.add_plugin(p)
+                    self._toast(t("dsh.added", id=pid))
+                except Exception as e:
+                    self._toast(t("dsh.add_fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                                error=True)
+            run_bg(work)
+
+        def do_reload():
+            m2, live = self._dsh_mgr_for_ui()
+            if live:
+                m2.reload()
+            else:
+                m2.reload_config()
+
+        render()
+        self._btn(bar, t("dsh.add"), add_plugin, parent_bg=BG).pack(side="left")
+        self._btn(bar, t("dsh.reload"), lambda: run_bg(do_reload),
+                  parent_bg=BG).pack(side="left", padx=(6, 0))
         self._btn(bar, t("cancel"), win.destroy, parent_bg=BG).pack(side="right")
 
     # ---------------- 输入 / 聊天 ----------------
@@ -7118,6 +7282,8 @@ class HarnessGUI:
                     self._update_ctx_status()
                     if getattr(self, "_mcp_dirty", False):
                         self._after_mcp_change()   # 回复期间改过 MCP 勾选 → 现在重建工具
+                    if getattr(self, "_dsh_dirty", False):
+                        self._after_dsh_change()
                     if getattr(self, "_current_tab_key", "") == "tasks":
                         self._refresh_tasks()
                     if getattr(self, "_wake_pending", False):
@@ -7184,6 +7350,7 @@ def main(splash=None):
     allow_skill_write = config_store.enabled(vals, "HARNESS_ALLOW_SKILL_WRITE")
     allow_web_fetch = config_store.enabled(vals, "HARNESS_ALLOW_WEB_FETCH")
     allow_mcp = config_store.enabled(vals, "HARNESS_ALLOW_MCP")
+    allow_dsh_plugins = config_store.enabled(vals, "HARNESS_ALLOW_DSH_PLUGINS")
     allow_backend = config_store.enabled(vals, "HARNESS_ALLOW_BACKEND")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
@@ -7202,6 +7369,7 @@ def main(splash=None):
                   allow_skill_write=allow_skill_write,
                   allow_web_fetch=allow_web_fetch,
                   allow_mcp=allow_mcp,
+                  allow_dsh_plugins=allow_dsh_plugins,
                   allow_backend=allow_backend,
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,

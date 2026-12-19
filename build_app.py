@@ -44,6 +44,7 @@ ENTRY = ROOT / "splash.py"
 DATA_SPECS = [
     (ASSETS, "assets"),
     (SEED, "seed_skills"),
+    (ROOT / "dsh_host", "dsh_host"),
 ]
 
 # 动态/隐式导入，PyInstaller 静态分析可能漏掉
@@ -62,7 +63,7 @@ HIDDEN_IMPORTS = [
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
     "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
-    "backends", "single_instance",
+    "backends", "single_instance", "dsh_plugin_manager",
 ]
 
 

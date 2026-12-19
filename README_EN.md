@@ -72,11 +72,12 @@ No local model yet? See "Settings". Want a desktop icon and double-click launch?
 
 ## Security model
 
-There is exactly one outbound channel by default: the restricted `ask_cloud` tool (search only, requires a configured cloud model). Three more are optional, off by default, and each needs your confirmation every time:
+There is exactly one outbound channel by default: the restricted `ask_cloud` tool (search only, requires a configured cloud model). Four more are optional, off by default, and each needs your confirmation every time:
 
 - `web_fetch`: public http(s) only, guarded by SSRF and keyword checks (see Technical Details → Configuration reference);
 - code/shell execution: `run_bash` (`run_cmd` on Windows); the shell itself can reach the network, so it is constrained by per-call confirmation plus the L0/L1 exec sandbox;
-- MCP (BETA): server processes run with your account's privileges, outside the exec sandbox, and are not bound by the workspace or the forbidden paths (see "MCP tool interface").
+- MCP (BETA): server processes run with your account's privileges, outside the exec sandbox, and are not bound by the workspace or the forbidden paths (see "MCP tool interface");
+- DSH plugins (BETA, experimental): a separate Node sidecar loads DSH/Cordis plugins with your account's privileges, outside the exec sandbox, workspace limits and blocked folders (see "DSH / Cordis plugin compatibility layer").
 
 Workspace, forbidden paths, the audit chain and permission switches are documented in Technical details.
 
@@ -414,6 +415,42 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 **Dependencies**: zero new dependencies — the client is a minimal built-in stdio implementation (`mcp_client.py` / `mcp_manager.py`) rather than the official `mcp` SDK (which drags in a pile of server-side deps such as starlette / uvicorn / pyjwt, and hides the server pid inside an anyio task group where it is hard to kill). A server needs its own runtime: `npx` needs Node, `uvx` needs uv, and a missing executable produces a clear error. When the bundled app is launched from Finder the PATH is very short, so the program augments it once with the login-shell PATH plus common bin directories.
 
 **Limitations**: MCP servers run with your account's privileges; the workspace limit, the forbidden paths and read-only skills **do not apply to them**. This project does not pretend to constrain them — it only guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, and the agent cannot touch the config or the logs.
+
+## DSH / Cordis plugin compatibility layer (BETA, experimental, off by default)
+
+New in v1.0.6-BETA, experimental: **DeepSeek Harness (DSH)-style Cordis plugins** (a module exporting `apply(ctx)`, a default plugin object, or a `Service` subclass) run in a separate Node sidecar, and tools registered via `ctx.tools.register(defineTool(...))` appear in the Local Harness tool list. The master switch `HARNESS_ALLOW_DSH_PLUGINS` defaults to `0` and is enabled from Settings → Permissions & keywords; the nearby "Manage DSH plugins (BETA)…" button adds local plugin folders, toggles them and reloads in the GUI.
+
+**Prerequisites**: Node.js must be installed (it is not bundled; set `LOCAL_HARNESS_NODE` / `HARNESS_NODE` to point at a specific executable). Only JavaScript plugins Node can load directly are supported (`.mjs/.js/.cjs`, or a package whose `package.json` points at built JS); TypeScript sources must be built first. UI extension points, remote plugins and modules without `apply` are not supported.
+
+**Configuration**: `plugins.json` next to `.env` (mode 0600, **unreadable and unwritable for the agent**, part of the forbidden list):
+
+```json
+{
+  "version": 1,
+  "plugins": {
+    "hello-dsh-plugin": {
+      "name": "hello-dsh-plugin",
+      "path": "/absolute/path/to/plugin",
+      "enabled": true,
+      "config": {}
+    }
+  }
+}
+```
+
+A minimal example ships in the repo: [`examples/dsh_plugins/hello-world`](examples/dsh_plugins/hello-world) (tools `greet` and `workspace_list`).
+
+**Compatibility interface**: imports of `@deepseek-ai/cordis` and `@deepseek-ai/dsh-tools` are mapped by the sidecar's ESM loader to a local shim. Supported: `Context` (`provide` / `set` / `get` / `on` / `emit` / `effect` / `plugin` / `inject`), `Service` subclasses, a placeholder `Schema`, `defineTool`, and built-in services `tools`, `logger`, `workspace` (paths confined to the workspace), `storage` (in-memory) and `scheduler` (timers cleared on unload). Missing `inject` dependencies, modules that fail to load and unsupported APIs produce an explicit error in the manager window — never a silent success.
+
+**Governance chain** (same as MCP, on every call):
+
+1. Keyword gate → source-tamper gate → user blocked-folder path gate; a match is rejected immediately
+2. **Every call needs GUI confirmation** (no confirmation channel always refuses)
+3. The sidecar is called only when the plugin is `loaded` and the tool exists; the result is wrapped in an untrusted `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` block
+4. Tools are exposed to the model as `dsh_<plugin>_<tool>` (only `[A-Za-z0-9_-]`, ≤64 chars, automatic suffix on collision)
+5. Audits `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error` (arguments and results recorded as length + SHA256 only)
+
+**Process and limitations**: the sidecar is its own Node process group, killed as a whole on switch-off, app exit or reload (`kill_process_tree`); its log goes to `plugin_logs/host.log` (unreadable for the agent). **Plugins run inside the sidecar with your account's privileges: there is no kernel sandbox, and the exec sandbox, workspace limits and blocked folders do NOT apply — they can read any file your account can read (including `.env`). The sidecar environment is scrubbed with `sanitize_env`, but only load plugins you trust.** The compatibility layer covers common headless tool plugins and does not guarantee every plugin in the DSH ecosystem.
 
 ## Configuration reference (media / speech / permissions / tasks)
 
