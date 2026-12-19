@@ -265,6 +265,9 @@ def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
     for p in paths["program_write_deny"]:
         q = _sbpl_quote(str(p))
         lines.append(f'(deny file-write* (subpath "{q}"))')
+    # 启动前 shell 里 export 的变量可能还留在 GUI 主进程 environ 中：
+    # 即使子进程自身环境已清洗，也禁止子进程通过 /proc/<gui_pid>/environ 读回去。
+    lines.append(f'(deny file-read* (literal "/proc/{os.getpid()}/environ"))')
     return "\n".join(lines) + "\n"
 
 
@@ -304,6 +307,15 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
     for p in paths["write_deny"]:
         if p.exists() and p.is_dir() and p not in paths["read_deny"]:
             args += ["--ro-bind", str(p), str(p)]
+
+    # 遮住 GUI 主进程的 environ：启动前 shell export 的敏感变量不会被子进程读到
+    # （与上面 sbpl_profile 的 deny 对应；子进程自身环境已由 sanitize_env 清洗）。
+    try:
+        proc_env = f"/proc/{os.getpid()}/environ"
+        if Path(proc_env).exists():
+            args += ["--ro-bind", "/dev/null", proc_env]
+    except Exception as e:
+        error_log.swallow("sandbox._bwrap_argv", e)
 
     args += ["--"] + list(argv)
     return args

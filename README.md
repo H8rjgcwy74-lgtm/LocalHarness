@@ -440,13 +440,13 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 
 仓库自带一个最小示例：[`examples/dsh_plugins/hello-world`](examples/dsh_plugins/hello-world)（`greet` 与 `workspace_list` 两个工具）。
 
-**兼容接口**：`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-tools` 的导入由 sidecar 的 ESM loader 映射到本地兼容层。支持 `Context`（`provide` / `set` / `get` / `on` / `emit` / `effect` / `plugin` / `inject`）、`Service` 子类、`Schema` 占位、`defineTool`，以及内置服务 `tools`、`logger`、`workspace`（仅限工作区内的路径）、`storage`（内存态）、`scheduler`（随插件卸载清理）。`inject` 依赖缺失、模块无法加载或使用了不支持的接口时，会在管理窗显示明确错误，不会静默成功。
+**兼容接口**：`@deepseek-ai/cordis` 与 `@deepseek-ai/dsh-tools` 的导入由 sidecar 的 ESM loader 映射到本地兼容层。支持 `Context`（`provide` / `set` / `get` / `on` / `emit` / `effect` / `plugin` / `inject`）、`Service` 子类、`Schema` 占位、`defineTool`，以及内置服务 `tools`、`logger`、`workspace`（仅限工作区内的路径；同步与异步读取都做 realpath 软链逃逸检查）、`storage`（内存态）、`scheduler`（随插件卸载清理）。`inject` 依赖缺失、模块无法加载或使用了不支持的接口时，会在管理窗显示明确错误，不会静默成功。
 
 **治理链**（与 MCP 同一套，每次调用）：
 
 1. 关键词闸门 → 源码篡改闸门 → 用户禁止文件夹路径闸门；命中直接拒绝
 2. **每次调用都要 GUI 确认**（无确认通道一律拒绝）
-3. 仅在插件状态为 `loaded` 且工具存在时调用 sidecar；结果包进 `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块
+3. 仅在插件状态为 `loaded` 且工具存在时调用 sidecar；结果包进 `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块；工具级与字段级 `description` 都会清洗控制字符并用随机 nonce 包裹为不可信声明（字段说明同样按 DATA ONLY 处理）
 4. 工具对模型暴露名为 `dsh_<plugin>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
 5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error`（入参与结果只记长度 + SHA256）
 
@@ -602,7 +602,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 **统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` / `run_cmd` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_file` / `append_to_file` 的 content、`edit_file` 的 new content、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。对 `run_bash` / `run_cmd` / `run_python` / `spawn_job`，原文未命中时还会再做一次**无副作用归一化**（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）再匹配，拦 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 这类词法层拼接/编码；运行时才求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍然拦不住，逐条确认始终是兜底。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：参数里的路径解析后落在程序源码目录里就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内的路径不受影响，不会被同名文件误伤；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
-**执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=narrow` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套窄口径路径拒绝：macOS 用系统 `sandbox-exec`，Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`）。被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 可写。环境清洗默认还会剔除 `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS`（避免子进程借用 SSH agent / askpass；需要时用 `HARNESS_EXEC_ENV_ALLOW` 显式加回）。注意这是路径级拒绝：家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖在允许路径下预先创建的硬链接。沙箱不可用时默认退回逐条确认（`HARNESS_SANDBOX_FALLBACK=fail` 可直接拒绝执行）；Windows 目前只有环境清洗。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
+**执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=narrow` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套窄口径路径拒绝：macOS 用系统 `sandbox-exec`，Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`）。被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 可写。环境清洗默认还会剔除 `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS`（避免子进程借用 SSH agent / askpass；需要时用 `HARNESS_EXEC_ENV_ALLOW` 显式加回）。沙箱 profile / bwrap 还会遮蔽 `/proc/<gui_pid>/environ`，启动前 shell 里 export 的敏感变量无法经 procfs 读回。注意这是路径级拒绝：家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖在允许路径下预先创建的硬链接。沙箱不可用时默认退回逐条确认（`HARNESS_SANDBOX_FALLBACK=fail` 可直接拒绝执行）；Windows 目前只有环境清洗。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
 
 **高危确认与拦截警告**：`rm -rf`、`sudo`、`dd`、`mkfs`、`curl … | sh`、`git reset --hard` 等命令的确认条会用红色「高危命令 / 仍然允许」样式，和普通确认区分；agent 被关键词、源码或执行沙箱拦截时，界面会弹出红色警告并写入审计。
 

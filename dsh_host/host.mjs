@@ -182,12 +182,37 @@ function makeWorkspaceService(workspace) {
     }
     return p;
   };
+  // 同步版 realCheck：与异步方法保持同样的 realpath / 软链逃逸检查
+  const realCheckSync = (rel) => {
+    const p = resolveSafe(rel);
+    let real = null;
+    try {
+      real = fs.realpathSync(p);
+    } catch (_) {
+      real = null;
+    }
+    if (real) {
+      if (!inside(real)) throw new Error(`workspace symlink escapes workspace: ${rel}`);
+      return p;
+    }
+    const parent = path.dirname(p);
+    let parentReal = null;
+    try {
+      parentReal = fs.realpathSync(parent);
+    } catch (_) {
+      parentReal = null;
+    }
+    if (parentReal && !inside(parentReal)) {
+      throw new Error(`workspace parent symlink escapes workspace: ${rel}`);
+    }
+    return p;
+  };
   return {
     root: base,
     cwd: base,
     resolve: resolveSafe,
     readFile: async (rel, enc = 'utf8') => fsp.readFile(await realCheck(rel), enc),
-    readFileSync: (rel, enc = 'utf8') => fs.readFileSync(resolveSafe(rel), enc),
+    readFileSync: (rel, enc = 'utf8') => fs.readFileSync(realCheckSync(rel), enc),
     writeFile: async (rel, data, opts) => fsp.writeFile(await realCheck(rel), data, opts),
     appendFile: async (rel, data, opts) => fsp.appendFile(await realCheck(rel), data, opts),
     exists: async (rel) => {
