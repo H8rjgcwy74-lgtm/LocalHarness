@@ -3914,13 +3914,14 @@ class HarnessGUI:
     def _open_model_dialog(self, name: str, info: dict):
         """模型清单：名字 + 该填到哪个媒体字段；双击一行复制名字。"""
         win = tk.Toplevel(self.root)
-        win.title(t("backend.dialog.title", name=name))
+        disp = self._backend_display_name(name)
+        win.title(t("backend.dialog.title", name=disp))
         win.configure(bg=CARD)
         win.transient(self.root)
         win.geometry("780x470")
         top = tk.Frame(win, bg=CARD)
         top.pack(fill="x", padx=14, pady=10)
-        tk.Label(top, text=t("backend.dialog.title", name=name), bg=CARD,
+        tk.Label(top, text=t("backend.dialog.title", name=disp), bg=CARD,
                  fg=HEADING_FG, font=(UI_FONT, 12, "bold")).pack(side="left")
         self._btn(top, t("close"), win.destroy, parent_bg=CARD,
                   radius=8, padx=12).pack(side="right")
@@ -4007,6 +4008,18 @@ class HarnessGUI:
         tv.bind("<Double-1>", _copy)
 
     @staticmethod
+    def _backend_display_name(name: str) -> str:
+        return {"llm": "LLM", "comfyui": "ComfyUI", "tts": "TTS"}.get(
+            str(name or ""), str(name or ""))
+
+    @staticmethod
+    def _backend_sorted(items: list) -> list:
+        """后端卡片显示顺序：LLM → ComfyUI → TTS（其余按原顺序排在后面）。"""
+        order = {"llm": 0, "comfyui": 1, "tts": 2}
+        return sorted(list(items or []),
+                      key=lambda x: order.get(str((x or {}).get("name") or ""), 99))
+
+    @staticmethod
     def _backend_sig(info: dict) -> str:
         """只把会影响显示结果的字段算进签名，用来判断某一行要不要重画。"""
         import json as _json
@@ -4058,7 +4071,7 @@ class HarnessGUI:
 
         title = tk.Frame(head, bg=CARD)
         title.pack(side="left", anchor="w")
-        tk.Label(title, text=name, bg=CARD, fg=TEXT,
+        tk.Label(title, text=self._backend_display_name(name), bg=CARD, fg=TEXT,
                  font=(UI_FONT, 12, "bold")).pack(side="left")
         mode = str(info.get("mode") or "process")
         if err:
@@ -4145,7 +4158,7 @@ class HarnessGUI:
     def _render_backends(self, items: list):
         if not hasattr(self, "_backend_rows_frame"):
             return
-        items = list(items or [])
+        items = self._backend_sorted(list(items or []))
         self._backend_items = items
         names = [str(i.get("name") or "") for i in items]
         if names != getattr(self, "_backend_order", None):

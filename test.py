@@ -1556,6 +1556,18 @@ class BackendGuideTests(unittest.TestCase):
         self.assertEqual(bg._as_v1("http://127.0.0.1:1234/v1/"),
                          "http://127.0.0.1:1234/v1")
 
+    def test_gui_backend_display_order_and_casing(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("llm"), "LLM")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("comfyui"), "ComfyUI")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("tts"), "TTS")
+        items = [{"name": "comfyui"}, {"name": "tts"}, {"name": "llm"}]
+        ordered = [x["name"] for x in hg.HarnessGUI._backend_sorted(items)]
+        self.assertEqual(ordered, ["llm", "comfyui", "tts"])
+
     def test_gui_guide_helpers_exist(self):
         try:
             import harness_gui as hg
