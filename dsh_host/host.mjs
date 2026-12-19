@@ -237,14 +237,44 @@ function makeWorkspaceService(workspace) {
     }
     return path.join(base, path.relative(base, p));
   };
+  // 最终打开阶段加 O_NOFOLLOW，进一步压缩“校验后到打开前”被换成软链的窗口。
+  const NFLAG = fs.constants.O_NOFOLLOW || 0;
+  const readText = async (p, enc) => {
+    const fh = await fsp.open(p, fs.constants.O_RDONLY | NFLAG);
+    try {
+      return await fh.readFile({ encoding: enc });
+    } finally {
+      await fh.close();
+    }
+  };
+  const readTextSync = (p, enc) => {
+    const fd = fs.openSync(p, fs.constants.O_RDONLY | NFLAG);
+    try {
+      return fs.readFileSync(fd, enc);
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  const writeData = async (p, data, opts, append) => {
+    const o = (typeof opts === 'string') ? { encoding: opts } : (opts || {});
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT
+      | (append ? fs.constants.O_APPEND : fs.constants.O_TRUNC) | NFLAG;
+    const mode = (typeof o.mode === 'number') ? o.mode : 0o666;
+    const fh = await fsp.open(p, flags, mode);
+    try {
+      await fh.writeFile(data, o.encoding ? { encoding: o.encoding } : undefined);
+    } finally {
+      await fh.close();
+    }
+  };
   return {
     root: base,
     cwd: base,
     resolve: resolveSafe,
-    readFile: async (rel, enc = 'utf8') => fsp.readFile(await realCheck(rel), enc),
-    readFileSync: (rel, enc = 'utf8') => fs.readFileSync(realCheckSync(rel), enc),
-    writeFile: async (rel, data, opts) => fsp.writeFile(await realCheck(rel), data, opts),
-    appendFile: async (rel, data, opts) => fsp.appendFile(await realCheck(rel), data, opts),
+    readFile: async (rel, enc = 'utf8') => readText(await realCheck(rel), enc),
+    readFileSync: (rel, enc = 'utf8') => readTextSync(realCheckSync(rel), enc),
+    writeFile: async (rel, data, opts) => writeData(await realCheck(rel), data, opts, false),
+    appendFile: async (rel, data, opts) => writeData(await realCheck(rel), data, opts, true),
     exists: async (rel) => {
       try {
         await fsp.access(await realCheck(rel));

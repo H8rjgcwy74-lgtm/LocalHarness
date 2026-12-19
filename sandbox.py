@@ -270,6 +270,27 @@ def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _proc_environ_paths(pid: int | None = None) -> list[str]:
+    """返回 /proc/<pid>/environ 及该进程所有线程的 task/<tid>/environ 路径（仅存在的）。"""
+    base = Path("/proc") / str(int(pid if pid is not None else os.getpid()))
+    out: list[str] = []
+    envp = base / "environ"
+    try:
+        if envp.exists():
+            out.append(str(envp))
+    except OSError as e:
+        error_log.swallow("sandbox._proc_environ_paths", e)
+    try:
+        td = base / "task"
+        if td.is_dir():
+            for x in sorted(td.glob("*/environ")):
+                if x.exists() and str(x) not in out:
+                    out.append(str(x))
+    except OSError as e:
+        error_log.swallow("sandbox._proc_environ_paths", e)
+    return out
+
+
 def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
                 env_path: str | Path | None = None) -> list[str]:
     assert st.bwrap_path
@@ -307,11 +328,11 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
         if p.exists() and p.is_dir() and p not in paths["read_deny"]:
             args += ["--ro-bind", str(p), str(p)]
 
-    # 遮住 GUI 主进程的 environ：启动前 shell export 的敏感变量不会被子进程读到
-    # （与上面 sbpl_profile 的 deny 对应；子进程自身环境已由 sanitize_env 清洗）。
+    # 遮住 GUI 主进程（及其所有线程）的 environ：启动前 shell export 的敏感变量
+    # 不会被子进程经 /proc/<pid>/environ 或 /proc/<pid>/task/<tid>/environ 读到
+    # （子进程自身环境已由 sanitize_env 清洗）。
     try:
-        proc_env = f"/proc/{os.getpid()}/environ"
-        if Path(proc_env).exists():
+        for proc_env in _proc_environ_paths():
             args += ["--ro-bind", "/dev/null", proc_env]
     except Exception as e:
         error_log.swallow("sandbox._bwrap_argv", e)

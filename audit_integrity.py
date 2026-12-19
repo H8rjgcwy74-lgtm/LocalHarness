@@ -21,12 +21,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import app_paths
 import error_log
-from atomic_write import atomic_write
+from atomic_write import replace_with_retry
 
 ANCHOR_VERSION = 2
 KEYCHAIN_SERVICE = "com.localharness.audit-hmac"
@@ -90,6 +91,37 @@ def _ensure_dir(p: Path) -> None:
         pass
 
 
+def _atomic_write_fsync(path: Path, text: str, mode: int = 0o600) -> None:
+    """掉电一致性更好的原子写：temp 写入 + fsync + 原子替换 + fsync 目录（尽力）。"""
+    path = Path(path)
+    _ensure_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        replace_with_retry(tmp, path)
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as e:
+            error_log.swallow("audit_integrity._atomic_write_fsync", e)
+        raise
+
+
 def _valid_key_hex(value: str) -> str:
     s = (value or "").strip()
     if len(s) != _KEY_HEX_LEN:
@@ -127,13 +159,16 @@ def _keychain_get() -> str:
 
 
 def _keychain_set(hex_key: str) -> bool:
+    # 不在 argv 里传密钥（同用户 ps 可短暂看到）：-w 作为最后一个选项时
+    # security 会从 stdin 读取密码并二次确认；提示文本走 stderr。
     try:
         r = subprocess.run(
             ["/usr/bin/security", "add-generic-password",
              "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT,
-             "-w", hex_key, "-U"],
+             "-U", "-w"],
+            input=f"{hex_key}\n{hex_key}\n",
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=5)
+            text=True, timeout=5)
         return r.returncode == 0
     except Exception:
         return False
@@ -172,8 +207,7 @@ def load_or_create_key(ws: Path, *, allow_create: bool = True) -> bytes:
         return b""
     hex_key = secrets.token_hex(32)
     try:
-        _ensure_dir(kp.parent)
-        atomic_write(kp, hex_key + "\n", mode=0o600)
+        _atomic_write_fsync(kp, hex_key + "\n", mode=0o600)
     except Exception as e:
         error_log.report_error("audit", "write_hmac_key", e, level="error")
         return b""
@@ -304,5 +338,5 @@ def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
     if key:
         anchor["mac"] = anchor_mac(anchor, key)
     text = json.dumps(anchor, ensure_ascii=False, sort_keys=True)
-    atomic_write(p, text + "\n", mode=0o600)
+    _atomic_write_fsync(p, text + "\n", mode=0o600)
     return p

@@ -67,8 +67,14 @@ INSTALL_COMMANDS: dict[str, dict[str, str]] = {
 
 _PROBE_TIMEOUT = 0.6
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
-# 本机探活不走系统代理：避免环境里的 HTTP_PROXY 把 127.0.0.1 转出去。
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# 本机探活不走系统代理，也不跟随重定向：避免环境里的 HTTP_PROXY 或
+# 本机服务返回 302 把探活引向其他地址。
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 def platform_key(platform: str | None = None) -> str:

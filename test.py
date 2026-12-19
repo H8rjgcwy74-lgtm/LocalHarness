@@ -344,9 +344,13 @@ class SandboxTests(Base):
         self.assertNotIn("/proc/", sandbox.sbpl_profile(ws))
         st = sandbox.SandboxStatus("narrow", "narrow", "bwrap", "", "/bin/true")
         argv = sandbox._bwrap_argv(["true"], ws, st)
+        proc_envs = sandbox._proc_environ_paths()
         proc_env = f"/proc/{os.getpid()}/environ"
         if pathlib.Path(proc_env).exists():
-            self.assertIn(f"--ro-bind /dev/null {proc_env}", " ".join(argv))
+            self.assertIn(proc_env, proc_envs)
+            joined = " ".join(argv)
+            for ep in proc_envs:
+                self.assertIn(f"--ro-bind /dev/null {ep}", joined)
 
     def test_profile_denies_program_root_but_allows_workspace(self):
         import sandbox
@@ -1115,6 +1119,26 @@ class AuditIntegrityTests(Base):
         self.assertEqual(anchor_after["hash"], anchor_before["hash"])
         self.assertFalse(verify_chain(self.ws)["ok"])
 
+    def test_keychain_set_does_not_pass_key_in_argv(self):
+        import audit_integrity as ai
+        captured = {}
+
+        class R:
+            returncode = 0
+
+        def fake_run(args, **kw):
+            captured["args"] = list(args)
+            captured["kw"] = kw
+            return R()
+
+        key_hex = "ab" * 32
+        with mock.patch.object(ai.subprocess, "run", fake_run):
+            self.assertTrue(ai._keychain_set(key_hex))
+        self.assertNotIn(key_hex, " ".join(captured["args"]))
+        self.assertEqual(captured["args"][-1], "-w")
+        self.assertIn("-U", captured["args"])
+        self.assertEqual(captured["kw"].get("input"), (key_hex + "\n") * 2)
+
     def test_audit_state_dir_is_forbidden_and_sandboxed(self):
         import audit_integrity
         sd = audit_integrity.state_dir(self.ws).resolve()
@@ -1605,6 +1629,39 @@ class BackendGuideTests(unittest.TestCase):
             self.assertEqual(ep, "")
             self.assertNotIn("https://api.example.com/v1/models", calls)
 
+    def test_probe_does_not_follow_redirects(self):
+        import http.server
+        import threading as _th
+        import backend_guide as bg
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.end_headers()
+                else:
+                    body = b'{"data": []}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *a):
+                return None
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        th = _th.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            self.assertFalse(bg._openai_ok(f"http://127.0.0.1:{port}/v1"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
+
     def test_installed_detection_and_url_helpers(self):
         import backend_guide as bg
         with tempfile.TemporaryDirectory() as td:
@@ -2060,6 +2117,30 @@ class SessionPortabilityTests(Base):
         imp = sp.import_candidates(self._fresh_store(), pv, [0])
         self.assertFalse(imp["ok"])
         self.assertEqual(imp["imported"], [])
+
+    def test_summary_sha_required_and_text_capped(self):
+        sid = self._sample()
+        good = self._outdir() / "good.zip"
+        self.assertTrue(sp.write_bundle_file(self.store, [sid], good)["ok"])
+
+        def drop_sha(f):
+            m = json.loads(f["manifest.json"])
+            m["sessions"][0].pop("summary_sha256", None)
+            f["manifest.json"] = json.dumps(m).encode()
+        no_sha = self._rewrite_zip(good, self._outdir() / "nosha.zip", drop_sha)
+        pv = sp.preview_file(no_sha)
+        self.assertTrue(pv["ok"], pv)
+        c = pv["sessions"][0]
+        self.assertTrue(c["valid"], c)
+        self.assertIsNone(c["summary"])
+        self.assertIn("summary_sha256_missing", c["warnings"])
+        # 摘要文本长度上限
+        self.assertIsNone(sp._validate_summary(
+            {"text": "x" * (sp.MAX_SUMMARY_TEXT_CHARS + 1), "summary": "s",
+             "upto": 1}, 5))
+        self.assertIsNone(sp._validate_summary(
+            {"text": "t", "summary": "s" * (sp.MAX_SUMMARY_SHORT_CHARS + 1),
+             "upto": 1}, 5))
 
     def test_gui_io_helpers_exist(self):
         try:

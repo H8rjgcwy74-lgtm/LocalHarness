@@ -45,6 +45,8 @@ MAX_ZIP_ENTRIES = 4096
 MAX_SESSIONS_PER_BUNDLE = 1000
 MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_SUMMARY_BYTES = 4 * 1024 * 1024
+MAX_SUMMARY_TEXT_CHARS = 200000
+MAX_SUMMARY_SHORT_CHARS = 50000
 MAX_TITLE_CHARS = 60
 _SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -403,7 +405,10 @@ def _parse_native_zip(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> dict
                 try:
                     sraw = _read_zip_entry(zf, sname, MAX_SUMMARY_BYTES)
                     sdecl = str(row.get("summary_sha256") or "")
-                    if sdecl and _HEX64_RE.match(sdecl) and _sha256_hex(sraw) != sdecl.lower():
+                    if not _HEX64_RE.match(sdecl):
+                        # 摘要必须带 sha256 校验；缺失/非法时忽略摘要（不导入未校验内容）
+                        warnings.append("summary_sha256_missing")
+                    elif _sha256_hex(sraw) != sdecl.lower():
                         warnings.append("summary_sha256_mismatch")
                     else:
                         sdoc = json.loads(sraw.decode("utf-8"))
@@ -451,6 +456,8 @@ def _validate_summary(sdoc: Any, msg_count: int) -> dict | None:
     text = sdoc.get("text")
     summary = sdoc.get("summary")
     if not isinstance(text, str) or not isinstance(summary, str):
+        return None
+    if len(text) > MAX_SUMMARY_TEXT_CHARS or len(summary) > MAX_SUMMARY_SHORT_CHARS:
         return None
     return {"text": text, "summary": summary, "upto": upto,
             "updated_at": _clean_text(sdoc.get("updated_at") or "", 40)}
