@@ -460,9 +460,11 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 
 1. 关键词闸门 → 源码篡改闸门 → 用户禁止文件夹路径闸门；命中直接拒绝
 2. **每次调用都要 GUI 确认**（无确认通道一律拒绝）
-3. 仅在插件状态为 `loaded` 且工具存在时调用 sidecar；结果包进 `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块；工具级与字段级 `description` 都会清洗控制字符并用随机 nonce 包裹为不可信声明（字段说明同样按 DATA ONLY 处理）
+3. 仅在插件状态为 `loaded` 且工具存在时调用 sidecar；调用前按插件原始 `inputSchema` 做轻量校验（`type` / 嵌套 `required` / `enum` / `const` / `items` / `additionalProperties` 等），不合法直接拒绝且不会进入插件 `execute`；结果包进 `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` 不可信数据块；工具级与字段级 `description` 都会清洗控制字符并用随机 nonce 包裹为不可信声明（字段说明同样按 DATA ONLY 处理）
 4. 工具对模型暴露名为 `dsh_<plugin>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
-5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error`（入参与结果只记长度 + SHA256）
+5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugins.restart` / `dsh_plugin.call` / `dsh_plugin.error` / `dsh_plugin.timeout`（入参与结果只记长度 + SHA256）
+
+**超时与取消**：单次插件调用默认 120 秒超时；`execute(args, options)` 会收到真实的 `AbortSignal`（`options.signal` / `options.callId`）。超时返回 `[DSH_PLUGIN_TIMEOUT]`，用户点「停止」或调用方取消时向 sidecar 发 `cancel` 并返回 `[DSH_PLUGIN_CANCELLED]`；即使插件不理会 `signal`，sidecar 的调用包装也会按时返回，不会卡住对话回合。若插件同步阻塞事件循环导致 sidecar 无法响应（超时后探活失败），会自动回收并重启 sidecar（内存态 `storage` 会丢失）。
 
 **进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行，没有内核沙箱，也不受执行沙箱、工作区限制和禁止文件夹约束，也能读取其账户权限内可读的文件（包括 `.env`）；环境已按 `sanitize_env` 清洗，但只加载你信任的插件。** 兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 

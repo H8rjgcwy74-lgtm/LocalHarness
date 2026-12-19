@@ -2961,6 +2961,25 @@ class DSHPluginCompatTests(Base):
         self.addCleanup(live.kill_all, "test-cleanup")
         return pid, live
 
+    def _temp_plugin(self, name, source):
+        src = pathlib.Path(tempfile.mkdtemp(prefix=f"lh_dsh_{name}_"))
+        (src / "package.json").write_text(
+            json.dumps({"name": name, "main": "index.mjs"}), encoding="utf-8")
+        (src / "index.mjs").write_text(source, encoding="utf-8")
+        return src
+
+    def _start_plugin(self, dm, node, src, **kw):
+        cfg = self.ws / "plugins.json"
+        logs = self.ws / "plugin_logs"
+        m = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node, auto_start=False)
+        pid = m.add_plugin(src)
+        live = dm.DSHPluginManager(self.ws, cfg_path=cfg, logs=logs, node=node,
+                                   auto_start=True, **kw)
+        self.addCleanup(live.kill_all, "test-cleanup")
+        st = next(s for s in live.status_all() if s["id"] == pid)
+        self.assertEqual(st["state"], "ready", st.get("error"))
+        return pid, live
+
     def test_host_loads_example_and_calls_tool(self):
         dm, node = self._node()
         pid, live = self._example(dm, node)
@@ -3196,6 +3215,227 @@ export function apply(ctx) {
         self.assertEqual(st["state"], "error")
         self.assertIn("TypeScript", st["error"])
         self.assertEqual(live.tool_specs(), [])
+
+    def test_call_timeout_cancel_and_abort_signal(self):
+        dm, node = self._node()
+        src = self._temp_plugin("slow-demo", r'''
+import { defineTool } from '@deepseek-ai/dsh-tools';
+export const name = 'slow-demo';
+export const inject = ['tools'];
+export function apply(ctx) {
+  const wrap = (name, execute) => ctx.tools.register(defineTool({
+    name,
+    description: name,
+    parameters: {
+      ms: { type: 'integer', required: false },
+      text: { type: 'string', required: false },
+    },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    execute,
+  }));
+  wrap('wait_signal', (args, options) => {
+    const signal = options && options.signal;
+    if (!signal || typeof signal.addEventListener !== 'function') return 'NO_SIGNAL';
+    Promise.resolve(ctx.workspace.writeFile('started.txt', '1')).catch(() => {});
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve('FINISHED_WITHOUT_ABORT'), Number(args.ms || 5000));
+      signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        const reason = signal.reason && signal.reason.message ? signal.reason.message : String(signal.reason || '');
+        Promise.resolve(ctx.workspace.writeFile(
+          'aborted.txt', String(options.callId || '') + '|' + reason)).catch(() => {});
+        resolve('ABORTED');
+      }, { once: true });
+    });
+  });
+  wrap('hang_ignore', () => new Promise(() => {}));
+  wrap('block_sync', (args) => {
+    const end = Date.now() + Number(args.ms || 2300);
+    while (Date.now() < end) { /* deliberately blocks the event loop */ }
+    return 'UNBLOCKED';
+  });
+  wrap('echo', async (args) => `echo:${args.text}`);
+}
+''')
+        pid, live = self._start_plugin(dm, node, src, call_timeout=0.4)
+
+        # 超时：host 侧定时器触发 abort，插件观察到 signal.aborted，调用快速返回
+        t0 = time.monotonic()
+        r = live.call(pid, "wait_signal", {"ms": 5000})
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertFalse(r["ok"], r)
+        self.assertIn("DSH_PLUGIN_TIMEOUT", r["text"])
+        aborted = self.ws / "aborted.txt"
+        deadline = time.monotonic() + 2.0
+        while not aborted.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(aborted.exists(), "plugin did not observe AbortSignal abort")
+        self.assertIn("|timeout", aborted.read_text(encoding="utf-8"))
+        # 插件忽略 signal / 永不 resolve 时，host 仍按时返回且继续可用
+        t0 = time.monotonic()
+        hang = live.call(pid, "hang_ignore", {}, timeout=0.3)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        self.assertFalse(hang["ok"], hang)
+        self.assertIn("DSH_PLUGIN_TIMEOUT", hang["text"])
+        ok = live.call(pid, "echo", {"text": "alive"})
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["text"], "echo:alive")
+
+        # 外部取消（用户点停止）：cancel_active 通知 host，调用立刻返回 cancelled
+        (self.ws / "started.txt").unlink(missing_ok=True)
+        aborted.unlink(missing_ok=True)
+        box = {}
+
+        def _run():
+            box["res"] = live.call(pid, "wait_signal", {"ms": 10000}, timeout=10)
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        deadline = time.monotonic() + 3.0
+        while not (self.ws / "started.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((self.ws / "started.txt").exists(), "plugin call did not start")
+        n = live.cancel_active("user stop")
+        self.assertGreaterEqual(n, 1)
+        th.join(timeout=4.0)
+        self.assertFalse(th.is_alive(), "cancelled call did not return promptly")
+        res = box.get("res") or {}
+        self.assertFalse(res.get("ok"), res)
+        self.assertIn("DSH_PLUGIN_CANCELLED", res.get("text", ""))
+        self.assertIn("user stop", res.get("text", ""))
+        deadline = time.monotonic() + 2.0
+        while not aborted.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(aborted.exists())
+        self.assertIn("|user stop", aborted.read_text(encoding="utf-8"))
+        ok2 = live.call(pid, "echo", {"text": "still-here"})
+        self.assertTrue(ok2["ok"], ok2)
+
+        # 插件同步阻塞事件循环：host 自身定时器无法触发，Python 侧超时后
+        # 探活失败应回收并重启 sidecar，后续调用恢复正常
+        t0 = time.monotonic()
+        blocked = live.call(pid, "block_sync", {"ms": 2300}, timeout=0.25)
+        self.assertLess(time.monotonic() - t0, 8.0)
+        self.assertFalse(blocked["ok"], blocked)
+        self.assertIn("DSH_PLUGIN_TIMEOUT", blocked["text"])
+        after = live.call(pid, "echo", {"text": "after-restart"})
+        self.assertTrue(after["ok"], after)
+        self.assertEqual(after["text"], "echo:after-restart")
+
+    def test_arguments_schema_validation(self):
+        dm, node = self._node()
+        src = self._temp_plugin("schema-demo", r'''
+import { defineTool } from '@deepseek-ai/dsh-tools';
+export const name = 'schema-demo';
+export const inject = ['tools'];
+export function apply(ctx) {
+  let calls = 0;
+  const out = { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] };
+  ctx.tools.register(defineTool({
+    name: 'typed',
+    description: 'Typed arguments.',
+    parameters: {
+      name: { type: 'string', required: true },
+      count: { type: 'integer', required: false },
+      mode: { type: 'string', required: false, enum: ['fast', 'slow'] },
+      opts: {
+        type: 'object', required: false,
+        properties: { flag: { type: 'boolean', required: true } },
+      },
+      items: { type: 'array', required: false, items: { type: 'string' } },
+    },
+    output: out,
+    execute(args) { calls += 1; return JSON.stringify(args); },
+  }));
+  ctx.tools.register(defineTool({
+    name: 'strict',
+    description: 'Strict JSON schema.',
+    parameters: {
+      type: 'object',
+      properties: {
+        n: { type: 'number', minimum: 1, maximum: 10 },
+        color: { type: 'string', enum: ['red', 'blue'] },
+        tags: { type: 'array', items: { type: 'string' }, maxItems: 2 },
+      },
+      required: ['n'],
+      additionalProperties: false,
+    },
+    output: out,
+    execute(args) { calls += 1; return JSON.stringify(args); },
+  }));
+  ctx.tools.register(defineTool({
+    name: 'calls', description: 'Call counter.', parameters: {}, output: out,
+    execute() { return String(calls); },
+  }));
+}
+''')
+        pid, live = self._start_plugin(dm, node, src)
+        count = lambda: live.call(pid, "calls", {})["text"]
+
+        good = live.call(pid, "typed", {
+            "name": "Ada", "count": 2, "mode": "fast",
+            "opts": {"flag": True}, "items": ["a", "b"]})
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(count(), "1")
+
+        cases = [
+            ({"name": 123}, "invalid arguments: name: expected string, got integer"),
+            ({}, "invalid arguments: missing required argument: name"),
+            ({"name": "Ada", "count": 1.5}, "count: expected integer, got number"),
+            ({"name": "Ada", "mode": "turbo"}, 'mode: must be one of ["fast","slow"]'),
+            ({"name": "Ada", "opts": {}}, "missing required argument: opts.flag"),
+            ({"name": "Ada", "opts": {"flag": "yes"}}, "opts.flag: expected boolean, got string"),
+            ({"name": "Ada", "items": ["a", 3]}, "items[1]: expected string, got integer"),
+        ]
+        for args, expected in cases:
+            r = live.call(pid, "typed", args)
+            self.assertFalse(r["ok"], (args, r))
+            self.assertIn(expected, r["text"], (args, r))
+        self.assertEqual(count(), "1", "invalid arguments must not reach execute")
+
+        sgood = live.call(pid, "strict", {"n": 5, "color": "red", "tags": ["a", "b"]})
+        self.assertTrue(sgood["ok"], sgood)
+        self.assertEqual(count(), "2")
+        scases = [
+            ({"n": 0}, "n: must be >= 1"),
+            ({"n": 11}, "n: must be <= 10"),
+            ({"color": "red"}, "missing required argument: n"),
+            ({"n": 2, "color": "green"}, 'color: must be one of ["red","blue"]'),
+            ({"n": 2, "tags": ["a", "b", "c"]}, "tags: must contain at most 2 item(s)"),
+            ({"n": 2, "tags": ["a", False]}, "tags[1]: expected string, got boolean"),
+            ({"n": 2, "extra": "x"}, "unexpected argument: extra"),
+        ]
+        for args, expected in scases:
+            r = live.call(pid, "strict", args)
+            self.assertFalse(r["ok"], (args, r))
+            self.assertIn(expected, r["text"], (args, r))
+        self.assertEqual(count(), "2", "invalid arguments must not reach execute")
+
+    def test_agent_request_stop_cancels_active_dsh_calls(self):
+        class _Sessions:
+            def active_id(self):
+                return "s-test"
+
+        class _Audit:
+            def log(self, *a, **kw):
+                return None
+
+        a = hc.Agent.__new__(hc.Agent)
+        a._cancel_event = threading.Event()
+        a.allow_dsh_plugins = True
+        a.dsh_plugins = mock.Mock()
+        a.dsh_plugins.cancel_active.return_value = 1
+        a.sessions = _Sessions()
+        a.audit = _Audit()
+        self.assertTrue(a.request_stop())
+        self.assertTrue(a._cancel_event.is_set())
+        a.dsh_plugins.cancel_active.assert_called_once_with("user stop")
+        # 总开关关闭时不触碰 DSH 插件管理器
+        a._cancel_event = threading.Event()
+        a.allow_dsh_plugins = False
+        a.dsh_plugins.reset_mock()
+        self.assertTrue(a.request_stop())
+        a.dsh_plugins.cancel_active.assert_not_called()
 
 
 class MediaSleepTests(Base):

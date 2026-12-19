@@ -1,6 +1,6 @@
 // Local Harness DSH/Cordis compatibility host (experimental).
 // Protocol: newline-delimited JSON on stdin/stdout.
-// Requests: load / call / list_tools / shutdown. Plugin console output goes to stderr.
+// Requests: load / call / cancel / list_tools / shutdown. Plugin console output goes to stderr.
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -10,7 +10,9 @@ import { pathToFileURL } from 'node:url';
 import { Context, Service } from './shim/cordis.mjs';
 
 const MAX_RESULT_CHARS = 20000;
-const TIMEOUT_MS = 30000;
+const DEFAULT_CALL_TIMEOUT_MS = 120000;
+const MAX_CALL_TIMEOUT_MS = 600000;
+const MAX_SCHEMA_DEPTH = 32;
 
 function safeJson(value) {
   try {
@@ -107,14 +109,155 @@ function toJsonSchema(parameters) {
   return schema;
 }
 
+function jsonTypeName(value) {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'number' && Number.isInteger(value)) return 'integer';
+  return typeof value;
+}
+
+function matchesType(value, type) {
+  switch (type) {
+    case 'string': return typeof value === 'string';
+    case 'number': return typeof value === 'number' && Number.isFinite(value);
+    case 'integer': return typeof value === 'number' && Number.isInteger(value);
+    case 'boolean': return typeof value === 'boolean';
+    case 'array': return Array.isArray(value);
+    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value);
+    case 'null': return value === null;
+    default: return true; // unknown type keyword: stay lenient
+  }
+}
+
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object') {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !deepEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function shortJson(value, max = 160) {
+  let s;
+  try {
+    s = JSON.stringify(value);
+  } catch (_) {
+    s = String(value);
+  }
+  if (s === undefined) s = String(value);
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+// Lightweight JSON Schema subset validator (no third-party deps).
+// Supports type(s), properties, nested required, items, enum, const,
+// additionalProperties (false or schema), min/max length, min/max number,
+// min/max items. Unknown keywords are ignored to avoid rejecting valid plugins.
+function validateValue(value, schema, pathStr, depth) {
+  const where = pathStr || 'arguments';
+  if (depth > MAX_SCHEMA_DEPTH) return `${where}: schema is too deeply nested`;
+  if (schema === undefined || schema === null || schema === true) return '';
+  if (schema === false) return `${where}: value is not allowed`;
+  if (typeof schema !== 'object' || Array.isArray(schema)) return '';
+
+  const types = [];
+  if (typeof schema.type === 'string') types.push(schema.type);
+  else if (Array.isArray(schema.type)) {
+    for (const t of schema.type) if (typeof t === 'string') types.push(t);
+  }
+  if (types.length && !types.some((t) => matchesType(value, t))) {
+    return `${where}: expected ${types.join(' or ')}, got ${jsonTypeName(value)}`;
+  }
+  if (Array.isArray(schema.enum) && schema.enum.length
+      && !schema.enum.some((e) => deepEqual(e, value))) {
+    return `${where}: must be one of ${shortJson(schema.enum)}`;
+  }
+  if (Object.prototype.hasOwnProperty.call(schema, 'const')
+      && !deepEqual(schema.const, value)) {
+    return `${where}: must equal ${shortJson(schema.const)}`;
+  }
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) {
+      return `${where}: must be at least ${schema.minLength} character(s)`;
+    }
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+      return `${where}: must be at most ${schema.maxLength} character(s)`;
+    }
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) {
+      return `${where}: must be >= ${schema.minimum}`;
+    }
+    if (typeof schema.maximum === 'number' && value > schema.maximum) {
+      return `${where}: must be <= ${schema.maximum}`;
+    }
+    if (typeof schema.exclusiveMinimum === 'number' && value <= schema.exclusiveMinimum) {
+      return `${where}: must be > ${schema.exclusiveMinimum}`;
+    }
+    if (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum) {
+      return `${where}: must be < ${schema.exclusiveMaximum}`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+      return `${where}: must contain at least ${schema.minItems} item(s)`;
+    }
+    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
+      return `${where}: must contain at most ${schema.maxItems} item(s)`;
+    }
+    if (schema.items && typeof schema.items === 'object' && !Array.isArray(schema.items)) {
+      for (let i = 0; i < value.length; i++) {
+        const child = pathStr ? `${pathStr}[${i}]` : `[${i}]`;
+        const err = validateValue(value[i], schema.items, child, depth + 1);
+        if (err) return err;
+      }
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const props = (schema.properties && typeof schema.properties === 'object'
+      && !Array.isArray(schema.properties)) ? schema.properties : {};
+    const req = Array.isArray(schema.required) ? schema.required : [];
+    for (const r of req) {
+      if (typeof r !== 'string') continue;
+      if (!Object.prototype.hasOwnProperty.call(value, r)) {
+        return `missing required argument: ${pathStr ? `${pathStr}.${r}` : r}`;
+      }
+    }
+    for (const key of Object.keys(value)) {
+      const child = pathStr ? `${pathStr}.${key}` : key;
+      if (Object.prototype.hasOwnProperty.call(props, key)) {
+        const err = validateValue(value[key], props[key], child, depth + 1);
+        if (err) return err;
+      } else if (schema.additionalProperties === false) {
+        return `unexpected argument: ${child}`;
+      } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object'
+                 && !Array.isArray(schema.additionalProperties)) {
+        const err = validateValue(value[key], schema.additionalProperties, child, depth + 1);
+        if (err) return err;
+      }
+    }
+  }
+  return '';
+}
+
 function validateArgs(schema, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     return 'arguments must be a JSON object';
   }
-  for (const req of Array.isArray(schema.required) ? schema.required : []) {
-    if (!(req in args)) return `missing required argument: ${req}`;
-  }
-  return '';
+  return validateValue(args, schema, '', 0);
 }
 
 function blocksToText(value) {
@@ -607,6 +750,25 @@ async function handleLoad(params) {
   };
 }
 
+const activeCalls = new Map(); // callId -> { controller, timer, timedOut }
+let anonCallSeq = 0;
+
+function callTimeoutMs(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_CALL_TIMEOUT_MS;
+  return Math.min(Math.max(Math.round(n), 1), MAX_CALL_TIMEOUT_MS);
+}
+
+function abortActiveCalls(reason) {
+  for (const rec of activeCalls.values()) {
+    try {
+      rec.controller.abort(new Error(reason));
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
 async function handleCall(params) {
   const pluginId = String(params.plugin || '');
   const toolName = String(params.tool || '');
@@ -617,31 +779,92 @@ async function handleCall(params) {
   }
   const entry = state.tools.get(toolName);
   if (!entry) return { ok: false, is_error: true, text: `unknown tool: ${toolName}` };
-  const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+  const args = (params.arguments === undefined || params.arguments === null) ? {} : params.arguments;
   const bad = validateArgs(entry.schema, args);
   if (bad) return { ok: false, is_error: true, text: `invalid arguments: ${bad}` };
+
+  const rawCallId = String(params.call_id ?? '').trim();
+  const callKey = rawCallId || `anon-${++anonCallSeq}`;
+  if (activeCalls.has(callKey)) {
+    return { ok: false, is_error: true, text: `call already in progress: ${callKey}` };
+  }
+  const timeoutMs = callTimeoutMs(params.timeout_ms);
+  const controller = new AbortController();
+  const rec = { controller, timer: null, timedOut: false };
+  activeCalls.set(callKey, rec);
+  let rejectAbort = null;
+  const abortPromise = new Promise((_, reject) => {
+    rejectAbort = reject;
+  });
+  abortPromise.catch(() => {});
+  controller.signal.addEventListener('abort', () => {
+    const reason = controller.signal.reason;
+    let detail;
+    if (rec.timedOut) detail = `call timed out after ${timeoutMs}ms`;
+    else if (reason instanceof Error && reason.message) detail = reason.message;
+    else if (typeof reason === 'string' && reason) detail = reason;
+    else detail = 'call cancelled';
+    const err = new Error(detail);
+    err.lhAbortKind = rec.timedOut ? 'timeout' : 'cancelled';
+    if (rejectAbort) rejectAbort(err);
+  }, { once: true });
+  rec.timer = setTimeout(() => {
+    rec.timedOut = true;
+    try {
+      controller.abort(new Error('timeout'));
+    } catch (_) {
+      /* ignore */
+    }
+  }, timeoutMs);
+  if (rec.timer && typeof rec.timer.unref === 'function') rec.timer.unref();
+
   try {
-    const result = await entry.tool.execute(args, {
-      signal: undefined,
-      callId: String(params.call_id || ''),
+    const execPromise = Promise.resolve().then(() => entry.tool.execute(args, {
+      signal: controller.signal,
+      callId: callKey,
       pluginId,
       workspace: workspaceService ? workspaceService.root : '',
-    });
+    }));
+    const result = await Promise.race([execPromise, abortPromise]);
     let rendered;
     if (entry.tool.output && typeof entry.tool.output.render === 'function') {
-      rendered = await entry.tool.output.render(args, result);
+      const renderPromise = Promise.resolve().then(
+        () => entry.tool.output.render(args, result));
+      rendered = await Promise.race([renderPromise, abortPromise]);
     } else {
       rendered = result;
     }
     return { ok: true, is_error: false, text: clampText(blocksToText(rendered)) };
   } catch (e) {
+    if (e && e.lhAbortKind) {
+      const tag = e.lhAbortKind === 'timeout' ? 'DSH_PLUGIN_TIMEOUT' : 'DSH_PLUGIN_CANCELLED';
+      logInfo(`${pluginId}/${toolName}`, `${tag}: ${e.message}`);
+      return { ok: false, is_error: true, text: clampText(`[${tag}] ${e.message}`) };
+    }
     const msg = `${e && e.name ? e.name + ': ' : ''}${e && e.message ? e.message : String(e)}`;
     logError(`${pluginId}/${toolName}`, e);
     return { ok: false, is_error: true, text: clampText(`[DSH_PLUGIN_ERROR] ${msg}`) };
+  } finally {
+    if (rec.timer) clearTimeout(rec.timer);
+    if (activeCalls.get(callKey) === rec) activeCalls.delete(callKey);
   }
 }
 
+async function handleCancel(params) {
+  const callId = String(params.call_id ?? '').trim();
+  const rec = callId ? activeCalls.get(callId) : null;
+  if (!rec) return { ok: true, cancelled: false };
+  const reason = String(params.reason || 'cancelled').slice(0, 300);
+  try {
+    rec.controller.abort(new Error(reason));
+  } catch (_) {
+    /* ignore */
+  }
+  return { ok: true, cancelled: true };
+}
+
 async function handleShutdown() {
+  abortActiveCalls('host shutting down');
   for (const state of [...pluginStates.values()].reverse()) {
     if (!state.ctx) continue;
     try {
@@ -658,6 +881,7 @@ const handlers = {
   load: handleLoad,
   list_tools: async () => ({ ok: true, tools: flatTools() }),
   call: handleCall,
+  cancel: handleCancel,
   shutdown: handleShutdown,
 };
 

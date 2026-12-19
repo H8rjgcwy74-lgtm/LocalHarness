@@ -3838,6 +3838,11 @@ class Agent:
         """请求停止当前对话回合；不影响已经提交的后台任务。"""
         self._cancel_event.set()
         try:
+            if getattr(self, "dsh_plugins", None) is not None and self.allow_dsh_plugins:
+                self.dsh_plugins.cancel_active("user stop")
+        except Exception as e:
+            error_log.swallow("harness_core.Agent.request_stop.dsh_cancel", e)
+        try:
             self.audit.log("chat.stop", session_id=self.sessions.active_id() or "",
                            actor="user", data={})
         except Exception as e:

@@ -53,6 +53,15 @@ class DSHPluginError(Exception):
     """插件宿主通道错误（找不到 Node / 启动失败 / 协议错误 / 超时）。"""
 
 
+class DSHRequestTimeout(DSHPluginError):
+    """插件宿主在等待时间内没有响应（可区分于普通协议/进程错误）。"""
+
+    def __init__(self, method: str, timeout: float):
+        super().__init__(f"DSH plugin host request timed out ({method})")
+        self.method = method
+        self.timeout = float(timeout)
+
+
 def config_path() -> Path:
     return app_paths.user_dir() / "plugins.json"
 
@@ -274,13 +283,33 @@ class _HostProcess:
             except Exception as e:
                 self._pending.pop(mid, None)
                 raise DSHPluginError(f"failed to write to DSH plugin host: {e}") from e
-        if not slot["event"].wait(timeout if timeout is not None else self.timeout):
+        wait_timeout = timeout if timeout is not None else self.timeout
+        if not slot["event"].wait(wait_timeout):
             self._pending.pop(mid, None)
-            raise DSHPluginError(f"DSH plugin host request timed out ({method})")
+            raise DSHRequestTimeout(method, float(wait_timeout))
         if slot["error"]:
             raise DSHPluginError(str(slot["error"]))
         res = slot["result"]
         return res if isinstance(res, dict) else {}
+
+    def notify(self, method: str, params: dict | None = None) -> bool:
+        """发送一条不等待响应的请求（如 cancel）：不阻塞调用方。"""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            self._next_id += 1
+            mid = self._next_id
+            payload = json.dumps({"id": mid, "method": method, "params": params or {}},
+                                 ensure_ascii=False) + "\n"
+            try:
+                with self._write_lock:
+                    assert self._proc.stdin is not None
+                    self._proc.stdin.write(payload)
+                    self._proc.stdin.flush()
+            except Exception as e:
+                error_log.swallow("dsh_plugin_manager._HostProcess.notify", e)
+                return False
+            return True
 
     def stop(self, timeout: float = 3.0):
         proc = self._proc
@@ -320,18 +349,21 @@ class DSHPluginManager:
     def __init__(self, ws: Path, audit: Any = None,
                  on_log: Callable[[str], None] | None = None,
                  cfg_path: Path | None = None, logs: Path | None = None,
-                 node: str | None = None, auto_start: bool = False):
+                 node: str | None = None, auto_start: bool = False,
+                 call_timeout: float = 120.0):
         self.ws = Path(ws)
         self.audit = audit
         self._on_log = on_log
         self._cfg_path = Path(cfg_path) if cfg_path else config_path()
         self._log_dir = Path(logs) if logs else log_dir()
         self._node_arg = node
+        self._call_timeout = float(call_timeout) if call_timeout and call_timeout > 0 else 120.0
         self._lock = threading.RLock()
         self._cfg = load_config(self._cfg_path)
         self._host: _HostProcess | None = None
         self._status: dict[str, dict] = {}
         self._specs: list[dict] = []
+        self._active_calls: dict[str, _HostProcess] = {}
         self._host_error = ""
         self._live = False
         if auto_start:
@@ -600,21 +632,41 @@ class DSHPluginManager:
         with self._lock:
             return [dict(s) for s in self._specs]
 
-    def call(self, plugin_id: str, tool: str, arguments: dict | None = None) -> dict:
+    def call(self, plugin_id: str, tool: str, arguments: dict | None = None,
+             timeout: float | None = None) -> dict:
         host = self._host
         if host is None:
             msg = self._host_error or "DSH plugin host is not running"
             return {"ok": False, "is_error": True, "text": msg}
+        wait = float(timeout) if (timeout is not None and timeout > 0) else self._call_timeout
+        call_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._active_calls[call_id] = host
+        grace = min(1.0, max(0.15, wait * 0.1))
         try:
             res = host.request("call", {
                 "plugin": plugin_id,
                 "tool": tool,
                 "arguments": arguments if isinstance(arguments, dict) else {},
-                "call_id": uuid.uuid4().hex[:12],
-            }, timeout=120.0)
+                "call_id": call_id,
+                "timeout_ms": max(1, int(wait * 1000)),
+            }, timeout=wait + grace)
+        except DSHRequestTimeout as e:
+            # host 侧超时器没来得及回应（例如插件同步阻塞了事件循环）：
+            # 先通知取消，再确认 host 是否还活着；无响应则回收并重启 sidecar。
+            self._cancel_call(host, call_id, "timeout")
+            self._recover_if_unresponsive(host)
+            self._audit("dsh_plugin.timeout", {
+                "plugin": plugin_id, "tool": tool, "timeout": round(wait, 3)})
+            return {"ok": False, "is_error": True,
+                    "text": (f"[DSH_PLUGIN_TIMEOUT] plugin call timed out after "
+                             f"{wait:g}s: {plugin_id}/{tool}")}
         except Exception as e:
             return {"ok": False, "is_error": True,
                     "text": f"{type(e).__name__}: {str(e)[:200]}"}
+        finally:
+            with self._lock:
+                self._active_calls.pop(call_id, None)
         if not isinstance(res, dict):
             return {"ok": False, "is_error": True, "text": "invalid host response"}
         return {
@@ -622,3 +674,42 @@ class DSHPluginManager:
             "is_error": bool(res.get("is_error")),
             "text": str(res.get("text") or ""),
         }
+
+    def _cancel_call(self, host: _HostProcess, call_id: str, reason: str) -> bool:
+        try:
+            return bool(host.notify("cancel", {"call_id": call_id, "reason": reason}))
+        except Exception as e:
+            error_log.swallow("dsh_plugin_manager._cancel_call", e)
+            return False
+
+    def cancel_active(self, reason: str = "cancelled") -> int:
+        """请求取消当前正在执行的插件调用（例如用户点「停止」）。
+
+        通过非阻塞的 cancel 通知发送；插件是否立即响应取决于其是否尊重 AbortSignal，
+        但 sidecar 的调用包装会在收到 cancel 后立即返回，不会继续阻塞对话回合。
+        """
+        with self._lock:
+            active = list(self._active_calls.items())
+        count = 0
+        for cid, host in active:
+            if self._cancel_call(host, cid, reason):
+                count += 1
+        if count:
+            self._emit(f"[dsh] cancel requested for {count} active call(s)\n")
+        return count
+
+    def _recover_if_unresponsive(self, host: _HostProcess) -> None:
+        """Python 侧超时后检查 host 是否还能响应；卡死则重启 sidecar。"""
+        if self._host is not host:
+            return
+        try:
+            host.request("list_tools", {}, timeout=1.5)
+            return
+        except Exception as e:
+            error_log.swallow("dsh_plugin_manager._recover_if_unresponsive.ping", e)
+        self._emit("[dsh] plugin host unresponsive after timeout; restarting sidecar\n")
+        self._audit("dsh_plugins.restart", {"reason": "unresponsive-after-timeout"})
+        try:
+            self.reload()
+        except Exception as e:
+            error_log.swallow("dsh_plugin_manager._recover_if_unresponsive.reload", e)
