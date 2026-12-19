@@ -1092,6 +1092,20 @@ class BackendTests(Base):
         self.assertIn("backend_control", allowed)
 
 
+class BackendGuiStyleTests(unittest.TestCase):
+    def test_backend_display_order_and_casing(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("llm"), "LLM")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("comfyui"), "ComfyUI")
+        self.assertEqual(hg.HarnessGUI._backend_display_name("tts"), "TTS")
+        items = [{"name": "comfyui"}, {"name": "tts"}, {"name": "llm"}]
+        ordered = [x["name"] for x in hg.HarnessGUI._backend_sorted(items)]
+        self.assertEqual(ordered, ["llm", "comfyui", "tts"])
+
+
 class ContextHelperTests(unittest.TestCase):
     def test_safe_tail_start_aligns_tool_group(self):
         class M:
