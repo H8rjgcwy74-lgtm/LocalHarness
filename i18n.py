@@ -747,7 +747,7 @@ TEXT: dict[str, dict[str, str]] = {
                           "en": "● Chain check failed: {e}"},
     "chain.startup_fail": {"zh": "审计链校验异常：{e}",
                            "en": "Audit chain verification failed: {e}"},
-    "io.manage": {"zh": "数据管理…", "en": "Data…"},
+    "io.manage": {"zh": "数据管理", "en": "Data"},
     "io.title": {"zh": "数据管理", "en": "Data management"},
     "io.close": {"zh": "关闭", "en": "Close"},
     "io.hint": {"zh": "导入与导出只由你在这里手动触发，不是 agent 工具；导出文件包含完整对话记录，可能含敏感信息，请妥善保管。",

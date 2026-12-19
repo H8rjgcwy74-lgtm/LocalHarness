@@ -1600,9 +1600,23 @@ class HarnessGUI:
                  anchor="w", justify="left", wraplength=820).pack(
             fill="x", padx=20, pady=(0, 8))
 
+        # ---- 导入卡片（放在上面） ----
+        imcard = tk.Frame(win, bg=CARD)
+        imcard.pack(fill="x", padx=14, pady=(0, 8))
+        tk.Label(imcard, text=t("io.import.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(10, 2))
+        tk.Label(imcard, text=t("io.import.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=800).pack(fill="x", padx=16)
+        imbtn = tk.Frame(imcard, bg=CARD)
+        imbtn.pack(fill="x", padx=16, pady=(8, 12))
+        self._btn(imbtn, t("io.import.choose"),
+                  lambda: self._io_choose_import(win),
+                  kind="accent", parent_bg=CARD, radius=9, padx=14, pady=6).pack(side="right")
+
         # ---- 导出卡片 ----
         excard = tk.Frame(win, bg=CARD)
-        excard.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        excard.pack(fill="both", expand=True, padx=14, pady=(0, 10))
         exhead = tk.Frame(excard, bg=CARD)
         exhead.pack(fill="x", padx=16, pady=(10, 2))
         tk.Label(exhead, text=t("io.export.title"), bg=CARD, fg=HEADING_FG,
@@ -1649,20 +1663,6 @@ class HarnessGUI:
                   kind="accent", parent_bg=CARD, radius=9, padx=14, pady=6).pack(side="right")
         self._btn(exbtn, t("io.export.md"), lambda: self._io_export("md"),
                   parent_bg=CARD, radius=9, padx=12, pady=6).pack(side="right", padx=(0, 8))
-
-        # ---- 导入卡片 ----
-        imcard = tk.Frame(win, bg=CARD)
-        imcard.pack(fill="x", padx=14, pady=(0, 10))
-        tk.Label(imcard, text=t("io.import.title"), bg=CARD, fg=HEADING_FG,
-                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(10, 2))
-        tk.Label(imcard, text=t("io.import.hint"), bg=CARD, fg=MUTED,
-                 font=(UI_FONT, 9), anchor="w", justify="left",
-                 wraplength=800).pack(fill="x", padx=16)
-        imbtn = tk.Frame(imcard, bg=CARD)
-        imbtn.pack(fill="x", padx=16, pady=(8, 12))
-        self._btn(imbtn, t("io.import.choose"),
-                  lambda: self._io_choose_import(win),
-                  kind="accent", parent_bg=CARD, radius=9, padx=14, pady=6).pack(side="right")
 
     def _io_select_all(self, value: bool):
         for var in getattr(self, "_io_vars", {}).values():
@@ -2926,7 +2926,7 @@ class HarnessGUI:
         ttk.Checkbutton(top, style="Settings.TCheckbutton", text=t("show.key"), variable=show,
                         command=toggle).pack(side="right", padx=14, pady=10)
         self._btn(top, t("io.manage"), self._open_session_io_window,
-                  parent_bg=CARD, radius=9, padx=12, pady=4).pack(
+                  parent_bg=CARD, radius=9, padx=14, pady=4, width=100).pack(
             side="right", padx=(0, 6), pady=10)
         # 七个子页（模型 / 权限 / 上下文 / 媒体 / 任务 / 语音 / 后端）用等宽按钮切换；
         # 每个子页独立滚动（模型等普通页统一 Canvas + Scrollbar），保存按钮固定在下方。
@@ -3561,20 +3561,21 @@ class HarnessGUI:
         """本机后端：探活状态 + 模型库存 + 启停 / 释放内存 / 看日志。
 
         内容高度随模型数量变化，整页放进 Canvas 滚动，避免撑出窗口被保存条挡住。
+        「本机后端」与「获取本地后端」分成两张卡片（与模型页的本地/云卡片一致）。
         """
         shell = tk.Frame(page, bg=BG)
         shell.pack(fill="both", expand=True)
         # 与对话区/TTS 页同款：原生 tk.Scrollbar（macOS 上是细条、无箭头），
         # 内容不超长时自动隐藏。
-        canvas = tk.Canvas(shell, bg=CARD, highlightthickness=0, bd=0)
+        canvas = tk.Canvas(shell, bg=BG, highlightthickness=0, bd=0)
         vsb = tk.Scrollbar(shell, orient="vertical", command=canvas.yview,
                            width=10, bg=BG, troughcolor=BG, relief="flat",
                            bd=0, highlightthickness=0)
         canvas.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
-        card = tk.Frame(canvas, bg=CARD)
-        win = canvas.create_window((0, 0), window=card, anchor="nw")
+        outer = tk.Frame(canvas, bg=BG)
+        win = canvas.create_window((0, 0), window=outer, anchor="nw")
         self._backend_canvas = canvas
         if hasattr(self, "_settings_canvases"):
             self._settings_canvases["backend"] = canvas
@@ -3604,11 +3605,14 @@ class HarnessGUI:
         canvas.bind("<Configure>",
                     lambda e: (canvas.itemconfigure(win, width=max(1, e.width)),
                                _update_sb()))
-        card.bind("<Configure>", _card_cfg)
+        outer.bind("<Configure>", _card_cfg)
         canvas.bind("<MouseWheel>", _wheel)
-        card.bind("<MouseWheel>", _wheel)
+        outer.bind("<MouseWheel>", _wheel)
         vsb.bind("<MouseWheel>", _wheel)
 
+        # ---- 卡片 1：本机后端状态 / 启停选项 ----
+        card = tk.Frame(outer, bg=CARD)
+        card.pack(fill="x", pady=(0, 8))
         head = tk.Frame(card, bg=CARD)
         head.pack(fill="x", padx=18, pady=(14, 4))
         tk.Label(head, text=t("backend.title"), bg=CARD, fg=HEADING_FG,
@@ -3623,20 +3627,6 @@ class HarnessGUI:
         self._backend_rows = {}
         self._backend_sigs = {}
         self._backend_order = []
-        # 获取本地后端：探测运行中的推理引擎，并给未安装者提供官方入口与安装命令
-        guide = tk.Frame(card, bg=CARD)
-        guide.pack(fill="x", padx=18, pady=(6, 4))
-        tk.Label(guide, text=t("guide.title"), bg=CARD, fg=HEADING_FG,
-                 font=(UI_FONT, 12, "bold")).pack(anchor="w")
-        tk.Label(guide, text=t("guide.hint"), bg=CARD, fg=MUTED,
-                 font=(UI_FONT, 9), anchor="w", justify="left",
-                 wraplength=680).pack(anchor="w", pady=(2, 6))
-        self._guide_rows_frame = tk.Frame(guide, bg=CARD)
-        self._guide_rows_frame.pack(fill="x", anchor="n")
-        self._guide_sig_value = None
-        tk.Label(self._guide_rows_frame, text=t("guide.checking"), bg=CARD,
-                 fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w")
-        self._bind_backend_wheel(guide)
         opt = tk.Frame(card, bg=CARD)
         opt.pack(fill="x", padx=18, pady=(8, 12))
         for key, label, hint in (
@@ -3653,8 +3643,27 @@ class HarnessGUI:
             tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=(UI_FONT, 9),
                      anchor="w", justify="left",
                      wraplength=680).pack(side="left", padx=(10, 0))
+        card.bind("<MouseWheel>", _wheel)
         self._bind_backend_wheel(head)
         self._bind_backend_wheel(opt)
+
+        # ---- 卡片 2：获取本地后端 ----
+        guide = tk.Frame(outer, bg=CARD)
+        guide.pack(fill="x")
+        guide.bind("<MouseWheel>", _wheel, add="+")
+        gbox = tk.Frame(guide, bg=CARD)
+        gbox.pack(fill="x", padx=18, pady=(12, 10))
+        tk.Label(gbox, text=t("guide.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 13, "bold")).pack(anchor="w")
+        tk.Label(gbox, text=t("guide.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=680).pack(anchor="w", pady=(2, 6))
+        self._guide_rows_frame = tk.Frame(gbox, bg=CARD)
+        self._guide_rows_frame.pack(fill="x", anchor="n")
+        self._guide_sig_value = None
+        tk.Label(self._guide_rows_frame, text=t("guide.checking"), bg=CARD,
+                 fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w")
+        self._bind_backend_wheel(guide)
         # 可选命令等配置不在界面里改（.env 手填），但必须有变量供保存遍历
         for _k in ("BACKEND_COMFY_ROOT", "BACKEND_COMFY_START", "BACKEND_COMFY_STOP",
                    "BACKEND_LLM_START", "BACKEND_LLM_STOP",
