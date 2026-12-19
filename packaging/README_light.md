@@ -191,6 +191,20 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 每个会话自动获得 `workspace/sessions/<sid>/`（内含 `workspace/` 自由读写区与 `uploads/` 上传落点），新建与切换会话时自动创建，老会话首次切到时补建。上传的文件默认进入当前会话的 uploads。这是**组织约定，不是权限隔离**：agent 每轮被提示默认使用本会话目录，但仍可自由读写其它会话的文件夹（路径仍在 workspace 内，权限层不做限制）。已有旧文件不迁移，留在原处。
 
+## 会话导入 / 导出（设置 → 标题栏「数据管理…」）
+
+只由用户在 GUI 手动触发，不是 agent 工具：
+
+- **导出归档包**（`.lhsessions.zip`）：`manifest.json` + 原始 `sessions/<sid>.jsonl`（保留消息、工具调用、时间戳与原哈希链）+ 可选 `<sid>.summary.json`，可无损回导；默认只勾选当前会话；导出前校验链，损坏会话跳过并提示。
+- **导出 Markdown**：只读阅读版，不支持回导。
+- **导入**：预览对话框逐会话显示标题/消息数/时间/状态；重复项（内容指纹或来源会话标识相同）默认不勾选；总是分配新 sid，不覆盖、不切换当前会话、不执行历史里的工具调用，原子落盘并同步 SQLite。支持：
+  - LocalHarness 归档包（版本 1）；
+  - DeepSeek 官网导出包 `deepseek_data-*.zip`（`export_format_version=3`：`chat_session_index.json` + `chat_sessions/<id>.json` 的 `parent_id` 消息树，按 `current_message_id` 线性化；思考/搜索记录合并进助手文本、附件只留名称）；
+  - ChatGPT 导出 `conversations.json`（含官方 ZIP 中的同名文件；按 `current_node` 分支展开）；
+  - Claude 导出 `conversations.json`（`chat_messages` 线性列表）；
+  - 通用 JSON / JSONL（role/content 消息或 `{"title","messages":[...]}`）。
+- 限制与安全：不包含工作区文件与上传附件；导入不登录第三方账号、不联网；外部平台内容按尽力映射生成新的本地哈希链；压缩包按不可信输入校验（白名单条目、路径穿越、重复条目、条目数、512MB 单文件 / 1GB 解压总量上限、CRC、sha256 与哈希链）。导出文件含完整对话内容，请妥善保管；保存到 workspace 内会额外提醒（agent 可读）。审计事件 `session.export` / `session.import` / `session.import.skip` 只记数量、大小与哈希，不记正文。
+
 ## 目录分区（自动创建）
 
 | 目录 | 用途 | agent 权限 |

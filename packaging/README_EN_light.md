@@ -191,6 +191,20 @@ The "Clear cache" button in the Tasks tab removes `data/doc_cache/` (document pa
 
 Every conversation automatically gets `workspace/sessions/<sid>/` (with a `workspace/` free-write area and an `uploads/` drop zone), created on new/switch and backfilled for older sessions on first switch. Uploads land in the current session's uploads by default. This is **organization by convention, not a permission boundary**: the agent is told its own folder each turn but can freely read/write other sessions' folders (still under workspace; no access control is enforced). Existing files are not migrated.
 
+## Session import / export (Settings → "Data…" in the title bar)
+
+Manual GUI-only actions; never registered as agent tools:
+
+- **Export archive** (`.lhsessions.zip`): `manifest.json` + raw `sessions/<sid>.jsonl` (messages, tool calls, timestamps and the original hash chain preserved) + optional `<sid>.summary.json`; lossless and re-importable. Only the current session is ticked by default; chains are verified before export and broken sessions are skipped with a notice.
+- **Export Markdown**: read-only copy; not importable.
+- **Import**: preview lists each session with title / message count / time / status; likely duplicates (same content fingerprint or source session key) are unticked by default; every imported session gets a new sid, never overwrites, never switches the active session, never executes historical tool calls, and is written atomically and synced into SQLite. Supported inputs:
+  - LocalHarness archives (version 1);
+  - DeepSeek official export `deepseek_data-*.zip` (`export_format_version=3`: `chat_session_index.json` + `chat_sessions/<id>.json` parent_id message tree, linearised via `current_message_id`; thinking/search traces merged into assistant text, attachments keep names only);
+  - ChatGPT export `conversations.json` (also inside the official ZIP; current branch walked from `current_node`);
+  - Claude export `conversations.json` (`chat_messages` list);
+  - generic JSON / JSONL (role/content messages or `{"title","messages":[...]}`).
+- Limits and safety: workspace files and uploads are not included; import never logs into third-party accounts or touches the network; external platforms are mapped best-effort onto a fresh local hash chain; archives are treated as untrusted (entry allow-list, path traversal / duplicate entries / entry count / 512MB file and 1GB uncompressed caps, CRC, sha256 and chain checks). Exports contain full conversation content — keep them safe; saving inside the workspace triggers an extra warning (the agent can read it). Audit events `session.export` / `session.import` / `session.import.skip` store counts, sizes and hashes only, never content.
+
 ## Directory layout (created automatically)
 
 | Directory | Purpose | Agent access |

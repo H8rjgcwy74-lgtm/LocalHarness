@@ -25,13 +25,15 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from unittest import mock
 
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, messages_from_dict
 
 import error_log
 import harness_core as hc
 import backend_guide
+import session_portability as sp
 import lh_db
 import build_app
 import make_app
@@ -1590,6 +1592,397 @@ class BackendGuideTests(unittest.TestCase):
         self.assertTrue(d._guide_assistant_available(missing))
         d._backend_items = [{"name": "llm", "running": False}]
         self.assertFalse(d._guide_assistant_available(missing))
+
+
+class SessionPortabilityTests(Base):
+    """会话导入导出：原生归档包、Markdown、DeepSeek/ChatGPT/Claude/通用适配器。"""
+
+    def _sample(self, store=None, title="测试会话"):
+        store = store or self.store
+        sid = store.active_id()
+        store.append_messages([
+            HumanMessage(content="hello",
+                         additional_kwargs={"ts": "2026-12-19 10:00:00"}),
+            AIMessage(content="calling tool", tool_calls=[
+                {"name": "read_file", "args": {"path": "a.txt"}, "id": "call_1"}]),
+            ToolMessage(content="tool output 42", tool_call_id="call_1",
+                        name="read_file"),
+            AIMessage(content="final answer"),
+        ], sid)
+        store.rename(sid, title)
+        store.save_summary(sid, "summary text", 2, "short summary")
+        return sid
+
+    def _fresh_store(self):
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_io_ws2_"))
+        return SessionStore(ws, audit=get_audit(ws))
+
+    def _outdir(self):
+        return pathlib.Path(tempfile.mkdtemp(prefix="lh_io_out_"))
+
+    def test_native_roundtrip_markdown_and_summary(self):
+        sid = self._sample()
+        out = self._outdir() / "sessions.lhsessions.zip"
+        res = sp.write_bundle_file(self.store, [sid], out, app_version="v1.0.6-BETA")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["sessions"], 1)
+        self.assertEqual(res["messages"], 4)
+        self.assertTrue(out.exists() and out.stat().st_size == res["bytes"])
+        with zipfile.ZipFile(out) as zf:
+            names = set(zf.namelist())
+            self.assertIn("manifest.json", names)
+            self.assertIn(f"sessions/{sid}.jsonl", names)
+            self.assertIn(f"sessions/{sid}.summary.json", names)
+            manifest = json.loads(zf.read("manifest.json"))
+            self.assertEqual(manifest["format"], sp.BUNDLE_FORMAT)
+            self.assertEqual(manifest["version"], 1)
+            self.assertEqual(manifest["sessions"][0]["id"], sid)
+            self.assertTrue(manifest["sessions"][0]["chain_ok"])
+        # 预览：同一 store 里已存在 → 标疑似重复；新 store → 可导入
+        pv_same = sp.preview_file(out, self.store)
+        self.assertTrue(pv_same["ok"], pv_same)
+        self.assertEqual(pv_same["source"], "native")
+        self.assertTrue(pv_same["sessions"][0]["duplicate"])
+        store2 = self._fresh_store()
+        active_before = store2.active_id()
+        pv = sp.preview_file(out, store2)
+        self.assertTrue(pv["ok"], pv)
+        c = pv["sessions"][0]
+        self.assertTrue(c["valid"], c)
+        self.assertFalse(c["duplicate"])
+        imp = sp.import_candidates(store2, pv, [0])
+        self.assertTrue(imp["ok"], imp)
+        self.assertEqual(len(imp["imported"]), 1)
+        meta = imp["imported"][0]
+        self.assertNotEqual(meta["id"], sid)
+        self.assertEqual(meta["title"], "测试会话")
+        self.assertEqual(meta["message_count"], 4)
+        self.assertEqual(store2.active_id(), active_before)   # 不切换活动会话
+        self.assertTrue(store2.verify(meta["id"])["ok"])
+        msgs = store2.load_messages(meta["id"])
+        self.assertEqual([type(m).__name__ for m in msgs],
+                         ["HumanMessage", "AIMessage", "ToolMessage", "AIMessage"])
+        self.assertEqual(msgs[0].content, "hello")
+        self.assertEqual(msgs[1].tool_calls[0]["name"], "read_file")
+        self.assertEqual(msgs[2].content, "tool output 42")
+        self.assertEqual(store2.load_summary(meta["id"])["text"], "summary text")
+        self.assertTrue(any("final answer" in r["text"]
+                            for r in store2.search_records("final answer", sid=meta["id"])))
+        self.assertTrue((store2.ws / "workspace" / "sessions" / meta["id"]).is_dir())
+        # 再次预览应标记重复
+        pv2 = sp.preview_file(out, store2)
+        self.assertTrue(pv2["sessions"][0]["duplicate"])
+        # 重复项强制导入仍然允许（生成另一个新 sid）
+        imp2 = sp.import_candidates(store2, pv2, [0])
+        self.assertTrue(imp2["ok"])
+        self.assertNotEqual(imp2["imported"][0]["id"], meta["id"])
+        # 审计事件存在且不含正文
+        evs = read_events(store2.ws, 200)
+        imp_ev = [e for e in evs if e.get("event") == "session.import"]
+        self.assertTrue(imp_ev)
+        self.assertNotIn("final answer", json.dumps(imp_ev, ensure_ascii=False))
+        # Markdown 导出（只读）
+        md = self._outdir() / "sessions.md"
+        rm = sp.write_markdown_file(self.store, [sid], md)
+        self.assertTrue(rm["ok"], rm)
+        self.assertEqual(rm["sessions"], 1)
+        text = md.read_text(encoding="utf-8")
+        self.assertIn("测试会话", text)
+        self.assertIn("hello", text)
+        self.assertIn("tool output 42", text)
+        self.assertIn("read_file", text)
+        self.assertIn("只读导出", text)
+        # 只读 Markdown 导入会被拒绝/无会话
+        pv_md = sp.preview_file(md)
+        self.assertFalse(pv_md["ok"])
+
+    def test_export_skips_broken_chain(self):
+        sid1 = self._sample(title="好的")
+        sid2 = self.store.create_session("坏的", activate=False)["id"]
+        self.store.append_messages([HumanMessage(content="will corrupt")], sid2)
+        p2 = self.store.dir / f"{sid2}.jsonl"
+        p2.write_text(p2.read_text(encoding="utf-8").replace("will corrupt", "tampered"),
+                      encoding="utf-8")
+        out = self._outdir() / "mixed.zip"
+        res = sp.write_bundle_file(self.store, [sid1, sid2], out)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["sessions"], 1)
+        self.assertEqual(len(res["skipped"]), 1)
+        self.assertEqual(res["skipped"][0]["id"], sid2)
+        self.assertIn("hash mismatch", res["skipped"][0]["reason"])
+        # 全部损坏 → 无有效会话，不写文件
+        out2 = self._outdir() / "none.zip"
+        res2 = sp.write_bundle_file(self.store, [sid2], out2)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["error"], "no_sessions")
+        self.assertFalse(out2.exists())
+
+    def _rewrite_zip(self, src: pathlib.Path, dst: pathlib.Path, mutate):
+        with zipfile.ZipFile(src) as zin:
+            files = {n: zin.read(n) for n in zin.namelist()}
+        mutate(files)
+        with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for n, data in files.items():
+                zout.writestr(n, data)
+        return dst
+
+    def test_bundle_tamper_and_zip_safety(self):
+        sid = self._sample()
+        good = self._outdir() / "good.zip"
+        self.assertTrue(sp.write_bundle_file(self.store, [sid], good)["ok"])
+        out = self._outdir()
+        # 1) sha 不匹配（改 JSONL）
+        bad1 = self._rewrite_zip(good, out / "bad1.zip", lambda f: f.__setitem__(
+            f"sessions/{sid}.jsonl",
+            f[f"sessions/{sid}.jsonl"].replace(b"final answer", b"forged answer")))
+        pv = sp.preview_file(bad1)
+        self.assertTrue(pv["ok"], pv)
+        self.assertFalse(pv["sessions"][0]["valid"])
+        self.assertIn("sha256 mismatch", pv["sessions"][0]["error"])
+        # 2) 改 JSONL 并同步改 manifest sha → 链校验失败
+        def both(f):
+            f[f"sessions/{sid}.jsonl"] = f[f"sessions/{sid}.jsonl"].replace(
+                b"final answer", b"forged answer")
+            m = json.loads(f["manifest.json"])
+            m["sessions"][0]["sha256"] = hashlib.sha256(
+                f[f"sessions/{sid}.jsonl"]).hexdigest()
+            f["manifest.json"] = json.dumps(m).encode()
+        bad2 = self._rewrite_zip(good, out / "bad2.zip", both)
+        pv = sp.preview_file(bad2)
+        self.assertEqual(pv["sessions"][0]["valid"], False)
+        self.assertIn("invalid chain", pv["sessions"][0]["error"])
+        # 3) 版本过高
+        ver2 = self._rewrite_zip(good, out / "ver2.zip", lambda f: f.__setitem__(
+            "manifest.json", json.dumps(
+                {**json.loads(f["manifest.json"]), "version": 2}).encode()))
+        pv = sp.preview_file(ver2)
+        self.assertFalse(pv["ok"])
+        self.assertEqual(pv["error"], "unsupported_bundle_version")
+        # 4) zip 路径穿越条目
+        evil = out / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as zf:
+            with zipfile.ZipFile(good) as zg:
+                for n in zg.namelist():
+                    zf.writestr(n, zg.read(n))
+            zf.writestr("../evil.txt", "x")
+        pv = sp.preview_file(evil)
+        self.assertFalse(pv["ok"])
+        self.assertEqual(pv["error"], "unreadable_archive")
+        self.assertFalse((self.ws.parent / "evil.txt").exists())
+        # 5) 重复条目名
+        dup = out / "dup.zip"
+        with zipfile.ZipFile(dup, "w") as zf, zipfile.ZipFile(good) as zg:
+            for n in zg.namelist():
+                zf.writestr(n, zg.read(n))
+            zf.writestr("manifest.json", zg.read("manifest.json"))
+        pv = sp.preview_file(dup)
+        self.assertEqual(pv["error"], "unreadable_archive")
+        # 6) 摘要损坏：忽略摘要但会话仍可导入
+        def bad_sum(f):
+            spath = f"sessions/{sid}.summary.json"
+            f[spath] = b"{not json"
+            m = json.loads(f["manifest.json"])
+            m["sessions"][0]["summary_sha256"] = hashlib.sha256(f[spath]).hexdigest()
+            f["manifest.json"] = json.dumps(m).encode()
+        bs = self._rewrite_zip(good, out / "badsum.zip", bad_sum)
+        pv = sp.preview_file(bs)
+        self.assertTrue(pv["ok"], pv)
+        c = pv["sessions"][0]
+        self.assertTrue(c["valid"])
+        self.assertIn("summary_invalid", c["warnings"])
+        self.assertIsNone(c["summary"])
+        # 7) 体积限制
+        with mock.patch.object(sp, "MAX_FILE_BYTES", 10):
+            pv = sp.preview_file(good)
+        self.assertFalse(pv["ok"])
+        self.assertEqual(pv["error"], "too_large")
+
+    def _deepseek_zip(self, version=3, include_index=True, include_session=True):
+        tmp = self._outdir() / f"deepseek_data_{version}.zip"
+        sess = {
+            "id": "ds-1", "title": "DeepSeek 测试", "current_message_id": 4,
+            "inserted_at": "2026-12-01T10:00:00Z",
+            "messages": [
+                {"id": 1, "parent_id": None, "role": "USER", "status": "FINISHED",
+                 "inserted_at": "2026-12-01T10:00:01Z",
+                 "fragments": [{"type": "REQUEST", "content": "你好"}]},
+                {"id": 2, "parent_id": 1, "role": "ASSISTANT", "status": "FINISHED",
+                 "inserted_at": "2026-12-01T10:00:02Z",
+                 "fragments": [
+                     {"type": "THINK", "content": "思考一下"},
+                     {"type": "TOOL_SEARCH", "queries": ["q"],
+                      "results": [{"url": "https://x", "title": "X"}]},
+                     {"type": "RESPONSE", "content": "你好！"}]},
+                {"id": 3, "parent_id": 1, "role": "USER", "status": "FINISHED",
+                 "inserted_at": "2026-12-01T10:00:03Z",
+                 "fragments": [{"type": "REQUEST", "content": "被放弃的分支"}]},
+                {"id": 4, "parent_id": 2, "role": "USER", "status": "FINISHED",
+                 "inserted_at": "2026-12-01T10:00:04Z",
+                 "fragments": [{"type": "REQUEST", "content": "继续"}]},
+                {"id": 5, "parent_id": 4, "role": "ASSISTANT", "status": "FINISHED",
+                 "inserted_at": "2026-12-01T10:00:05Z",
+                 "fragments": [{"type": "RESPONSE", "content": "好的"}]},
+            ]}
+        index = [{"id": "ds-1", "inserted_at": "2026-12-01T10:00:00Z",
+                  "updated_at": "2026-12-01T10:05:00Z"},
+                 {"id": "ds-missing", "inserted_at": "2026-12-01T09:00:00Z",
+                  "updated_at": "2026-12-01T09:05:00Z"}]
+        with zipfile.ZipFile(tmp, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"export_format_version": version}))
+            if include_index:
+                zf.writestr("chat_session_index.json", json.dumps(index))
+            if include_session:
+                zf.writestr("chat_sessions/ds-1.json",
+                            json.dumps(sess, ensure_ascii=False))
+        return tmp
+
+    def test_deepseek_export_adapter(self):
+        z = self._deepseek_zip()
+        pv = sp.preview_file(z, self.store)
+        self.assertTrue(pv["ok"], pv)
+        self.assertEqual(pv["source"], "deepseek")
+        self.assertEqual(len(pv["sessions"]), 2)
+        by = {c["original_id"]: c for c in pv["sessions"]}
+        c = by["ds-1"]
+        self.assertTrue(c["valid"], c)
+        self.assertEqual(c["title"], "DeepSeek 测试")
+        self.assertEqual(c["message_count"], 3)
+        self.assertTrue(c["lossy"])
+        self.assertTrue(c["source_format"] == "deepseek_export_v3")
+        self.assertFalse(c["duplicate"])
+        self.assertFalse(by["ds-missing"]["valid"])
+        self.assertIn("missing", by["ds-missing"]["error"])
+        ok, _, recs = sp.verify_jsonl_bytes(c["raw_jsonl"])
+        self.assertTrue(ok)
+        msgs = [messages_from_dict([r["data"]])[0] for r in recs]
+        self.assertEqual([m.type for m in msgs], ["human", "ai", "human"])
+        self.assertEqual(msgs[0].content, "你好")
+        self.assertIn("思考一下", msgs[1].content)
+        self.assertIn("https://x", msgs[1].content)
+        self.assertIn("你好！", msgs[1].content)
+        self.assertEqual(msgs[2].content, "继续")
+        self.assertNotIn("被放弃的分支", json.dumps([m.content for m in msgs],
+                                                ensure_ascii=False))
+        imp = sp.import_candidates(self.store, pv, [list(by).index("ds-1")])
+        self.assertTrue(imp["ok"], imp)
+        meta = imp["imported"][0]
+        self.assertEqual(meta["title"], "DeepSeek 测试")
+        self.assertEqual(meta["imported_from"], "deepseek")
+        self.assertEqual(meta["source_id"], "ds-1")
+        self.assertTrue(self.store.verify(meta["id"])["ok"])
+        # 重复检测（按 source_key / 内容）
+        pv_dup = sp.preview_file(z, self.store)
+        c2 = next(x for x in pv_dup["sessions"] if x["original_id"] == "ds-1")
+        self.assertTrue(c2["duplicate"])
+        # 错误版本与缺索引
+        pv_bad = sp.preview_file(self._deepseek_zip(version=2))
+        self.assertFalse(pv_bad["ok"])
+        self.assertEqual(pv_bad["error"], "deepseek_unsupported_version")
+        pv_idx = sp.preview_file(self._deepseek_zip(include_index=False))
+        self.assertFalse(pv_idx["ok"])
+        self.assertEqual(pv_idx["error"], "deepseek_missing_index")
+
+    def test_chatgpt_claude_generic_adapters(self):
+        out = self._outdir()
+        cg = [{
+            "title": "ChatGPT 测试", "create_time": 1700000000,
+            "update_time": 1700000100, "conversation_id": "cg-1",
+            "current_node": "n4",
+            "mapping": {
+                "root": {"id": "root", "message": None, "parent": None, "children": ["n1"]},
+                "n1": {"id": "n1", "parent": "root", "children": ["n2"], "message": {
+                    "id": "n1", "author": {"role": "user"}, "create_time": 1700000001,
+                    "content": {"content_type": "text", "parts": ["你好"]}}},
+                "n2": {"id": "n2", "parent": "n1", "children": ["n3"], "message": {
+                    "id": "n2", "author": {"role": "assistant"}, "create_time": 1700000002,
+                    "content": {"content_type": "text", "parts": ["你好！"]}}},
+                "n3": {"id": "n3", "parent": "n2", "children": ["n4"], "message": {
+                    "id": "n3", "author": {"role": "user"}, "create_time": 1700000003,
+                    "content": {"content_type": "text", "parts": ["再来"]}}},
+                "n4": {"id": "n4", "parent": "n3", "children": [], "message": {
+                    "id": "n4", "author": {"role": "assistant"}, "create_time": 1700000004,
+                    "content": {"content_type": "text", "parts": ["好的"]}}},
+            }}]
+        f_cg = out / "conversations.json"
+        f_cg.write_text(json.dumps(cg, ensure_ascii=False), encoding="utf-8")
+        pv = sp.preview_file(f_cg, self.store)
+        self.assertTrue(pv["ok"], pv)
+        self.assertEqual(pv["source"], "chatgpt")
+        c = pv["sessions"][0]
+        self.assertTrue(c["valid"], c)
+        self.assertEqual(c["title"], "ChatGPT 测试")
+        self.assertEqual(c["message_count"], 4)
+        imp = sp.import_candidates(self.store, pv, [0])
+        self.assertTrue(imp["ok"], imp)
+        self.assertTrue(self.store.verify(imp["imported"][0]["id"])["ok"])
+        # zip 里的 conversations.json（ChatGPT 官方导出 zip 形态）
+        z_cg = out / "cg.zip"
+        with zipfile.ZipFile(z_cg, "w") as zf:
+            zf.writestr("conversations.json", json.dumps(cg, ensure_ascii=False))
+            zf.writestr("chat.html", "<html></html>")
+        pv_z = sp.preview_file(z_cg)
+        self.assertTrue(pv_z["ok"], pv_z)
+        self.assertEqual(pv_z["source"], "chatgpt")
+
+        cl = [{"uuid": "cl-1", "name": "Claude 测试",
+               "created_at": "2026-12-01T10:00:00Z",
+               "updated_at": "2026-12-01T10:05:00Z",
+               "chat_messages": [
+                   {"uuid": "m1", "sender": "human", "text": "你好",
+                    "created_at": "2026-12-01T10:00:01Z",
+                    "attachments": [{"file_name": "a.txt"}]},
+                   {"uuid": "m2", "sender": "assistant", "text": "你好！",
+                    "created_at": "2026-12-01T10:00:02Z"}]}]
+        f_cl = out / "claude.json"
+        f_cl.write_text(json.dumps(cl, ensure_ascii=False), encoding="utf-8")
+        pv = sp.preview_file(f_cl, self.store)
+        self.assertTrue(pv["ok"], pv)
+        self.assertEqual(pv["source"], "claude")
+        self.assertEqual(pv["sessions"][0]["message_count"], 2)
+        imp = sp.import_candidates(self.store, pv, [0])
+        self.assertTrue(imp["ok"], imp)
+        self.assertIn("a.txt", self.store.load_messages(imp["imported"][0]["id"])[0].content)
+
+        gen = [{"role": "user", "content": "hi", "ts": 1700000000},
+               {"role": "assistant", "content": "hello", "ts": 1700000001}]
+        f_gen = out / "generic.jsonl"
+        f_gen.write_text("\n".join(json.dumps(x) for x in gen), encoding="utf-8")
+        pv = sp.preview_file(f_gen, self.store)
+        self.assertTrue(pv["ok"], pv)
+        self.assertEqual(pv["source"], "generic")
+        self.assertEqual(pv["sessions"][0]["message_count"], 2)
+        imp = sp.import_candidates(self.store, pv, [0])
+        self.assertTrue(imp["ok"], imp)
+        self.assertTrue(self.store.verify(imp["imported"][0]["id"])["ok"])
+        # 无法识别的 JSON / 无效 JSON
+        f_bad = out / "unknown.json"
+        f_bad.write_text('{"foo": 1}', encoding="utf-8")
+        pv_bad = sp.preview_file(f_bad)
+        self.assertFalse(pv_bad["ok"])
+        self.assertIn(pv_bad["error"], ("unsupported_format", "no_conversations"))
+        f_inv = out / "broken.json"
+        f_inv.write_text("{not json", encoding="utf-8")
+        pv_inv = sp.preview_file(f_inv)
+        self.assertFalse(pv_inv["ok"])
+        self.assertEqual(pv_inv["error"], "invalid_json")
+
+    def test_gui_io_helpers_exist(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        for fn in ("_open_session_io_window", "_io_export", "_io_choose_import",
+                   "_io_show_preview", "_io_err_text", "_io_run_bg",
+                   "_io_select_all"):
+            self.assertTrue(callable(getattr(hg.HarnessGUI, fn, None)), fn)
+        import i18n
+        old = i18n.current()
+        try:
+            i18n.set_lang("en", None, persist=False)
+            self.assertIn("too large", hg.HarnessGUI._io_err_text(
+                {"error": "too_large", "detail": "x"}))
+        finally:
+            i18n.set_lang(old, None, persist=False)
 
 
 class ContextHelperTests(unittest.TestCase):

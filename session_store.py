@@ -277,6 +277,94 @@ class SessionStore:
         self._log("session.switch", sid, {"title": self._meta(sid)["title"]})
         return self.load_messages(sid)
 
+    def import_session_candidate(self, *, raw_jsonl: bytes, title: str,
+                                 created_at: str, updated_at: str,
+                                 summary: dict | None = None,
+                                 extra_meta: dict | None = None,
+                                 audit: bool = True) -> dict:
+        """导入一条已校验的会话：分配新 sid、原子写入文件、登记索引并同步 SQLite。
+
+        调用方必须先校验 raw_jsonl 的哈希链与消息结构；这里只负责落盘与一致性。
+        失败时回滚本次写入（文件/索引/DB 行），不触碰现有会话与活动会话。"""
+        with self._lock:
+            sid = _new_id()
+            path = self.dir / f"{sid}.jsonl"
+            tmp = self.dir / f".import-{sid}.jsonl.tmp"
+            summary_path = self.summary_path(sid) if summary is not None else None
+            added = False
+            try:
+                data = raw_jsonl if isinstance(raw_jsonl, (bytes, bytearray)) else str(raw_jsonl).encode("utf-8")
+                data = bytes(data)
+                if data and not data.endswith(b"\n"):
+                    data += b"\n"
+                tmp.write_bytes(data)
+                tmp.replace(path)
+                if summary is not None and summary_path is not None:
+                    atomic_write(summary_path, json.dumps(
+                        summary, ensure_ascii=False, indent=2))
+                count = 0
+                for line in data.decode("utf-8", "replace").splitlines():
+                    if line.strip():
+                        count += 1
+                meta = {
+                    "id": sid,
+                    "title": (str(title or "").strip() or "导入会话")[:60],
+                    "created_at": str(created_at or _now()),
+                    "updated_at": str(updated_at or _now()),
+                    "message_count": count,
+                }
+                for k in ("imported_from", "source_format", "source_id",
+                          "source_updated_at", "content_sha256", "source_key"):
+                    v = (extra_meta or {}).get(k)
+                    if v not in (None, ""):
+                        meta[k] = str(v)[:200]
+                self.index["sessions"].append(meta)
+                self._save_index()
+                added = True
+                if self.db is not None:
+                    try:
+                        lh_db.sync_messages(self.db, sid, path, _record_view)
+                    except Exception as e:
+                        error_log.report_error("session_store", "import_sync_db", e,
+                                               level="error", session_id=sid)
+                try:
+                    import session_files
+                    session_files.ensure(self.ws, sid)
+                except Exception as e:
+                    error_log.swallow("session_store.import_session_candidate.dirs", e)
+                self._invalidate(sid)
+                if audit:
+                    self._log("session.import", sid, {
+                        "messages": count,
+                        "sha256": str((extra_meta or {}).get("content_sha256") or ""),
+                        "source": str((extra_meta or {}).get("imported_from") or "native"),
+                        "source_id": str((extra_meta or {}).get("source_id") or ""),
+                    })
+                return dict(meta)
+            except Exception:
+                if added:
+                    try:
+                        self.index["sessions"] = [x for x in self.index["sessions"]
+                                                  if x.get("id") != sid]
+                        self._save_index()
+                    except Exception as e2:
+                        error_log.swallow("session_store.import_session_candidate.rollback_index", e2)
+                for fp in (path, tmp, summary_path):
+                    if fp is None:
+                        continue
+                    try:
+                        fp.unlink(missing_ok=True)
+                    except OSError as e2:
+                        error_log.swallow("session_store.import_session_candidate.cleanup", e2)
+                if self.db is not None:
+                    try:
+                        lh_db.delete_messages(self.db, sid)
+                        lh_db.commit(self.db)
+                    except Exception as e2:
+                        error_log.swallow("session_store.import_session_candidate.rollback_db", e2)
+                self._invalidate(sid)
+                raise
+
     def delete(self, sid: str) -> bool:
         meta = self._meta(sid)
         if meta is None:

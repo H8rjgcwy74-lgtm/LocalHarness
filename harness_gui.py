@@ -32,6 +32,7 @@ import error_log
 import font_manager
 import backends as _backends
 import backend_guide
+import session_portability
 import skill_manager
 import tts
 import file_bridge
@@ -1542,6 +1543,328 @@ class HarnessGUI:
         cv.after(0, draw)
         return cv, ent
 
+    # ---------------- 数据管理：会话导入 / 导出（仅 GUI 触发，不是 agent 工具） ----------------
+    @staticmethod
+    def _io_err_text(res: dict) -> str:
+        code = str(res.get("error") or "")
+        detail = str(res.get("detail") or "")
+        key = "io.err." + code
+        msg = t(key)
+        if msg == key:
+            msg = detail or code or "error"
+        elif detail:
+            msg = f"{msg} ({detail[:120]})"
+        return msg
+
+    def _io_run_bg(self, fn, done):
+        if getattr(self, "_io_busy", False):
+            self._toast(t("io.busy"), error=True)
+            return
+        self._io_busy = True
+
+        def worker():
+            try:
+                res = fn()
+            except Exception as e:
+                res = {"ok": False, "error": "worker_failed",
+                       "detail": f"{type(e).__name__}: {str(e)[:160]}"}
+
+            def finish():
+                self._io_busy = False
+                try:
+                    done(res)
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._io_run_bg.done", e)
+            try:
+                self.root.after(0, finish)
+            except Exception as e:
+                self._io_busy = False
+                error_log.swallow("harness_gui.HarnessGUI._io_run_bg", e)
+
+        threading.Thread(target=worker, daemon=True, name="session-io").start()
+
+    def _open_session_io_window(self):
+        win = tk.Toplevel(self.root)
+        win.title(t("io.title"))
+        win.geometry("880x700")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        self._io_data_win = win
+        top = tk.Frame(win, bg=CARD)
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(top, text=t("io.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 14, "bold")).pack(side="left", padx=14, pady=10)
+        self._btn(top, t("io.close"), win.destroy, parent_bg=CARD,
+                  radius=9, padx=12, pady=4).pack(side="right", padx=12, pady=8)
+        tk.Label(win, text=t("io.hint"), bg=BG, fg=MUTED, font=(UI_FONT, 9),
+                 anchor="w", justify="left", wraplength=820).pack(
+            fill="x", padx=20, pady=(0, 8))
+
+        # ---- 导出卡片 ----
+        excard = tk.Frame(win, bg=CARD)
+        excard.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        exhead = tk.Frame(excard, bg=CARD)
+        exhead.pack(fill="x", padx=16, pady=(10, 2))
+        tk.Label(exhead, text=t("io.export.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 12, "bold")).pack(side="left")
+        self._btn(exhead, t("io.export.none"), lambda: self._io_select_all(False),
+                  parent_bg=CARD, radius=8, padx=10, pady=3).pack(side="right", padx=(6, 0))
+        self._btn(exhead, t("io.export.all"), lambda: self._io_select_all(True),
+                  parent_bg=CARD, radius=8, padx=10, pady=3).pack(side="right", padx=(6, 0))
+        tk.Label(excard, text=t("io.export.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=800).pack(fill="x", padx=16)
+        list_wrap = tk.Frame(excard, bg=CARD)
+        list_wrap.pack(fill="both", expand=True, padx=16, pady=(6, 4))
+        canvas = tk.Canvas(list_wrap, bg=CARD, height=230, highlightthickness=0, bd=0)
+        sb = tk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview,
+                          width=10, bg=CARD, troughcolor=CARD, relief="flat",
+                          bd=0, highlightthickness=0)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=CARD)
+        cwin = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(cwin, width=max(1, e.width)))
+        self._io_vars = {}
+        active = self.agent.active_session_id()
+        for meta in sorted(self.agent.list_sessions(),
+                           key=lambda m: m.get("created_at", "")):
+            sid = str(meta.get("id") or "")
+            var = tk.BooleanVar(value=(sid == active))
+            self._io_vars[sid] = var
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", pady=1)
+            ttk.Checkbutton(row, style="Settings.TCheckbutton", variable=var,
+                            text=str(meta.get("title") or sid)).pack(side="left")
+            tk.Label(row, text=t("io.export.row", n=meta.get("message_count", 0),
+                                 t=meta.get("updated_at", "")[:16]),
+                     bg=CARD, fg=MUTED, font=(UI_FONT, 9)).pack(side="left", padx=(8, 0))
+        exbtn = tk.Frame(excard, bg=CARD)
+        exbtn.pack(fill="x", padx=16, pady=(2, 12))
+        self._btn(exbtn, t("io.export.bundle"), lambda: self._io_export("bundle"),
+                  kind="accent", parent_bg=CARD, radius=9, padx=14, pady=6).pack(side="right")
+        self._btn(exbtn, t("io.export.md"), lambda: self._io_export("md"),
+                  parent_bg=CARD, radius=9, padx=12, pady=6).pack(side="right", padx=(0, 8))
+
+        # ---- 导入卡片 ----
+        imcard = tk.Frame(win, bg=CARD)
+        imcard.pack(fill="x", padx=14, pady=(0, 10))
+        tk.Label(imcard, text=t("io.import.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(10, 2))
+        tk.Label(imcard, text=t("io.import.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=800).pack(fill="x", padx=16)
+        imbtn = tk.Frame(imcard, bg=CARD)
+        imbtn.pack(fill="x", padx=16, pady=(8, 12))
+        self._btn(imbtn, t("io.import.choose"),
+                  lambda: self._io_choose_import(win),
+                  kind="accent", parent_bg=CARD, radius=9, padx=14, pady=6).pack(side="right")
+
+    def _io_select_all(self, value: bool):
+        for var in getattr(self, "_io_vars", {}).values():
+            try:
+                var.set(bool(value))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._io_select_all", e)
+
+    def _io_export(self, kind: str):
+        if self._busy_guard():
+            return
+        sids = [sid for sid, var in getattr(self, "_io_vars", {}).items()
+                if var.get()]
+        if not sids:
+            self._toast(t("io.export.need_sel"), error=True)
+            return
+        is_md = kind == "md"
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title=t("io.export.title"),
+            initialfile=session_portability.export_default_name("md" if is_md else "zip"),
+            defaultextension=".md" if is_md else ".zip",
+            filetypes=[(t("io.filetype.md") if is_md else t("io.filetype.zip"),
+                        "*.md" if is_md else "*.zip")])
+        if not path:
+            return
+        dest = Path(path)
+        try:
+            wsr = self.ws.resolve()
+            dr = dest.resolve()
+            if dr == wsr or wsr in dr.parents:
+                if not messagebox.askyesno(t("io.warn_title"),
+                                           t("io.export.workspace_warn"),
+                                           parent=self.root):
+                    return
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._io_export", e)
+
+        if is_md:
+            fn = lambda: session_portability.write_markdown_file(
+                self.agent.sessions, sids, dest)
+        else:
+            fn = lambda: session_portability.write_bundle_file(
+                self.agent.sessions, sids, dest, app_version="v1.0.6-BETA")
+
+        def done(res):
+            if res.get("ok"):
+                skip = (t("io.export.skipped", n=len(res.get("skipped") or []))
+                        if res.get("skipped") else "")
+                self._toast(t("io.export.done", n=res.get("sessions", 0),
+                              m=res.get("messages", 0), b=res.get("bytes", 0),
+                              skip=skip))
+            else:
+                self._toast(t("io.export.fail", e=self._io_err_text(res)),
+                            error=True)
+        self._io_run_bg(fn, done)
+
+    def _io_choose_import(self, parent_win):
+        if self._busy_guard():
+            return
+        path = filedialog.askopenfilename(
+            parent=parent_win or self.root, title=t("io.import.title"),
+            filetypes=[(t("io.import.filetypes"), "*.zip *.json *.jsonl"),
+                       ("All", "*.*")])
+        if not path:
+            return
+        fn = lambda: session_portability.preview_file(
+            Path(path), store=self.agent.sessions)
+        self._io_run_bg(fn, lambda res: self._io_show_preview(res, path, parent_win))
+
+    def _io_show_preview(self, res: dict, path: str, parent_win):
+        if not res.get("ok"):
+            messagebox.showerror(t("io.import.title"), self._io_err_text(res),
+                                 parent=parent_win or self.root)
+            return
+        if self._busy_guard():
+            return
+        win = tk.Toplevel(parent_win or self.root)
+        src_key = str(res.get("source") or "generic")
+        src_label = t("io.source." + src_key)
+        if src_label == "io.source." + src_key:
+            src_label = src_key
+        win.title(t("io.import.preview_title", source=src_label))
+        win.geometry("840x640")
+        win.configure(bg=BG)
+        win.transient(parent_win or self.root)
+        top = tk.Frame(win, bg=CARD)
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(top, text=t("io.import.preview_title", source=src_label),
+                 bg=CARD, fg=HEADING_FG, font=(UI_FONT, 13, "bold")).pack(
+            side="left", padx=14, pady=10)
+        self._btn(top, t("io.close"), win.destroy, parent_bg=CARD,
+                  radius=9, padx=12, pady=4).pack(side="right", padx=12, pady=8)
+        info = tk.Label(win, text="", bg=BG, fg=MUTED, font=(UI_FONT, 9),
+                        anchor="w", justify="left", wraplength=800)
+        info.pack(fill="x", padx=20, pady=(0, 4))
+        note = t("io.preview.lossy_external") if src_key != "native" else ""
+        warns = list(res.get("warnings") or [])
+        if warns:
+            note = (note + " " if note else "") + t(
+                "io.preview.warnings", text=", ".join(str(x) for x in warns[:4]))
+        if note:
+            tk.Label(win, text=note, bg=BG, fg=WARN_FG, font=(UI_FONT, 9),
+                     anchor="w", justify="left", wraplength=800).pack(
+                fill="x", padx=20, pady=(0, 4))
+        wrap = tk.Frame(win, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=14, pady=4)
+        canvas = tk.Canvas(wrap, bg=CARD, highlightthickness=0, bd=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview,
+                          width=10, bg=CARD, troughcolor=CARD, relief="flat",
+                          bd=0, highlightthickness=0)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=CARD)
+        cwin = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(cwin, width=max(1, e.width)))
+        sessions = list(res.get("sessions") or [])
+        vars_: list[tk.BooleanVar] = []
+        for i, c in enumerate(sessions):
+            valid = bool(c.get("valid"))
+            dup = bool(c.get("duplicate"))
+            var = tk.BooleanVar(value=(valid and not dup))
+            vars_.append(var)
+            row = tk.Frame(inner, bg=CARD)
+            row.pack(fill="x", padx=6, pady=3)
+            cb = ttk.Checkbutton(row, style="Settings.TCheckbutton", variable=var,
+                                 text=str(c.get("title") or f"session {i + 1}"))
+            if not valid:
+                cb.state(["disabled"])
+            cb.pack(side="left")
+            meta_txt = t("io.preview.row", n=c.get("message_count", 0),
+                         t=str(c.get("updated_at") or "")[:16])
+            tk.Label(row, text=meta_txt, bg=CARD, fg=MUTED,
+                     font=(UI_FONT, 9)).pack(side="left", padx=(8, 0))
+            if not valid:
+                st_txt = t("io.preview.status.invalid", e=str(c.get("error") or "")[:60])
+                fg = WARN_FG
+            elif dup:
+                st_txt = t("io.preview.status.dup")
+                fg = WARN_FG
+            else:
+                st_txt = t("io.preview.status.ok")
+                fg = CYAN_DARK
+            tk.Label(row, text=st_txt, bg=CARD, fg=fg,
+                     font=(UI_FONT, 9)).pack(side="right")
+
+        def _update_info(*_):
+            try:
+                sel = sum(1 for i, v in enumerate(vars_)
+                          if v.get() and sessions[i].get("valid"))
+                info.configure(text=t("io.preview.summary", n=len(sessions), k=sel))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._io_show_preview", e)
+        for v in vars_:
+            v.trace_add("write", _update_info)
+        _update_info()
+
+        def do_import():
+            if self._busy_guard():
+                return
+            sel = [i for i, v in enumerate(vars_)
+                   if v.get() and sessions[i].get("valid")]
+            if not sel:
+                self._toast(t("io.preview.none"), error=True)
+                return
+            fn = lambda: session_portability.import_candidates(
+                self.agent.sessions, res, sel)
+
+            def done(result):
+                try:
+                    if win.winfo_exists():
+                        win.destroy()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._io_show_preview", e)
+                dw = getattr(self, "_io_data_win", None)
+                try:
+                    if dw is not None and dw.winfo_exists():
+                        dw.destroy()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._io_show_preview", e)
+                try:
+                    self._refresh_sessions()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._io_show_preview", e)
+                n = len(result.get("imported") or [])
+                f = len(result.get("failed") or [])
+                if f:
+                    self._toast(t("io.import.done_fail", n=n, f=f), error=True)
+                else:
+                    self._toast(t("io.import.done", n=n))
+            self._io_run_bg(fn, done)
+
+        btm = tk.Frame(win, bg=BG)
+        btm.pack(fill="x", padx=14, pady=(0, 12))
+        self._btn(btm, t("cancel"), win.destroy, parent_bg=BG,
+                  radius=9, padx=14, pady=6).pack(side="left")
+        self._btn(btm, t("io.preview.import"), do_import,
+                  kind="accent", parent_bg=BG, radius=9, padx=14, pady=6).pack(side="right")
+
     def _open_deny_dirs(self):
         """管理“禁止 agent 访问的文件夹”：路径 + 是否包含子文件夹。"""
         var = self.setting_vars.get("HARNESS_DENY_DIRS")
@@ -2602,6 +2925,9 @@ class HarnessGUI:
                 self.setting_entries[k].configure(show="" if show.get() else "*")
         ttk.Checkbutton(top, style="Settings.TCheckbutton", text=t("show.key"), variable=show,
                         command=toggle).pack(side="right", padx=14, pady=10)
+        self._btn(top, t("io.manage"), self._open_session_io_window,
+                  parent_bg=CARD, radius=9, padx=12, pady=4).pack(
+            side="right", padx=(0, 6), pady=10)
         # 七个子页（模型 / 权限 / 上下文 / 媒体 / 任务 / 语音 / 后端）用等宽按钮切换；
         # 每个子页独立滚动（模型等普通页统一 Canvas + Scrollbar），保存按钮固定在下方。
         sub_bar = tk.Frame(tab, bg=BG)
