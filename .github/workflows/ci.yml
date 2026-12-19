@@ -1,12 +1,12 @@
 name: CI
 
-# 触发范围：main / beta 的 push 与 PR，外加手动触发。
+# 触发范围：main / beta / 1.0.6-beta 的 push 与 PR，外加手动触发。
 # 全部离线：不起模型、不读真实 .env、不碰用户数据目录（测试自带临时 workspace）。
 on:
   push:
-    branches: [main, beta]
+    branches: [main, beta, "1.0.6-beta"]
   pull_request:
-    branches: [main, beta]
+    branches: [main, beta, "1.0.6-beta"]
   workflow_dispatch:
 
 concurrency:
@@ -29,6 +29,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Install dependencies
         run: |
@@ -63,6 +67,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
       - name: Install dependencies
         run: |
