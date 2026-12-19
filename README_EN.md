@@ -18,7 +18,7 @@
 
 - **Fully local** — local OpenAI-compatible endpoint (LM Studio, Ollama, ...); a local model works offline. The cloud serves only the optional `ask_cloud` search.
 - **Workspace boundary** — file tools stay inside the workspace; `.env`, audit, sessions and skills are unreadable or unwritable to the agent.
-- **Verifiable audit chain** — every tool call is written to a hash chain (SQLite + JSONL); `verify_chain` proves the history was not altered.
+- **Verifiable audit chain** — every event enters a hash chain (JSONL primary + SQLite mirror) with HMAC signing; the latest seq/hash is anchored outside `data/`, so `verify_chain` detects edits, middle deletions, dual-write mismatches, tail truncation and rollback (a same-user attacker controlling both anchor and key still defeats this self-check).
 - **Long chats that do not degrade** — memory + summary + uncompressed tail; auto-compression at 80%, with the full history still searchable.
 - **Skill system** — 14 built-in methodology skills, loaded progressively when symptoms match; third-party skills are always treated as untrusted data.
 - **Office documents** — read PDF / Word / PPT / Excel, write docx / pptx / xlsx / pdf; plus file hashing and URL comparison.
@@ -270,8 +270,8 @@ Every conversation automatically gets `workspace/sessions/<sid>/` (with a `works
 | `workspace/` | **Free read/write area**, the agent may create project subdirectories | read/write, mkdir, delete files |
 | `skills/` | skills (SKILL.md), bundled enhancements + community | **read-only**; bundled enhancements trusted, community untrusted |
 | `references/` | reference material | **read-only** |
-| `harness.db` | SQLite primary store: messages and audit events (WAL); JSONL remains an export/compat snapshot | protected, unreadable by agent |
-| `audit/` | audit events `events.jsonl` (export/compat) / `warnings.log` / `session_trash/` | protected, unreadable by agent |
+| `harness.db` | SQLite primary store: messages; audit events are a mirror (WAL) of `audit/events.jsonl` | protected, unreadable by agent |
+| `audit/` | audit events `events.jsonl` (primary record, HMAC + external anchor) / `warnings.log` / `session_trash/` | protected, unreadable by agent |
 | `sessions/` | session metadata `index.json` + `<sid>.jsonl` (export/compat) | protected, unreadable by agent |
 | `logs/` | `errors.jsonl` (unexpected errors + traceback), `swallowed.jsonl` (exceptions swallowed by except, rate-limited/aggregated, rotated), `harness.log` (rotating runtime log) | protected, unreadable by agent |
 | `memory/` | long-term memory: `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **read-only**; only the memory tools and the panel can write |
@@ -280,7 +280,7 @@ Every conversation automatically gets `workspace/sessions/<sid>/` (with a `works
 | `cloud_cache/` | cloud call cache | internal |
 | `doc_cache/` | document parsing cache | internal |
 
-`harness.db` is the primary store for messages and audit events (SQLite WAL); `sessions/*.jsonl` and `audit/events.jsonl` remain export/compat snapshots, and existing records are imported on first start. Unexpected errors go to `logs/errors.jsonl` (with traceback); expected degradations go to `logs/harness.log`; exceptions swallowed by `except` go through `error_log.swallow(location, exc)` into `logs/swallowed.jsonl` (up to 3 verbatim records per location per minute, the rest aggregated as counts — auditable without flooding); security/permission events stay in the audit chain only.
+`harness.db` is the primary store for messages (SQLite WAL) and `sessions/*.jsonl` remains an export/compat snapshot. **Audit events live primarily in `audit/events.jsonl`** (append + fsync + HMAC); SQLite `audit_events` is a query mirror that is backfilled from the JSONL on startup, and `verify_chain` checks both copies and both chains. Unexpected errors go to `logs/errors.jsonl` (with traceback); expected degradations go to `logs/harness.log`; exceptions swallowed by `except` go through `error_log.swallow(location, exc)` into `logs/swallowed.jsonl` (up to 3 verbatim records per location per minute, the rest aggregated as counts — auditable without flooding); security/permission events stay in the audit chain only.
 
 Paths are validated to stay inside the workspace after `resolve()`; `../` and symlink escapes are rejected. `audit/`, `sessions/` and `logs/` are not even readable by the agent (to prevent tampering and exfiltration of history and internal errors). `mcp_logs/` (along with `mcp.json` and `.env`) sits in the user data directory, outside the workspace, and is unreadable and unwritable for the agent.
 
@@ -329,11 +329,11 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 
 ## Audit log (all persisted, verifiable)
 
-- `data/audit/events.jsonl` is the unified event stream: `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`. **Every entry is chained to the previous one's hash**; changing or deleting a line makes `verify_chain()` fail.
+- `data/audit/events.jsonl` is the unified event stream (primary record): `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`. **Every entry is chained to the previous hash and HMAC-signed**; SQLite `audit_events` is a mirror. `verify_chain()` checks both copies and both chains, detecting single edits, middle deletions, seq/prev discontinuities and dual-write mismatches; **tail truncation and rollback** are caught by an external anchor outside `data/` (`audit_state/`; the HMAC key lives in the macOS Keychain or a 0600 state file), and the signed chain cannot be recomputed without the key.
 - Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.cmd/exec.python` (code/Shell execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.memory_write` (compaction memory/summary — char counts, upto, chunks and token estimate), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
 - **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
 - Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
-- All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide.
+- All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide. The chain is verified at startup and on the Logs tab; anomalies or write degradation (JSONL / SQLite / anchor write failure) raise a visible alert. Existing legacy logs are migrated on first start (old records stay readable as a plain hash chain; new events are HMAC-signed and anchored). Remaining boundary: an attacker who fully controls the current user, `data/`, the state directory and the key/Keychain can still recompute the whole chain — that is the limit of a same-machine integrity self-check.
 
 ## read_document: reading PDF / Word / PPT / Excel
 
@@ -589,6 +589,7 @@ Six switches — five permission switches plus the read-only auto-approval — e
 | Forbidden | Why |
 |---|---|
 | `audit/` (audit logs) | tamper-proofing |
+| `audit_state/` (external anchor + HMAC key state, outside `data/`) | tamper-proof audit anchor; prevents whole-chain recompute |
 | `sessions/` (session history) | tamper-proofing, no history exfiltration |
 | `.env` (API keys) | prevent self-escalation / key leakage |
 | `mcp.json` / `mcp_logs/` (same level as `.env`) | prevent the agent from ticking tools or swapping a server command (that would be self-escalation + arbitrary command execution) |

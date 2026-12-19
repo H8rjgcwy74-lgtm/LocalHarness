@@ -29,6 +29,7 @@ from pathlib import Path
 import app_paths
 import config_store
 import error_log
+import audit_integrity
 
 REQUESTED_MODES = ("off", "narrow")
 
@@ -91,6 +92,11 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
         ws / "audit", ws / "sessions", ws / "logs",
         db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"),
     ]
+    try:
+        # 审计外部锚点 / HMAC 密钥状态目录：子进程不可读写
+        read_deny.append(audit_integrity.state_dir(ws))
+    except Exception as e:
+        error_log.swallow("sandbox.protected_paths", e)
     write_deny = read_deny + [ws / "memory", ws / "skills", ws / "references"]
 
     # 用户自定义的禁止访问文件夹：递归项交给内核沙箱遮蔽；

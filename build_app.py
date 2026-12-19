@@ -58,7 +58,7 @@ HIDDEN_IMPORTS = [
     "pdfminer", "pdfplumber", "pypdfium2", "mammoth", "markdownify",
     "docx", "pptx", "openpyxl", "reportlab",
     "PIL", "numpy", "imageio_ffmpeg", "lxml",
-    "minicpm_compat", "skills_catalog", "audit_log", "session_store",
+    "minicpm_compat", "skills_catalog", "audit_log", "audit_integrity", "session_store",
     "config_store", "file_bridge", "vision_bridge", "frame_sampler",
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
     "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",

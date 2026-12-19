@@ -53,6 +53,7 @@ from minicpm_compat import ChatOpenAI as LocalChatOpenAI
 from skills_catalog import discover_skills, render_catalog
 from audit_log import (get_audit, install_log_capture, digest, summarize_args,
                        read_events, verify_chain)
+import audit_integrity
 from session_store import SessionStore
 import config_store
 import error_log
@@ -356,6 +357,11 @@ def _forbidden_roots(ws: Path) -> list[Path]:
     roots += [_ud / "mcp.json", _ud / "mcp.json.tmp", _ud / "mcp_logs",
               _ud / "plugins.json", _ud / "plugins.json.tmp", _ud / "plugin_logs",
               app_paths.env_path(), _ud / ".env.tmp"]
+    # 审计完整性状态目录（HMAC 密钥 / 外部锚点）：agent 读写删一律禁止
+    try:
+        roots.append(audit_integrity.state_dir(ws))
+    except Exception as e:
+        error_log.swallow("harness_core._forbidden_roots", e)
     return [r.resolve() for r in roots]
 
 
@@ -3561,6 +3567,28 @@ class Agent:
         self.ws = Path(ws).resolve()
         self.cfg = cfg
         self.audit = get_audit(self.ws)
+        # 启动时核对审计链（含外部锚点 / 双写一致性 / HMAC）；异常或降级标记给界面告警
+        try:
+            self.audit_startup = verify_chain(self.ws)
+        except Exception as e:
+            self.audit_startup = {"ok": False, "count": 0,
+                                  "error": f"{type(e).__name__}: {str(e)[:160]}"}
+        try:
+            deg = self.audit.integrity_status()
+        except Exception:
+            deg = {}
+        if deg.get("degraded"):
+            self.audit_startup = dict(self.audit_startup)
+            if self.audit_startup.get("ok"):
+                self.audit_startup["ok"] = False
+                self.audit_startup["error"] = f"audit write degraded: {deg.get('reason', '')}"
+            self.audit_startup["degraded"] = True
+        if not self.audit_startup.get("ok"):
+            try:
+                log.warning("audit chain check failed at startup: %s",
+                            self.audit_startup.get("error", ""))
+            except Exception as e:
+                error_log.swallow("harness_core.Agent.__init__.audit_check", e)
         error_log.install_hooks(self.ws, self.audit)
         self.sessions = SessionStore(self.ws, audit=self.audit)
         if not self.sessions.active_id():
@@ -4251,7 +4279,18 @@ class Agent:
         return read_events(self.ws, limit)
 
     def verify_audit(self) -> dict:
-        return verify_chain(self.ws)
+        v = verify_chain(self.ws)
+        try:
+            st = self.audit.integrity_status()
+        except Exception:
+            st = {}
+        if st.get("degraded"):
+            v = dict(v)
+            if v.get("ok"):
+                v["ok"] = False
+                v["error"] = f"audit write degraded: {st.get('reason', '')}"
+            v["degraded"] = True
+        return v
 
     # ---------- 后台子任务 ----------
     def _submit_child(self, prompt: str, *, mode: str = "parallel",

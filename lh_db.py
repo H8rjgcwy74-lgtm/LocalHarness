@@ -270,6 +270,44 @@ def import_audit(conn: sqlite3.Connection, path: Path) -> int:
     return n
 
 
+def sync_audit(conn: sqlite3.Connection, path: Path) -> int:
+    """把 JSONL 中 SQLite 缺失的 seq 补进 audit_events（JSONL 为主、SQLite 为镜像）。
+
+    只补缺失行，不覆盖已有行：已有行与 JSONL 不一致时由 verify_chain 报告，
+    不会在这里被静默修复。返回补入条数。
+    """
+    if not path.exists():
+        return 0
+    try:
+        existing = {int(r["seq"]) for r in conn.execute(
+            "SELECT seq FROM audit_events").fetchall()}
+    except Exception as e:
+        error_log.swallow("lh_db.sync_audit", e)
+        return 0
+    n = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    seq = int(rec.get("seq", 0) or 0)
+                    if seq in existing:
+                        continue
+                    if insert_audit(conn, rec):
+                        n += 1
+                        existing.add(seq)
+                except Exception:
+                    continue
+        if n:
+            commit(conn)
+    except Exception as e:
+        error_log.swallow("lh_db.sync_audit", e)
+    return n
+
+
 def _audit_row_rec(r: sqlite3.Row) -> dict | None:
     try:
         raw = r["raw_json"]

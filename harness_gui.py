@@ -6012,9 +6012,20 @@ class HarnessGUI:
         events = self.agent.audit_events(300)
         v = self.agent.verify_audit()
         ok = v.get("ok")
-        self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)) if ok else t("chain.fail"))
+        err = str(v.get("error") or "")
+        if ok:
+            self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
+        else:
+            self.chain_lbl.set_text(t("chain.fail_detail", e=err[:60])
+                                    if err else t("chain.fail"))
         self.chain_lbl.set_colors(fill=OK_BG if ok else WARN_BG,
                                   fg=CYAN_DARK if ok else WARN_FG)
+        if not ok and not getattr(self, "_audit_warned", False):
+            self._audit_warned = True
+            try:
+                self._security_warning(t("chain.startup_fail", e=err[:200]))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_audit", e)
         shown = [e for e in events
                  if self.log_filter == "all" or _log_category(e) == self.log_filter]
         self.audit_view.configure(state="normal")

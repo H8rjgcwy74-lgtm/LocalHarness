@@ -13,9 +13,11 @@ test.py — Local Harness 核心回归测试（标准库 unittest，无外部依
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -47,6 +49,10 @@ _SKIP_GUI = os.environ.get("HARNESS_SKIP_GUI", "").strip().lower() not in (
 class Base(unittest.TestCase):
     def setUp(self):
         self.ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_test_"))
+        # 审计锚点/HMAC 密钥状态目录隔离到临时目录（不写真实用户目录）
+        self._audit_state = tempfile.mkdtemp(prefix="lh_audit_state_")
+        self._old_audit_state = os.environ.get("HARNESS_AUDIT_STATE_DIR")
+        os.environ["HARNESS_AUDIT_STATE_DIR"] = self._audit_state
         error_log.install_hooks(self.ws)
         self.store = SessionStore(self.ws)
 
@@ -54,6 +60,11 @@ class Base(unittest.TestCase):
         # 清掉全局 auditor，避免用例之间串 workspace
         import audit_log
         audit_log._AUDITORS.clear()
+        if self._old_audit_state is None:
+            os.environ.pop("HARNESS_AUDIT_STATE_DIR", None)
+        else:
+            os.environ["HARNESS_AUDIT_STATE_DIR"] = self._old_audit_state
+        shutil.rmtree(self._audit_state, ignore_errors=True)
 
 
 class PathAndToolTests(Base):
@@ -733,6 +744,308 @@ class AuditTests(Base):
         a2 = get_audit(self.ws)
         self.assertTrue(verify_chain(self.ws)["ok"])
         self.assertEqual(len(read_events(self.ws, 5)), 1)
+
+
+class AuditIntegrityTests(Base):
+    """审计链加固：HMAC、外部锚定、双写一致性、失败可见化与旧数据迁移。"""
+
+    def _write_legacy_chain(self, events=("legacy.one", "legacy.two")):
+        """按旧版格式写一条纯哈希链（无 hmac、无锚点），模拟已有数据。"""
+        ad = self.ws / "audit"
+        ad.mkdir(parents=True, exist_ok=True)
+        path = ad / "events.jsonl"
+        prev = "0" * 64
+        recs = []
+        for i, ev in enumerate(events, 1):
+            rec = {"seq": i, "ts": 1700000000.0 + i,
+                   "ts_local": "2026-01-01 00:00:00", "event": ev,
+                   "session_id": "", "run_id": "", "actor": "system",
+                   "data": {"n": i}, "prev_hash": prev}
+            payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"))
+            h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            rec["hash"] = h
+            prev = h
+            recs.append(rec)
+        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs)
+                        + "\n", encoding="utf-8")
+        conn = lh_db.connect(self.ws)
+        for r in recs:
+            self.assertTrue(lh_db.insert_audit(conn, r))
+        lh_db.commit(conn)
+        conn.close()
+        return recs
+
+    def _jsonl(self):
+        return self.ws / "audit" / "events.jsonl"
+
+    def _lines(self):
+        return [json.loads(x) for x in
+                self._jsonl().read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_hmac_and_external_anchor_written(self):
+        import audit_integrity
+        a = get_audit(self.ws)
+        a.log("test.one", data={"n": 1})
+        a.log("test.two", data={"n": 2})
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["anchored"])
+        self.assertTrue(v["hmac"])
+        self.assertEqual(v["count"], 2)
+        recs = self._lines()
+        self.assertTrue(all(len(r.get("hmac") or "") == 64 for r in recs))
+        ap = audit_integrity.anchor_path(self.ws)
+        self.assertTrue(ap.exists())
+        self.assertNotIn(self.ws.resolve(), ap.resolve().parents)
+        anchor = audit_integrity.read_anchor(self.ws)
+        self.assertEqual(anchor["seq"], 2)
+        self.assertEqual(anchor["hash"], recs[-1]["hash"])
+        self.assertTrue(a.integrity_status()["hmac"])
+
+    def test_tail_truncation_detected_by_anchor(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        a.log("t.two")
+        a.log("t.three")
+        self.assertTrue(verify_chain(self.ws)["ok"])
+        # 同时截断 JSONL 与 SQLite 的最后一条：两份仍彼此一致，但锚点对不上
+        recs = self._lines()[:-1]
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n",
+            encoding="utf-8")
+        conn = lh_db.connect(self.ws)
+        conn.execute("DELETE FROM audit_events WHERE seq=3")
+        conn.commit()
+        conn.close()
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("truncated", v["error"])
+
+    def test_jsonl_only_tamper_detected(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        a.log("t.two")
+        recs = self._lines()
+        recs[1]["data"] = {"n": 99}
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n",
+            encoding="utf-8")
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("jsonl", v["error"])
+
+    def test_jsonl_only_middle_deletion_detected(self):
+        a = get_audit(self.ws)
+        for name in ("t.one", "t.two", "t.three"):
+            a.log(name)
+        recs = self._lines()
+        recs = [recs[0], recs[2]]
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n",
+            encoding="utf-8")
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("jsonl", v["error"])
+
+    def test_sqlite_only_tamper_detected(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        a.log("t.two")
+        conn = lh_db.connect(self.ws)
+        conn.execute("UPDATE audit_events SET raw_json = replace(raw_json, "
+                     "'t.two', 't.TAMPERED') WHERE seq=2")
+        conn.commit()
+        conn.close()
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("sqlite", v["error"])
+
+    def test_whole_chain_recompute_without_key_detected(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        a.log("t.two")
+        recs = self._lines()
+        prev = "0" * 64
+        rebuilt = []
+        for i, r in enumerate(recs, 1):
+            r = {k: v for k, v in r.items() if k not in ("hash", "hmac")}
+            r["data"] = {"forged": i}
+            r["prev_hash"] = prev
+            payload = json.dumps(r, ensure_ascii=False, sort_keys=True,
+                                 separators=(",", ":"))
+            h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            r["hash"] = h
+            prev = h
+            rebuilt.append(r)
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rebuilt) + "\n",
+            encoding="utf-8")
+        conn = lh_db.connect(self.ws)
+        conn.execute("DELETE FROM audit_events")
+        for r in rebuilt:
+            self.assertTrue(lh_db.insert_audit(conn, r))
+        conn.commit()
+        conn.close()
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("hmac", v["error"])
+
+    def test_forged_hmac_detected(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        rec = self._lines()[0]
+        rec["data"] = {"forged": True}
+        payload = json.dumps({k: v for k, v in rec.items()
+                              if k not in ("hash", "hmac")},
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        rec["hash"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        rec["hmac"] = "0" * 64
+        self._jsonl().write_text(json.dumps(rec, ensure_ascii=False) + "\n",
+                                 encoding="utf-8")
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("hmac", v["error"])
+
+    def test_anchor_tamper_and_missing_key_detected(self):
+        import audit_integrity
+        a = get_audit(self.ws)
+        a.log("t.one")
+        ap = audit_integrity.anchor_path(self.ws)
+        orig = ap.read_text(encoding="utf-8")
+        obj = json.loads(orig)
+        obj["hash"] = "1" * 64
+        ap.write_text(json.dumps(obj), encoding="utf-8")
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("anchor", v["error"])
+        ap.write_text(orig, encoding="utf-8")
+        self.assertTrue(verify_chain(self.ws)["ok"])
+        # 删除 HMAC 密钥后不能换新密钥蒙混过关：必须报错
+        kp = audit_integrity.key_file_path(self.ws)
+        self.assertTrue(kp.exists())
+        kp.unlink()
+        import audit_log
+        audit_log._AUDITORS.clear()
+        v2 = verify_chain(self.ws)
+        self.assertFalse(v2["ok"])
+        self.assertIn("hmac", v2["error"])
+
+    def test_legacy_chain_migrates_and_continues_anchored(self):
+        import audit_integrity
+        self._write_legacy_chain()
+        self.assertFalse(audit_integrity.anchor_path(self.ws).exists())
+        a = get_audit(self.ws)
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+        self.assertTrue(v["anchored"])
+        anchor = audit_integrity.read_anchor(self.ws)
+        self.assertEqual(anchor["seq"], 2)
+        self.assertEqual(anchor["hmac_from"], 3)
+        # 旧事件仍可读
+        self.assertEqual([e["event"] for e in read_events(self.ws, 10)],
+                         ["legacy.one", "legacy.two"])
+        # 新事件带 HMAC，旧记录保持原样
+        a.log("new.three")
+        recs = self._lines()
+        self.assertNotIn("hmac", recs[0])
+        self.assertNotIn("hmac", recs[1])
+        self.assertTrue(recs[2].get("hmac"))
+        v2 = verify_chain(self.ws)
+        self.assertTrue(v2["ok"], v2)
+        self.assertTrue(v2["hmac"])
+        self.assertEqual(audit_integrity.read_anchor(self.ws)["seq"], 3)
+
+    def test_sqlite_write_failure_degraded_and_resync(self):
+        a = get_audit(self.ws)
+        a.log("ok.one")
+        with mock.patch.object(lh_db, "insert_audit", return_value=False):
+            a.log("lost.db")
+        st = a.integrity_status()
+        self.assertTrue(st["degraded"])
+        self.assertIn("sqlite", st["reason"])
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("mismatch", v["error"])
+        # Agent.verify_audit 也会把写降级合并进校验结果
+        class Dummy:
+            ws = self.ws
+            audit = a
+            verify_audit = hc.Agent.verify_audit
+        vd = Dummy().verify_audit()
+        self.assertFalse(vd["ok"])
+        self.assertTrue(vd.get("degraded"))
+        # 重启后按 JSONL 补齐 SQLite 镜像，链恢复通过
+        for db in (getattr(a, "db", None), getattr(self.store, "db", None)):
+            if db is not None:
+                try:
+                    db.close()
+                except Exception as e:
+                    error_log.swallow("test.audit.close", e)
+        import audit_log
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertGreaterEqual(a2.startup_repaired, 1)
+        v2 = verify_chain(self.ws)
+        self.assertTrue(v2["ok"], v2)
+        self.assertEqual(v2["count"], 2)
+
+    def test_jsonl_write_failure_does_not_advance_seq(self):
+        a = get_audit(self.ws)
+        a.log("ok.one")
+        real_path = a.path
+        a.path = self.ws / "audit"      # 目录：append 必然失败
+        a.log("bad.write")
+        st = a.integrity_status()
+        self.assertTrue(st["degraded"])
+        self.assertIn("jsonl", st["reason"])
+        a.path = real_path
+        a.log("ok.two")
+        recs = self._lines()
+        self.assertEqual([r["event"] for r in recs], ["ok.one", "ok.two"])
+        self.assertEqual([r["seq"] for r in recs], [1, 2])
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v["count"], 2)
+
+    def test_truncation_evidence_survives_restart_and_new_logs(self):
+        a = get_audit(self.ws)
+        a.log("t.one")
+        a.log("t.two")
+        a.log("t.three")
+        recs = self._lines()[:-1]
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n",
+            encoding="utf-8")
+        conn = lh_db.connect(self.ws)
+        conn.execute("DELETE FROM audit_events WHERE seq=3")
+        conn.commit()
+        conn.close()
+        # 模拟重启：清掉内存 logger，重新打开并按新 seq 继续写事件
+        for db in (getattr(a, "db", None), getattr(self.store, "db", None)):
+            if db is not None:
+                try:
+                    db.close()
+                except Exception as e:
+                    error_log.swallow("test.audit.close", e)
+        import audit_log
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertTrue(a2.integrity_status()["degraded"])
+        a2.log("new.after.truncation")
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("anchor", v["error"])
+
+    def test_audit_state_dir_is_forbidden_and_sandboxed(self):
+        import audit_integrity
+        sd = audit_integrity.state_dir(self.ws).resolve()
+        self.assertTrue(audit_integrity.anchor_path(self.ws).resolve().is_relative_to(sd))
+        self.assertTrue(hc.is_forbidden(self.ws, sd / "anchor.json"))
+        self.assertTrue(hc.is_forbidden(self.ws, sd / "hmac.key"))
+        import sandbox
+        paths = sandbox.protected_paths(self.ws, self.ws / ".env")
+        self.assertIn(sd, [p.resolve() for p in paths["read_deny"]])
 
 
 class ErrorRouteTests(Base):

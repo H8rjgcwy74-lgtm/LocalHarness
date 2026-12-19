@@ -8,11 +8,19 @@ audit_log.py — 本地 harness 的统一审计日志（append-only + 哈希链�
   4. 对话历史不落盘                  -> 由 session_store 负责，事件里记哈希
 
 设计：
-  * data/audit/events.jsonl：全局事件流，每条含 seq / ts / session_id / event / data /
-    prev_hash / hash。哈希链可检测篡改或截断（verify_chain）。
+  * data/audit/events.jsonl：全局事件流（主记录），每条含 seq / ts / session_id /
+    event / data / prev_hash / hash（+ HMAC 签名 hmac）。
+  * SQLite audit_events 为镜像：写入时先落 JSONL 再插 SQLite；启动时按 JSONL 补齐
+    缺失行，verify_chain 同时核对两份记录与链，不一致会报告而不是静默偏向 SQLite。
+  * 外部锚定：最新 seq/hash 写到 data/ 之外的 audit_integrity.state_dir()，
+    带 HMAC 签名；verify_chain 用它发现尾部截断与回滚旧日志。
+  * 完整性口径：可检测单条修改、中间删除、seq/prev 连续性问题、双写不一致；
+    尾部截断依靠外部锚点；HMAC 密钥在系统钥匙串（macOS）或 0600 状态文件，
+    无密钥不能重算带签名的链。同用户同时控制 data/、状态目录与密钥/钥匙串时
+    仍可重算整条链，这是本机完整性自检的剩余边界。
   * data/audit/warnings.log：人类可读的 warning 文本（带时间戳）。
   * 敏感字段（query / content / spec / answer ...）只记长度 + SHA256，不记正文。
-  * 所有写入加锁 + flush + fsync；单进程内同一 workspace 复用同一个 AuditLogger。
+  * JSONL 写入加锁 + flush + fsync；单进程内同一 workspace 复用同一个 AuditLogger。
 """
 
 from __future__ import annotations
@@ -29,6 +37,7 @@ from typing import Any, Callable
 
 import lh_db
 import error_log
+import audit_integrity
 
 _LOG = logging.getLogger("harness")
 
@@ -89,61 +98,223 @@ def summarize_args(args: Any) -> dict:
     return out
 
 
+def _read_jsonl_records(path: Path) -> tuple[list[dict], str]:
+    """读取 JSONL 事件；返回 (records, error)。损坏行会作为 error 返回。"""
+    records: list[dict] = []
+    if not Path(path).exists():
+        return records, ""
+    try:
+        with Path(path).open("r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception as e:
+                    return records, f"jsonl line {lineno}: invalid json ({type(e).__name__})"
+                if not isinstance(rec, dict):
+                    return records, f"jsonl line {lineno}: invalid record"
+                records.append(rec)
+    except Exception as e:
+        return records, f"jsonl read failed: {type(e).__name__}: {str(e)[:120]}"
+    return records, ""
+
+
+def _verify_records(records: list[dict], source: str, key: bytes = b"",
+                    hmac_from: int | None = None) -> tuple[bool, str]:
+    """校验一串审计记录自身的哈希链 / HMAC / seq 连续性。"""
+    prev, seq, count = "0" * 64, 0, 0
+    for idx, rec in enumerate(records, 1):
+        if not isinstance(rec, dict):
+            return False, f"{source} record {idx}: invalid record"
+        try:
+            rseq = int(rec.get("seq", -1))
+        except Exception:
+            rseq = -1
+        got_hash = str(rec.get("hash") or "")
+        expect_hash = audit_integrity.record_hash(rec)
+        if got_hash != expect_hash:
+            return False, f"{source} seq {rec.get('seq')}: hash mismatch"
+        if str(rec.get("prev_hash") or "") != prev:
+            return False, f"{source} seq {rec.get('seq')}: prev_hash mismatch"
+        if rseq != seq + 1:
+            return False, f"{source} seq {rec.get('seq')}: seq mismatch"
+        got_hmac = str(rec.get("hmac") or "")
+        if got_hmac:
+            if not key:
+                return False, f"{source} seq {rseq}: hmac key unavailable"
+            if not audit_integrity.verify_hmac(rec, key):
+                return False, f"{source} seq {rseq}: hmac mismatch"
+        elif hmac_from is not None and rseq >= int(hmac_from):
+            return False, f"{source} seq {rseq}: missing hmac"
+        prev, seq, count = got_hash, rseq, count + 1
+    return True, ""
+
+
 class AuditLogger:
-    """追加写、哈希链的事件日志。"""
+    """追加写、哈希链 + HMAC 的事件日志（JSONL 为主，SQLite 为镜像）。"""
 
     def __init__(self, ws: Path, filename: str = "events.jsonl"):
         self.ws = Path(ws).resolve()
         (self.ws / "audit").mkdir(parents=True, exist_ok=True)
         self.path = self.ws / "audit" / filename
         self._lock = threading.RLock()
+        self._key: bytes = b""
+        self._hmac_from = 1
+        self.degraded = False
+        self.degraded_reason = ""
+        self.startup_issue = ""
+        self.startup_repaired = 0
+        self._anchor_broken = False
         try:
             error_log.install_hooks(self.ws)
         except Exception as e:
             error_log.swallow("audit_log.AuditLogger.__init__", e)
         try:
             self.db = lh_db.connect(self.ws)
-            lh_db.import_audit(self.db, self.path)
         except Exception as e:
             self.db = None
             error_log.report_error("audit", "open_sqlite", e, level="error")
-        self._seq, self._prev = self._resume()
+            self._mark_degraded(f"sqlite open failed: {type(e).__name__}: {str(e)[:120]}")
+        self._init_integrity()
 
-    def _resume(self) -> tuple[int, str]:
-        if self.db is not None:
+    def _mark_degraded(self, reason: str) -> None:
+        self.degraded = True
+        self.degraded_reason = str(reason or "")[:300]
+
+    def integrity_status(self) -> dict:
+        return {"degraded": bool(self.degraded),
+                "reason": self.degraded_reason,
+                "hmac": bool(self._key),
+                "anchor_path": str(audit_integrity.anchor_path(self.ws))}
+
+    def _init_integrity(self) -> None:
+        try:
+            self._key = audit_integrity.load_or_create_key(self.ws, allow_create=True)
+        except Exception as e:
+            error_log.report_error("audit", "load_hmac_key", e, level="error")
+            self._key = b""
+        if not self._key:
+            self._mark_degraded("hmac key unavailable; plain hash chain only")
+
+        records, parse_err = _read_jsonl_records(self.path)
+        anchor = audit_integrity.read_anchor(self.ws)
+        tail_seq, tail_hash, first_hmac_seq = 0, "0" * 64, 0
+        for rec in records:
             try:
-                seq, prev = lh_db.max_audit(self.db)
-                if seq > 0:
-                    return seq, prev
+                rseq = int(rec.get("seq", 0) or 0)
+            except Exception:
+                rseq = 0
+            if rseq > tail_seq:
+                tail_seq = rseq
+                tail_hash = str(rec.get("hash") or tail_hash)
+            if rec.get("hmac") and not first_hmac_seq:
+                first_hmac_seq = rseq
+
+        if anchor is not None:
+            try:
+                self._hmac_from = max(1, int(anchor.get("hmac_from") or 1))
+            except Exception:
+                self._hmac_from = 1
+        elif first_hmac_seq:
+            self._hmac_from = first_hmac_seq
+        elif tail_seq > 0:
+            # 旧数据迁移：已有记录是纯哈希链，从下一条新事件开始加 HMAC
+            self._hmac_from = tail_seq + 1
+        else:
+            self._hmac_from = 1
+
+        # 迁移/启动校验：尚无锚点时允许旧的纯哈希链（hmac_from=None 不做强制）
+        ok_jsonl, err_jsonl = _verify_records(
+            records, "jsonl", self._key,
+            self._hmac_from if anchor is not None else None)
+        if parse_err:
+            ok_jsonl, err_jsonl = False, parse_err
+
+        # JSONL 是主记录：合法时把 SQLite 缺失的行补齐（镜像修复）。
+        # SQLite 多出/不一致的行不在这里掩盖，由 verify_chain 报告。
+        if ok_jsonl and self.db is not None:
+            try:
+                n = lh_db.sync_audit(self.db, self.path)
+                if n:
+                    self.startup_repaired = n
+            except Exception as e:
+                error_log.report_error("audit", "sync_sqlite", e, level="error")
+                self._mark_degraded(f"sqlite sync failed: {type(e).__name__}: {str(e)[:120]}")
+
+        # 旧数据迁移：没有锚点时，合法链立即写入外部锚点（hmac_from = 下一条 seq）
+        if anchor is None and tail_seq > 0 and ok_jsonl:
+            try:
+                audit_integrity.write_anchor(
+                    self.ws, seq=tail_seq, hash_=tail_hash,
+                    hmac_from=self._hmac_from, key=self._key)
+                anchor = audit_integrity.read_anchor(self.ws)
+            except Exception as e:
+                error_log.report_error("audit", "write_anchor", e, level="error")
+                self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
+
+        # 已有锚点时先核对当前链与锚点：截断/回滚/锚点被改过时不要用新事件把锚点覆盖掉，
+        # 否则会把被截断的证据洗掉。发现异常就标记 broken，后续 log() 不再更新锚点。
+        if anchor is not None and ok_jsonl:
+            ok_a, err_a = audit_integrity.verify_anchor(anchor, self._key)
+            if not ok_a:
+                self._anchor_broken = True
+                self.startup_issue = self.startup_issue or f"anchor invalid: {err_a}"
+            else:
+                try:
+                    aseq = int(anchor.get("seq", 0) or 0)
+                    ahash = str(anchor.get("hash") or "")
+                except Exception:
+                    aseq, ahash = -1, ""
+                if aseq < 0:
+                    self._anchor_broken = True
+                    self.startup_issue = self.startup_issue or "anchor fields invalid"
+                elif aseq > tail_seq:
+                    self._anchor_broken = True
+                    self.startup_issue = self.startup_issue or (
+                        f"tail truncated or rolled back: anchor seq {aseq} > chain last seq {tail_seq}")
+                elif aseq > 0 and (aseq - 1 >= len(records)
+                                   or str(records[aseq - 1].get("hash") or "") != ahash):
+                    self._anchor_broken = True
+                    self.startup_issue = self.startup_issue or f"anchor mismatch at seq {aseq}"
+            if self._anchor_broken:
+                self._mark_degraded(f"anchor integrity: {self.startup_issue}")
+
+        if not ok_jsonl:
+            self.startup_issue = err_jsonl or "jsonl chain invalid"
+            try:
+                error_log.report_error("audit", "startup_verify",
+                                       self.startup_issue, level="error")
+            except Exception as e:
+                error_log.swallow("audit_log.AuditLogger._init_integrity", e)
+
+        # 恢复 seq / prev：JSONL 为主；JSONL 为空时回退 SQLite
+        if records:
+            self._seq, self._prev = tail_seq, tail_hash
+        elif self.db is not None:
+            try:
+                seq_db, prev_db = lh_db.max_audit(self.db)
+                self._seq, self._prev = (seq_db, prev_db) if seq_db > 0 else (0, "0" * 64)
             except Exception as e:
                 error_log.report_error("audit", "resume_db", e, level="error")
-        if not self.path.exists():
-            return 0, "0" * 64
-        seq, prev = 0, "0" * 64
-        try:
-            with self.path.open("r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rec = json.loads(line)
-                    seq = int(rec.get("seq", seq))
-                    prev = str(rec.get("hash", prev))
-        except Exception as e:
-            error_log.report_error("audit", "resume_jsonl", e, level="error")
-        return seq, prev
+                self._seq, self._prev = 0, "0" * 64
+        else:
+            self._seq, self._prev = 0, "0" * 64
 
     def log(self, event: str, *, session_id: str = "", actor: str = "system",
             data: dict | None = None, run_id: str | None = None) -> dict:
-        """追加一条事件。返回写入的记录（含 hash）。
+        """追加一条事件。返回写入的记录（含 hash 与 hmac）。
 
         run_id=None 时自动取当前线程的 thread-local（后台子任务设置）；
-        显式传 "" 可强制不带 run_id。hash 链包含该字段，防篡改自动覆盖。"""
+        显式传 "" 可强制不带 run_id。hash 链包含该字段，防篡改自动覆盖。
+        写 JSONL 失败时不推进 seq/prev、不写 SQLite，并标记 degraded；
+        写 SQLite / 锚点失败时 JSONL 已落盘，标记 degraded 供界面与 verify 告警。"""
         with self._lock:
-            self._seq += 1
+            new_seq = self._seq + 1
             rid = current_run_id() if run_id is None else run_id
             rec: dict[str, Any] = {
-                "seq": self._seq,
+                "seq": new_seq,
                 "ts": round(time.time(), 3),
                 "ts_local": ts_local(),
                 "event": event,
@@ -153,30 +324,43 @@ class AuditLogger:
                 "data": data or {},
                 "prev_hash": self._prev,
             }
-            payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
-                                 separators=(",", ":"))
+            payload = audit_integrity.canonical_record(rec)
             h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
             rec["hash"] = h
+            if self._key:
+                rec["hmac"] = audit_integrity.record_hmac(rec, self._key)
             try:
                 with self.path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     f.flush()
                     os.fsync(f.fileno())
             except Exception as e:
+                self._mark_degraded(f"jsonl write failed: {type(e).__name__}: {str(e)[:120]}")
                 error_log.report_error("audit", "write_jsonl", e,
                                        level="error", session_id=session_id,
                                        extra={"event": event})
+                return rec
+            self._seq, self._prev = new_seq, h
             if self.db is not None:
                 try:
-                    lh_db.insert_audit(self.db, rec)
-                    lh_db.commit(self.db)
+                    if not lh_db.insert_audit(self.db, rec):
+                        raise RuntimeError("insert_audit returned False")
+                    self.db.commit()
                 except Exception as e:
+                    self._mark_degraded(f"sqlite write failed: {type(e).__name__}: {str(e)[:120]}")
                     error_log.report_error("audit", "write_sqlite", e,
                                            level="error", session_id=session_id,
                                            extra={"event": event})
-            self._prev = h
+            if not self._anchor_broken:
+                try:
+                    audit_integrity.write_anchor(self.ws, seq=new_seq, hash_=h,
+                                                 hmac_from=self._hmac_from, key=self._key)
+                except Exception as e:
+                    self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
+                    error_log.report_error("audit", "write_anchor", e,
+                                           level="error", session_id=session_id,
+                                           extra={"event": event})
             return rec
-
 
 _AUDITORS: dict[str, AuditLogger] = {}
 
@@ -220,59 +404,110 @@ def read_events(ws: Path, limit: int = 200) -> list[dict]:
 
 
 def verify_chain(ws: Path) -> dict:
-    """校验哈希链：SQLite 优先，JSONL 兼容回退。"""
+    """校验审计链：JSONL 与 SQLite 双写一致性 + HMAC + data/ 之外的外部锚点。
+
+    不修改任何文件；返回 {"ok", "count", "error", "anchored", "hmac", "anchor_seq"}。
+    """
     ws = Path(ws).resolve()
+    result: dict[str, Any] = {"ok": False, "count": 0, "error": "",
+                              "anchored": False, "hmac": False, "anchor_seq": 0}
     try:
-        conn = lh_db.connect(ws)
-        records = lh_db.all_audit(conn) if lh_db.count_audit(conn) > 0 else []
+        jsonl_path = ws / "audit" / "events.jsonl"
+        if jsonl_path.exists():
+            records, parse_err = _read_jsonl_records(jsonl_path)
+        else:
+            records, parse_err = [], ""
+        if parse_err:
+            result["error"] = parse_err
+            return result
+        key = audit_integrity.load_key(ws)
+        anchor = audit_integrity.read_anchor(ws)
+        hmac_from = None
+        if anchor is not None:
+            ok_a, err_a = audit_integrity.verify_anchor(anchor, key)
+            if not ok_a:
+                result["error"] = err_a
+                return result
+            try:
+                hmac_from = max(1, int(anchor.get("hmac_from") or 1))
+                result["anchor_seq"] = int(anchor.get("seq", 0) or 0)
+            except Exception:
+                result["error"] = "anchor fields invalid"
+                return result
+            result["anchored"] = True
+
+        # 1) JSONL 自身的链
         if records:
-            prev, seq, count = "0" * 64, 0, 0
-            for rec in records:
-                h = rec.pop("hash", None)
-                payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":"))
-                expect = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-                if h != expect:
-                    return {"ok": False, "count": count,
-                            "error": f"seq {rec.get('seq')}: hash mismatch"}
-                if rec.get("prev_hash") != prev:
-                    return {"ok": False, "count": count,
-                            "error": f"seq {rec.get('seq')}: prev_hash mismatch"}
-                if int(rec.get("seq", -1)) != seq + 1:
-                    return {"ok": False, "count": count,
-                            "error": f"seq {rec.get('seq')}: seq mismatch"}
-                prev, seq, count = h, seq + 1, count + 1
-            return {"ok": True, "count": count, "error": ""}
+            ok, err = _verify_records(records, "jsonl", key, hmac_from)
+            if not ok:
+                result["error"] = err
+                return result
+            result["hmac"] = any(isinstance(r, dict) and r.get("hmac") for r in records)
+
+        # 2) SQLite 镜像自身的链
+        db_records: list[dict] = []
+        if lh_db.db_path(ws).exists():
+            try:
+                conn = lh_db.connect(ws)
+                try:
+                    db_records = lh_db.all_audit(conn)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception as e:
+                        error_log.swallow("audit_log.verify_chain.close", e)
+            except Exception as e:
+                error_log.report_error("audit", "verify_db", e, level="error")
+                result["error"] = f"sqlite read failed: {type(e).__name__}: {str(e)[:120]}"
+                return result
+        if db_records:
+            ok, err = _verify_records(db_records, "sqlite", key, hmac_from)
+            if not ok:
+                result["error"] = err
+                return result
+
+        # 3) 双写一致性：两份必须逐条对齐（不静默偏向 SQLite）
+        if len(records) != len(db_records):
+            result["error"] = (f"sqlite/jsonl mismatch: jsonl={len(records)} "
+                               f"sqlite={len(db_records)}")
+            return result
+        for i, (jr, sr) in enumerate(zip(records, db_records), 1):
+            if (str(jr.get("seq")) != str(sr.get("seq"))
+                    or str(jr.get("hash") or "") != str(sr.get("hash") or "")
+                    or audit_integrity.canonical_record(jr)
+                    != audit_integrity.canonical_record(sr)):
+                result["error"] = (f"sqlite/jsonl mismatch at record {i} "
+                                   f"(seq {jr.get('seq')})")
+                return result
+
+        count = len(records)
+
+        # 4) 外部锚点：截断/回滚/重算锚点之前的记录都会在这里对不上
+        if anchor is None:
+            if count > 0:
+                result["error"] = "external anchor missing"
+                return result
+        else:
+            aseq = int(result["anchor_seq"])
+            ahash = str(anchor.get("hash") or "")
+            if aseq > count:
+                result["error"] = (f"tail truncated or rolled back: anchor seq {aseq} "
+                                   f"> chain last seq {count}")
+                return result
+            if aseq > 0:
+                rec = records[aseq - 1]
+                if str(rec.get("hash") or "") != ahash:
+                    result["error"] = f"anchor mismatch at seq {aseq}"
+                    return result
+
+        result["ok"] = True
+        result["count"] = count
+        if count == 0:
+            result["error"] = "no events yet"
+        return result
     except Exception as e:
-        error_log.report_error("audit", "verify_db", e, level="error")
-    path = ws / "audit" / "events.jsonl"
-    if not path.exists():
-        return {"ok": True, "count": 0, "error": "no events yet"}
-    prev, seq, count = "0" * 64, 0, 0
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            for lineno, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                h = rec.pop("hash", None)
-                payload = json.dumps(rec, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":"))
-                expect = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-                if h != expect:
-                    return {"ok": False, "count": count,
-                            "error": f"line {lineno}: hash mismatch"}
-                if rec.get("prev_hash") != prev:
-                    return {"ok": False, "count": count,
-                            "error": f"line {lineno}: prev_hash mismatch"}
-                if int(rec.get("seq", -1)) != seq + 1:
-                    return {"ok": False, "count": count,
-                            "error": f"line {lineno}: seq mismatch"}
-                prev, seq, count = h, seq + 1, count + 1
-    except Exception as e:
-        return {"ok": False, "count": count, "error": f"{type(e).__name__}: {e}"}
-    return {"ok": True, "count": count, "error": ""}
+        result["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        return result
 
 
 # ---------------- logging 捕获（warning 不再只走 stderr） ----------------

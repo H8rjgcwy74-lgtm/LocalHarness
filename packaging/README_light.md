@@ -198,8 +198,8 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `workspace/` | **自由读写区**，agent 可自建项目子目录 | 读写 + 建目录 + 删文件 |
 | `skills/` | skill（SKILL.md），含内置增强 + 社区 | **只读**；内置增强可信、社区不可信 |
 | `references/` | 参考资料 | **只读** |
-| `harness.db` | SQLite 主库：消息、审计事件（WAL）；JSONL 作为导出/兼容快照 | 保护，agent 不可读 |
-| `audit/` | 审计事件 `events.jsonl`（导出/兼容） / `warnings.log` / `session_trash/` | 保护，agent 不可读 |
+| `harness.db` | SQLite 主库：消息存储；审计事件镜像（WAL）；审计事件以 `audit/events.jsonl` 为主记录 | 保护，agent 不可读 |
+| `audit/` | 审计事件 `events.jsonl`（主记录，带 HMAC / 外部锚定） / `warnings.log` / `session_trash/` | 保护，agent 不可读 |
 | `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容） | 保护，agent 不可读 |
 | `logs/` | `errors.jsonl`（未预期错误 + traceback）、`swallowed.jsonl`（被 except 吞掉的异常，限流聚合、轮转）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
 | `memory/` | 长期记忆：`main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **只读**；唯一写入口是记忆工具与面板 |
@@ -208,7 +208,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `cloud_cache/` | 云调用缓存 | 内部 |
 | `doc_cache/` | 文档解析缓存 | 内部 |
 
-`harness.db` 是消息与审计事件的主存储（SQLite WAL）；`sessions/*.jsonl` 与 `audit/events.jsonl` 保留为导出/兼容快照，首次启动会自动导入旧记录。普通运行错误写 `logs/errors.jsonl`（带 traceback），预期降级写 `logs/harness.log`；被 `except` 吞掉的异常统一记到 `logs/swallowed.jsonl`（同一位置每分钟最多原样 3 条、其余聚合计数）；安全/权限事件仍只进审计链。
+`harness.db` 是消息的主存储（SQLite WAL），`sessions/*.jsonl` 保留为导出/兼容快照。**审计事件以 `audit/events.jsonl` 为主记录**（追加 + fsync + HMAC），SQLite `audit_events` 作为查询镜像并在启动时按 JSONL 补齐缺失行，`verify_chain` 同时核对两份记录与链。普通运行错误写 `logs/errors.jsonl`（带 traceback），预期降级写 `logs/harness.log`；被 `except` 吞掉的异常统一记到 `logs/swallowed.jsonl`（同一位置每分钟最多原样 3 条、其余聚合计数）；安全/权限事件仍只进审计链。
 
 路径 `resolve()` 后校验在 workspace 内；`../` 和 symlink 逃逸拒绝。`audit/`、`sessions/` 和 `logs/` 对 agent 连读都不开放（防篡改、防止历史与内部错误外带）。`mcp_logs/`（以及 `mcp.json`、`.env`）与用户数据目录同级，不在 workspace 内，对 agent 不可读写。
 
@@ -257,11 +257,11 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 ## 审计日志（全部落盘，可校验）
 
-- `data/audit/events.jsonl` 是统一事件流：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash`。**每条都挂在前一条的哈希上**，改一行或删一行都会让 `verify_chain()` 失败。
+- `data/audit/events.jsonl` 是统一事件流（主记录）：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`。**每条都挂在前一条的哈希上并带 HMAC 签名**；SQLite `audit_events` 是镜像。`verify_chain()` 同时核对两份记录与链：可发现单条修改、中间删除、seq/prev 不连续、双写不一致；**尾部截断与回滚**由 `data/` 之外的外部锚点（`audit_state/`，HMAC 密钥在 macOS 系统钥匙串或 0600 状态文件）发现，没有密钥无法重算带签名的链。
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
-- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。
+- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
 
 ## read_document：读 PDF / Word / PPT / Excel
 
@@ -514,6 +514,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 | 禁区 | 原因 |
 |---|---|
 | `audit/`（审计日志） | 防篡改 |
+| `audit_state/`（外部锚点与 HMAC 密钥状态目录，在 `data/` 之外） | 防篡改审计锚点、防重算整条链 |
 | `sessions/`（会话历史） | 防篡改、防历史外带 |
 | `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
 | `mcp.json` / `mcp_logs/`（与 `.env` 同级） | 防 agent 自己勾工具、换 server 命令（等于自我提权 + 任意命令执行） |
