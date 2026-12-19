@@ -519,6 +519,8 @@ The video presets are the official **Wan 2.1 1.3B** workflows: model names `Wan2
 
 ComfyUI, the local model server and TTS do not run inside the app; the app only probes them, lists their models, and runs declared commands:
 
+- **Get a local backend** (new in v1.0.6-BETA): the "Get a local backend" section at the bottom of this page lists LM Studio / Ollama / llama.cpp / vLLM / ComfyUI and classifies each as Running / Installed, not running / Not installed using local port probes and common install paths. A running engine can fill its OpenAI-compatible URL into `LOCAL_BASE_URL` in one click (ComfyUI fills `MEDIA_BASE_URL`); missing ones offer official website / repository links, a copyable install command for the current platform, and "Ask the assistant" (only pre-fills the request in the message box for you to review and send). The app never downloads or installs anything itself; the catalogue lives in `backend_guide.py`.
+
 - Each row shows running state, ComfyUI queue depth, free RAM and PID. Start / stop / free memory / logs run the commands declared on this machine (argv, never a shell). **Starting needs no terminal**; output is appended to the backend log, and processes the app started get a PID so the Stop button works.
 - "View models…" opens a list of only the models you may need to fill in, each labelled with its target field (`Media · Model`, `Media · Video model`, `Media · Video CLIP`, ...). Double-click a row to copy the name and paste it into that field. The page has a fixed height and **needs no scrolling**.
 - Processes started outside the app without a stop command can only be observed; configure `BACKEND_COMFY_STOP` to take over. Status comes from probing, and "the process is up" is shown separately from "the model is loaded".

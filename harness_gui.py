@@ -31,6 +31,7 @@ import config_store
 import error_log
 import font_manager
 import backends as _backends
+import backend_guide
 import skill_manager
 import tts
 import file_bridge
@@ -3296,6 +3297,20 @@ class HarnessGUI:
         self._backend_rows = {}
         self._backend_sigs = {}
         self._backend_order = []
+        # 获取本地后端：探测运行中的推理引擎，并给未安装者提供官方入口与安装命令
+        guide = tk.Frame(card, bg=CARD)
+        guide.pack(fill="x", padx=18, pady=(6, 4))
+        tk.Label(guide, text=t("guide.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 12, "bold")).pack(anchor="w")
+        tk.Label(guide, text=t("guide.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=680).pack(anchor="w", pady=(2, 6))
+        self._guide_rows_frame = tk.Frame(guide, bg=CARD)
+        self._guide_rows_frame.pack(fill="x", anchor="n")
+        self._guide_sig_value = None
+        tk.Label(self._guide_rows_frame, text=t("guide.checking"), bg=CARD,
+                 fg=MUTED, font=(UI_FONT, 9)).pack(anchor="w")
+        self._bind_backend_wheel(guide)
         opt = tk.Frame(card, bg=CARD)
         opt.pack(fill="x", padx=18, pady=(8, 12))
         for key, label, hint in (
@@ -3331,6 +3346,155 @@ class HarnessGUI:
         for c in widget.winfo_children():
             self._bind_backend_wheel(c)
 
+    # ---------------- 获取本地后端（设置 → 后端 下方） ----------------
+    @staticmethod
+    def _guide_sig_of(items: list) -> str:
+        keys = ("id", "state", "endpoint", "found_at", "command")
+        return json.dumps([[i.get(k) for k in keys] for i in items],
+                          ensure_ascii=False)
+
+    def _render_guide(self, items: list):
+        frame = getattr(self, "_guide_rows_frame", None)
+        if frame is None:
+            return
+        items = list(items or [])
+        sig = self._guide_sig_of(items)
+        if sig == getattr(self, "_guide_sig_value", None):
+            return
+        self._guide_sig_value = sig
+        for w in list(frame.winfo_children()):
+            try:
+                w.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_guide", e)
+        if not items:
+            tk.Label(frame, text=t("guide.checking"), bg=CARD, fg=MUTED,
+                     font=(UI_FONT, 9)).pack(anchor="w")
+            return
+        last_group = None
+        for info in items:
+            grp = str(info.get("group") or "")
+            if grp and grp != last_group:
+                tk.Label(frame, text=t("guide.group." + grp), bg=CARD, fg=MUTED,
+                         font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(4, 2))
+                last_group = grp
+            self._build_guide_row(frame, info).pack(fill="x", pady=(0, 8))
+        self._bind_backend_wheel(frame)
+
+    def _build_guide_row(self, parent: tk.Frame, info: dict) -> tk.Frame:
+        eid = str(info.get("id") or "")
+        state = str(info.get("state") or "missing")
+        endpoint = str(info.get("endpoint") or "")
+        found_at = str(info.get("found_at") or "")
+        command = str(info.get("command") or "")
+        url = str(info.get("url") or "")
+        repo = str(info.get("repo") or "")
+        row = tk.Frame(parent, bg=CARD)
+        head = tk.Frame(row, bg=CARD)
+        head.pack(fill="x")
+        title = tk.Frame(head, bg=CARD)
+        title.pack(side="left", anchor="w")
+        tk.Label(title, text=str(info.get("name") or eid), bg=CARD, fg=TEXT,
+                 font=(UI_FONT, 11, "bold")).pack(side="left")
+        if state == "running":
+            st, fg = t("guide.state.running"), CYAN_DARK
+        elif state == "installed":
+            st, fg = t("guide.state.installed"), MUTED
+        else:
+            st, fg = t("guide.state.missing"), MUTED
+        tk.Label(title, text="● " + st, bg=CARD, fg=fg,
+                 font=(UI_FONT, 9, "bold")).pack(side="left", padx=(8, 0))
+        if state == "running":
+            self._btn(head, t("guide.fill"),
+                      lambda i=info: self._guide_fill(i),
+                      parent_bg=CARD, radius=8, padx=10,
+                      pady=4).pack(side="right", padx=(6, 0))
+        else:
+            if state == "missing":
+                self._btn(head, t("guide.ask"),
+                          lambda i=info: self._guide_ask(i),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+            if command and state == "missing":
+                self._btn(head, t("guide.copy_cmd"),
+                          lambda c=command: self._guide_copy_cmd(c),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+            if repo and repo != url:
+                self._btn(head, "GitHub",
+                          lambda u=repo: self._guide_open(u),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+            if url:
+                self._btn(head, t("guide.open"),
+                          lambda u=url: self._guide_open(u),
+                          parent_bg=CARD, radius=8, padx=10,
+                          pady=4).pack(side="right", padx=(6, 0))
+        tk.Label(row, text=t("guide.desc." + eid), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), anchor="w", justify="left",
+                 wraplength=700).pack(anchor="w", pady=(1, 0))
+        if state == "running" and endpoint:
+            tk.Label(row, text=t("guide.endpoint", url=endpoint), bg=CARD,
+                     fg=CYAN_DARK, font=(UI_FONT, 9),
+                     anchor="w").pack(anchor="w", pady=(1, 0))
+        elif state == "installed" and found_at:
+            line = t("guide.installed_at", path=found_at)
+            hint = t("guide.start." + eid)
+            if hint:
+                line += " · " + hint
+            tk.Label(row, text=line, bg=CARD, fg=MUTED, font=(UI_FONT, 9),
+                     anchor="w", justify="left",
+                     wraplength=700).pack(anchor="w", pady=(1, 0))
+        return row
+
+    def _guide_fill(self, info: dict):
+        field = str(info.get("fill_field") or "")
+        url = str(info.get("endpoint") or "")
+        var = self.setting_vars.get(field) if field else None
+        if var is None or not url:
+            return
+        var.set(url)
+        self._toast(t("guide.filled", url=url))
+
+    def _guide_open(self, url: str):
+        try:
+            if re.match(r"^https?://", str(url or ""), re.I):
+                webbrowser.open(url)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._guide_open", e)
+
+    def _guide_copy_cmd(self, command: str):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(command)
+            self._toast(t("guide.copied_cmd"))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._guide_copy_cmd", e)
+
+    def _guide_ask(self, info: dict):
+        """把安装请求预填到对话框，由用户检查后自己发送。"""
+        entry = getattr(self, "entry", None)
+        if entry is None:
+            return
+        name = str(info.get("name") or info.get("id") or "")
+        prompt = t("guide.ask_prompt", name=name, url=str(info.get("url") or ""))
+        try:
+            self._show_tab("chat")
+            cur = entry.get("1.0", "end").strip()
+            if cur == t("entry.placeholder"):
+                cur = ""
+            if cur:
+                entry.insert("end", "\n" + prompt)
+            else:
+                entry.delete("1.0", "end")
+                entry.insert("1.0", prompt)
+            entry.configure(fg=TEXT)
+            self._entry_render_links()
+            entry.focus_set()
+            self._toast(t("guide.asked"))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._guide_ask", e)
+
     def _refresh_backends(self, silent: bool = False):
         # 防重入：上一次探测还没回来就跳过这次，避免后台线程堆积
         if getattr(self, "_backend_probing", False):
@@ -3338,10 +3502,16 @@ class HarnessGUI:
         self._backend_probing = True
 
         def _run():
+            guide = []
             try:
                 import backends
                 vals = config_store.read_values(self.env_path)
                 st = backends.status_all(vals, self.ws)
+                try:
+                    guide = backend_guide.scan(vals)
+                except Exception as e:
+                    error_log.swallow("harness_gui._refresh_backends.guide", e)
+                    guide = []
                 # 上次为媒体休眠、现在 LLM 服务已在跑：补一次唤醒并清状态
                 try:
                     llm_up = any(x.get("name") == "llm" and x.get("running")
@@ -3365,7 +3535,7 @@ class HarnessGUI:
             except Exception as e:
                 st = [{"name": "error", "running": False,
                        "error": f"{type(e).__name__}: {str(e)[:160]}"}]
-            self.q.put(("backend_ui", ("probe", st)))
+            self.q.put(("backend_ui", ("probe", st, guide)))
 
         threading.Thread(target=_run, daemon=True, name="backend-probe").start()
 
@@ -7173,6 +7343,7 @@ class HarnessGUI:
                     if act == "probe":
                         self._backend_probing = False
                         self._render_backends(payload[1] if len(payload) > 1 else [])
+                        self._render_guide(payload[2] if len(payload) > 2 else [])
                     elif act == "done":
                         _, action, name, res = payload
                         res = res or {}

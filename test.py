@@ -29,6 +29,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 
 import error_log
 import harness_core as hc
+import backend_guide
 import lh_db
 import build_app
 import make_app
@@ -1090,6 +1091,156 @@ class BackendTests(Base):
         allowed = names(hc.build_tools(self.ws, hc.CloudBridge(self.ws),
                                        allow_backend=True))
         self.assertIn("backend_control", allowed)
+
+
+class BackendGuideTests(unittest.TestCase):
+    """获取本地后端：目录元数据、探测状态判定、官方链接与命令（全部离线）。"""
+
+    def test_catalog_has_official_https_links_and_valid_fields(self):
+        import backend_guide as bg
+        ids = [e["id"] for e in bg.ENGINES]
+        self.assertEqual(len(ids), len(set(ids)))
+        for e in bg.ENGINES:
+            self.assertTrue(e["name"])
+            self.assertIn(e["group"], ("llm", "media"))
+            self.assertTrue(e["url"].startswith("https://"), e["url"])
+            self.assertIn(e["fill_field"], ("LOCAL_BASE_URL", "MEDIA_BASE_URL"))
+            cmds = bg.INSTALL_COMMANDS.get(e["id"], {})
+            self.assertTrue(cmds, e["id"])
+            self.assertTrue(all(v.strip() for v in cmds.values()))
+            for plat in ("darwin", "win32", "linux"):
+                self.assertIsInstance(bg.install_command(e["id"], plat), str)
+        self.assertEqual(bg.install_command("ollama", "linux"),
+                         "curl -fsSL https://ollama.com/install.sh | sh")
+        self.assertEqual(bg.install_command("lmstudio", "darwin"),
+                         "brew install --cask lm-studio")
+        self.assertEqual(bg.install_command("vllm", "darwin"), "")
+        self.assertEqual(bg.install_command("vllm", "linux"), "pip install vllm")
+        self.assertEqual(bg.install_command("nope", "darwin"), "")
+
+    def test_catalog_i18n_keys_exist(self):
+        import backend_guide as bg
+        import i18n
+        for e in bg.ENGINES:
+            for prefix in ("guide.desc.", "guide.start."):
+                k = prefix + e["id"]
+                self.assertIn(k, i18n.TEXT, k)
+                self.assertTrue(i18n.TEXT[k].get("zh"))
+                self.assertTrue(i18n.TEXT[k].get("en"))
+
+    def test_scan_states_running_installed_missing(self):
+        import backend_guide as bg
+        miss = lambda vals: (False, "")
+        probe = {
+            "lmstudio": miss,
+            "ollama": lambda vals: (True, "http://127.0.0.1:11434/v1"),
+            "llamacpp": miss,
+            "vllm": miss,
+            "comfyui": miss,
+        }
+        none = lambda vals: ""
+        installed = {
+            "lmstudio": lambda vals: "/Applications/LM Studio.app",
+            "ollama": lambda vals: "/usr/local/bin/ollama",  # running 优先
+            "llamacpp": none,
+            "vllm": none,
+            "comfyui": lambda vals: "/Users/x/ComfyUI",
+        }
+        out = bg.scan({}, platform="darwin", probe=probe, installed=installed)
+        by = {x["id"]: x for x in out}
+        self.assertEqual([x["id"] for x in out], [e["id"] for e in bg.ENGINES])
+        self.assertEqual(by["ollama"]["state"], "running")
+        self.assertEqual(by["ollama"]["endpoint"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(by["ollama"]["fill_field"], "LOCAL_BASE_URL")
+        self.assertEqual(by["ollama"]["command"], "brew install ollama")
+        self.assertEqual(by["lmstudio"]["state"], "installed")
+        self.assertEqual(by["lmstudio"]["found_at"], "/Applications/LM Studio.app")
+        self.assertEqual(by["lmstudio"]["endpoint"], "")
+        self.assertEqual(by["comfyui"]["state"], "installed")
+        self.assertEqual(by["comfyui"]["fill_field"], "MEDIA_BASE_URL")
+        self.assertEqual(by["comfyui"]["command"],
+                         "git clone https://github.com/comfyanonymous/ComfyUI")
+        self.assertEqual(by["llamacpp"]["state"], "missing")
+        self.assertEqual(by["vllm"]["state"], "missing")
+        self.assertEqual(by["vllm"]["command"], "")
+
+        def bad(vals):
+            raise RuntimeError("boom")
+        boom = {e["id"]: bad for e in bg.ENGINES}
+        out2 = bg.scan({}, platform="linux", probe=boom, installed={})
+        self.assertTrue(all(x["state"] == "missing" for x in out2))
+        self.assertTrue(all(x["endpoint"] == "" for x in out2))
+        self.assertEqual(next(x for x in out2 if x["id"] == "ollama")["command"],
+                         "curl -fsSL https://ollama.com/install.sh | sh")
+
+    def test_probes_use_local_endpoints_only(self):
+        import backend_guide as bg
+        calls = []
+
+        def fake_get(url, timeout=0.6):
+            calls.append(url)
+            if url == "http://127.0.0.1:4123/v1/models":
+                return {"data": []}
+            if url == "http://127.0.0.1:11434/api/tags":
+                return {"models": []}
+            if url == "http://127.0.0.1:8080/health":
+                return {"status": "ok"}
+            if url == "http://127.0.0.1:8000/v1/models":
+                return {"data": [{"id": "m"}]}
+            if url == "http://127.0.0.1:8188/system_stats":
+                return {"system": {"ram_free": 1}, "devices": []}
+            raise OSError("refused")
+
+        with mock.patch.object(bg, "_get_json", fake_get):
+            ok, ep = bg._probe_lmstudio({"LOCAL_BASE_URL": "http://127.0.0.1:4123/v1"})
+            self.assertTrue(ok)
+            self.assertEqual(ep, "http://127.0.0.1:4123/v1")
+            ok, ep = bg._probe_ollama({})
+            self.assertTrue(ok)
+            self.assertEqual(ep, "http://127.0.0.1:11434/v1")
+            ok, ep = bg._probe_llamacpp({})
+            self.assertTrue(ok)
+            self.assertEqual(ep, "http://127.0.0.1:8080/v1")
+            ok, ep = bg._probe_vllm({})
+            self.assertTrue(ok)
+            self.assertEqual(ep, "http://127.0.0.1:8000/v1")
+            ok, ep = bg._probe_comfyui({})
+            self.assertTrue(ok)
+            self.assertEqual(ep, "http://127.0.0.1:8188")
+            # 远端 Base URL 不会被当作本机后端探测
+            calls.clear()
+            ok, ep = bg._probe_lmstudio({"LOCAL_BASE_URL": "https://api.example.com/v1"})
+            self.assertFalse(ok)
+            self.assertEqual(ep, "")
+            self.assertNotIn("https://api.example.com/v1/models", calls)
+
+    def test_installed_detection_and_url_helpers(self):
+        import backend_guide as bg
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "lms"
+            p.write_text("", encoding="utf-8")
+            self.assertEqual(bg._first_existing([pathlib.Path(td) / "missing", p]),
+                             str(p))
+            self.assertEqual(bg._first_existing([pathlib.Path(td) / "missing", ""]), "")
+        self.assertFalse(bg.is_local_url("https://example.com/v1"))
+        self.assertFalse(bg.is_local_url("file:///tmp/x"))
+        self.assertTrue(bg.is_local_url("http://127.0.0.1:1234/v1"))
+        self.assertTrue(bg.is_local_url("http://localhost:11434/v1"))
+        self.assertEqual(bg._as_v1("http://127.0.0.1:1234"), "http://127.0.0.1:1234/v1")
+        self.assertEqual(bg._as_v1("http://127.0.0.1:1234/v1/"),
+                         "http://127.0.0.1:1234/v1")
+
+    def test_gui_guide_helpers_exist(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        for fn in ("_render_guide", "_build_guide_row", "_guide_fill",
+                   "_guide_open", "_guide_copy_cmd", "_guide_ask"):
+            self.assertTrue(callable(getattr(hg.HarnessGUI, fn, None)), fn)
+        sig = hg.HarnessGUI._guide_sig_of([{"id": "ollama", "state": "running"},
+                                           {"id": "vllm", "state": "missing"}])
+        self.assertIn("ollama", sig)
 
 
 class ContextHelperTests(unittest.TestCase):
