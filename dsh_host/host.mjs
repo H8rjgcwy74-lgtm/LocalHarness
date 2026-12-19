@@ -168,21 +168,37 @@ function makeWorkspaceService(workspace) {
     }
     if (real) {
       if (!inside(real)) throw new Error(`workspace symlink escapes workspace: ${rel}`);
-      return p;
+      return real;
     }
-    let parent = path.dirname(p);
-    let parentReal = null;
-    try {
-      parentReal = await fsp.realpath(parent);
-    } catch (_) {
-      parentReal = null;
+    // 目标不存在或 realpath 失败：逐级向上找到真实存在的祖先并校验其真实路径。
+    // 任何悬空软链/无法解析的软链条目都会被拒绝；只返回已验证在 workspace 内的真实路径。
+    let cur = p;
+    while (cur !== base) {
+      let st = null;
+      try {
+        st = await fsp.lstat(cur);
+      } catch (_) {
+        st = null;
+      }
+      if (st) {
+        let realCur = null;
+        try {
+          realCur = await fsp.realpath(cur);
+        } catch (_) {
+          realCur = null;
+        }
+        if (!realCur || !inside(realCur)) {
+          throw new Error(`workspace symlink escapes workspace: ${rel}`);
+        }
+        return path.join(realCur, path.relative(cur, p));
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
-    if (parentReal && !inside(parentReal)) {
-      throw new Error(`workspace parent symlink escapes workspace: ${rel}`);
-    }
-    return p;
+    return path.join(base, path.relative(base, p));
   };
-  // 同步版 realCheck：与异步方法保持同样的 realpath / 软链逃逸检查
+  // 同步版 realCheck：与异步方法保持同样的 realpath / 悬空软链 / 真实路径检查
   const realCheckSync = (rel) => {
     const p = resolveSafe(rel);
     let real = null;
@@ -193,19 +209,33 @@ function makeWorkspaceService(workspace) {
     }
     if (real) {
       if (!inside(real)) throw new Error(`workspace symlink escapes workspace: ${rel}`);
-      return p;
+      return real;
     }
-    const parent = path.dirname(p);
-    let parentReal = null;
-    try {
-      parentReal = fs.realpathSync(parent);
-    } catch (_) {
-      parentReal = null;
+    let cur = p;
+    while (cur !== base) {
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (_) {
+        st = null;
+      }
+      if (st) {
+        let realCur = null;
+        try {
+          realCur = fs.realpathSync(cur);
+        } catch (_) {
+          realCur = null;
+        }
+        if (!realCur || !inside(realCur)) {
+          throw new Error(`workspace symlink escapes workspace: ${rel}`);
+        }
+        return path.join(realCur, path.relative(cur, p));
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
     }
-    if (parentReal && !inside(parentReal)) {
-      throw new Error(`workspace parent symlink escapes workspace: ${rel}`);
-    }
-    return p;
+    return path.join(base, path.relative(base, p));
   };
   return {
     root: base,
@@ -217,7 +247,7 @@ function makeWorkspaceService(workspace) {
     appendFile: async (rel, data, opts) => fsp.appendFile(await realCheck(rel), data, opts),
     exists: async (rel) => {
       try {
-        await fsp.access(resolveSafe(rel));
+        await fsp.access(await realCheck(rel));
         return true;
       } catch (_) {
         return false;

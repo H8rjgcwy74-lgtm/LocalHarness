@@ -95,7 +95,10 @@ def _parse_ts(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        v = float(value)
+        try:
+            v = float(value)
+        except (OverflowError, ValueError, TypeError):
+            return None
         if v != v or v < 0:      # NaN / negative
             return None
         return v / 1000.0 if v > 1e12 else v
@@ -103,7 +106,10 @@ def _parse_ts(value: Any) -> float | None:
     if not s:
         return None
     if re.fullmatch(r"\d+(\.\d+)?", s):
-        v = float(s)
+        try:
+            v = float(s)
+        except (OverflowError, ValueError):
+            return None
         return v / 1000.0 if v > 1e12 else v
     try:
         dt = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
@@ -366,6 +372,23 @@ def _parse_native_zip(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> dict
         ok, err, records = verify_jsonl_bytes(raw)
         if not ok:
             candidates.append(_invalid_candidate("native", sid, row, f"invalid chain: {err}"))
+            continue
+        # 原生包也不许夹带 system/developer 角色消息：会话历史里只应有
+        # human / ai / tool；否则导入后会被当作模型 system prompt 送达（对齐外部适配器策略）。
+        bad_roles: list[str] = []
+        for rec in records:
+            try:
+                m = messages_from_dict([rec.get("data")])[0]
+                mt = str(getattr(m, "type", "") or "").lower()
+            except Exception:
+                mt = ""
+            if mt in ("system", "developer"):
+                bad_roles.append(mt)
+                break
+        if bad_roles:
+            candidates.append(_invalid_candidate(
+                "native", sid, row,
+                "system/developer messages are not allowed in imported sessions"))
             continue
         warnings: list[str] = []
         if row.get("message_count") is not None and int(row.get("message_count", 0) or 0) != len(records):

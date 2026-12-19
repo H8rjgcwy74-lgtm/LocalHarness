@@ -167,6 +167,7 @@ class AuditLogger:
         self.startup_issue = ""
         self.startup_repaired = 0
         self._anchor_broken = False
+        self._key_preexisting = False
         try:
             error_log.install_hooks(self.ws)
         except Exception as e:
@@ -187,9 +188,15 @@ class AuditLogger:
         return {"degraded": bool(self.degraded),
                 "reason": self.degraded_reason,
                 "hmac": bool(self._key),
+                "startup_issue": self.startup_issue,
                 "anchor_path": str(audit_integrity.anchor_path(self.ws))}
 
     def _init_integrity(self) -> None:
+        try:
+            self._key_preexisting = audit_integrity.key_exists(self.ws)
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger._init_integrity.key_exists", e)
+            self._key_preexisting = False
         try:
             self._key = audit_integrity.load_or_create_key(self.ws, allow_create=True)
         except Exception as e:
@@ -243,16 +250,24 @@ class AuditLogger:
                 error_log.report_error("audit", "sync_sqlite", e, level="error")
                 self._mark_degraded(f"sqlite sync failed: {type(e).__name__}: {str(e)[:120]}")
 
-        # 旧数据迁移：没有锚点时，合法链立即写入外部锚点（hmac_from = 下一条 seq）
+        # 旧数据迁移 vs 锚点被删：
+        # 只有「首次升级的旧纯哈希链（无 HMAC 记录，且本次启动前没有 HMAC 密钥）」才允许
+        # 按当前链尾补写锚点。已有 HMAC 记录或密钥早已存在时锚点缺失视为异常，
+        # 不能静默重建，否则删掉锚点即可把截断/伪造的链“洗白”。
         if anchor is None and tail_seq > 0 and ok_jsonl:
-            try:
-                audit_integrity.write_anchor(
-                    self.ws, seq=tail_seq, hash_=tail_hash,
-                    hmac_from=self._hmac_from, key=self._key)
-                anchor = audit_integrity.read_anchor(self.ws)
-            except Exception as e:
-                error_log.report_error("audit", "write_anchor", e, level="error")
-                self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
+            if first_hmac_seq or self._key_preexisting:
+                self._anchor_broken = True
+                self.startup_issue = "external anchor missing"
+                self._mark_degraded("anchor integrity: external anchor missing")
+            else:
+                try:
+                    audit_integrity.write_anchor(
+                        self.ws, seq=tail_seq, hash_=tail_hash,
+                        hmac_from=self._hmac_from, key=self._key)
+                    anchor = audit_integrity.read_anchor(self.ws)
+                except Exception as e:
+                    error_log.report_error("audit", "write_anchor", e, level="error")
+                    self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
 
         # 已有锚点时先核对当前链与锚点：截断/回滚/锚点被改过时不要用新事件把锚点覆盖掉，
         # 否则会把被截断的证据洗掉。发现异常就标记 broken，后续 log() 不再更新锚点。
@@ -282,7 +297,9 @@ class AuditLogger:
                 self._mark_degraded(f"anchor integrity: {self.startup_issue}")
 
         if not ok_jsonl:
-            self.startup_issue = err_jsonl or "jsonl chain invalid"
+            self.startup_issue = self.startup_issue or err_jsonl or "jsonl chain invalid"
+            self._anchor_broken = True
+            self._mark_degraded(f"audit chain invalid: {self.startup_issue}")
             try:
                 error_log.report_error("audit", "startup_verify",
                                        self.startup_issue, level="error")

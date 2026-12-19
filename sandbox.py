@@ -265,9 +265,8 @@ def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
     for p in paths["program_write_deny"]:
         q = _sbpl_quote(str(p))
         lines.append(f'(deny file-write* (subpath "{q}"))')
-    # 启动前 shell 里 export 的变量可能还留在 GUI 主进程 environ 中：
-    # 即使子进程自身环境已清洗，也禁止子进程通过 /proc/<gui_pid>/environ 读回去。
-    lines.append(f'(deny file-read* (literal "/proc/{os.getpid()}/environ"))')
+    # 注：macOS 没有 /proc，environ 遮蔽只在 Linux bwrap 分支实现（见 _bwrap_argv）；
+    # seatbelt 不写无效的 /proc 规则，避免造成“已遮蔽”的假象。
     return "\n".join(lines) + "\n"
 
 

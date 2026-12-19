@@ -6368,8 +6368,10 @@ class HarnessGUI:
                                     if err else t("chain.fail"))
         self.chain_lbl.set_colors(fill=OK_BG if ok else WARN_BG,
                                   fg=CYAN_DARK if ok else WARN_FG)
-        if not ok and not getattr(self, "_audit_warned", False):
-            self._audit_warned = True
+        if ok:
+            self._audit_warn_sig = None
+        elif getattr(self, "_audit_warn_sig", None) != err[:200]:
+            self._audit_warn_sig = err[:200]
             try:
                 self._security_warning(t("chain.startup_fail", e=err[:200]))
             except Exception as e:

@@ -185,6 +185,14 @@ def load_key(ws: Path) -> bytes:
     return load_or_create_key(ws, allow_create=False)
 
 
+def key_exists(ws: Path) -> bool:
+    """只读判断 HMAC 密钥是否已存在（区分首次迁移与锚点被删）。"""
+    ws_r = Path(ws).resolve()
+    if _use_keychain(ws_r) and _keychain_get():
+        return True
+    return bool(_read_key_file(key_file_path(ws_r)))
+
+
 def key_fingerprint(key: bytes) -> str:
     if not key:
         return ""
@@ -275,9 +283,8 @@ def verify_anchor(anchor: dict, key: bytes) -> tuple[bool, str]:
         if not ok:
             return False, "anchor mac mismatch"
     else:
-        # 新版本锚点必带 mac；没有 mac 的锚点只可能是异常/伪造
-        if key:
-            return False, "anchor missing mac"
+        # 新版本锚点必带 mac；没有 mac 的锚点只可能是异常/伪造（fail-closed）
+        return False, "anchor missing mac"
     return True, ""
 
 
