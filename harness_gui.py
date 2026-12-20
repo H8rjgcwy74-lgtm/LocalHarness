@@ -31,6 +31,7 @@ from harness_core import (
 import config_store
 import error_log
 import font_manager
+import sandbox
 import backends as _backends
 import backend_guide
 import session_portability
@@ -3544,6 +3545,27 @@ class HarnessGUI:
         fullB(tk.Label(lower_perm, text=t("perm.auto_readonly_hint"), bg=CARD,
                        fg=MUTED, font=(UI_FONT, 9), justify="left",
                        wraplength=900), pady="hint_y")
+        # 当前实际生效的执行沙箱（写入执行审计的同一模式；Windows 显示 AppContainer/受限令牌）
+        try:
+            _st = sandbox.status(self.ws, config_store.read_values())
+            if _st.effective == "off":
+                if _st.requested == "off":
+                    _mode = t("sandbox.mode.off")
+                    _sfg = MUTED
+                else:
+                    _mode = t("sandbox.mode.none", detail=_st.detail or "-")
+                    _sfg = WARN_FG
+            else:
+                _mode = t("sandbox.mode." + str(_st.provider), detail=_st.detail or "")
+                _sfg = MUTED
+            fullB(tk.Label(lower_perm, text=t("perm.sandbox_status", mode=_mode),
+                           bg=CARD, fg=_sfg, font=(UI_FONT, 9), justify="left",
+                           wraplength=900), pady="hint_y")
+            fullB(tk.Label(lower_perm, text=t("perm.sandbox_hint"), bg=CARD, fg=MUTED,
+                           font=(UI_FONT, 9), justify="left", wraplength=900),
+                  pady="hint_y")
+        except Exception as e:
+            error_log.swallow("harness_gui._build_settings_tab", e)
         # 拦截关键词单独一行
         kw_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(kw_row, rB[0])

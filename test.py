@@ -570,6 +570,309 @@ class SandboxTests(Base):
             os.environ.pop("OPENAI_API_KEY", None)
 
 
+class WindowsSandboxPlanTests(unittest.TestCase):
+    """Windows 沙箱启动计划（纯逻辑，所有平台可验证）。"""
+
+    def setUp(self):
+        import app_paths
+        import config_store
+        import sandbox
+        self.app_paths = app_paths
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self.ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_winplan_"))
+        self.ud = pathlib.Path(tempfile.mkdtemp(prefix="lh_winplan_ud_"))
+        self._old_ud = app_paths.user_dir
+        self._old_deny = config_store.deny_dirs
+        app_paths.user_dir = lambda: self.ud
+        self.deny: list[dict] = []
+        config_store.deny_dirs = lambda *a, **k: list(self.deny)
+
+    def tearDown(self):
+        self.app_paths.user_dir = self._old_ud
+        self.config_store.deny_dirs = self._old_deny
+        shutil.rmtree(self.ws, ignore_errors=True)
+        shutil.rmtree(self.ud, ignore_errors=True)
+
+    def test_profile_name_is_stable_valid_and_unique(self):
+        import sandbox
+        n1 = sandbox.windows_profile_name(self.ws)
+        self.assertEqual(n1, sandbox.windows_profile_name(self.ws))
+        self.assertLessEqual(len(n1), 64)
+        self.assertRegex(n1, r"^[A-Za-z0-9._-]+$")
+        other = pathlib.Path(tempfile.mkdtemp(prefix="lh_winplan_other_"))
+        try:
+            self.assertNotEqual(n1, sandbox.windows_profile_name(other))
+        finally:
+            shutil.rmtree(other, ignore_errors=True)
+
+    def test_launch_plan_grants_only_safe_roots_and_denies_blocked_subdir(self):
+        import sandbox
+        ws = self.ws.resolve()
+        ud = self.ud.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        blocked = ws / "workspace" / "blocked"
+        blocked.mkdir()
+        blocked_flat = ws / "workspace" / "blocked_flat"
+        blocked_flat.mkdir()
+        envp = ud / ".env"
+        envp.write_text("SECRET=1", encoding="utf-8")
+        self.deny = [
+            {"path": str(blocked), "recursive": True},
+            {"path": str(blocked_flat), "recursive": False},
+        ]
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_winplan_out_")).resolve()
+        self.deny.append({"path": str(outside), "recursive": True})
+        try:
+            plan = sandbox.windows_launch_plan(
+                ["cmd.exe", "/c", "echo", "hi"], ws, env_path=envp)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+        ws_grant = next(g for g in plan["grants"] if g["why"] == "workspace")
+        self.assertEqual(ws_grant["path"], str(ws / "workspace"))
+        self.assertEqual(ws_grant["rights"], "M")
+        tmp_grant = next(g for g in plan["grants"] if g["why"] == "temp")
+        self.assertEqual(tmp_grant["path"], str(ud / "sandbox_tmp"))
+        self.assertEqual(tmp_grant["rights"], "M")
+        runtime = [g for g in plan["grants"] if g["why"] == "runtime"]
+        self.assertTrue(runtime)
+        self.assertTrue(all(g["rights"] == "RX" for g in runtime))
+        protected = [
+            envp, ud / "mcp.json", ud / "plugins.json", ud / "mcp_logs",
+            ws / "audit", ws / "sessions", ws / "logs", ws / "harness.db",
+        ]
+        for g in plan["grants"]:
+            root = pathlib.Path(g["path"])
+            for p in protected:
+                self.assertFalse(sandbox._under(p, root),
+                                 f"{p} would be exposed by grant {root}")
+        denies = {d["path"]: d["recursive"] for d in plan["denies"]}
+        self.assertTrue(denies.get(str(blocked)))
+        self.assertIn(str(blocked_flat), denies)
+        self.assertFalse(denies.get(str(blocked_flat)))
+        self.assertNotIn(str(outside), denies)
+        self.assertEqual(plan["cwd"], str(ws / "workspace"))
+        self.assertEqual(plan["extra_env"]["TEMP"], str(ud / "sandbox_tmp"))
+        self.assertEqual(plan["extra_env"]["TMP"], str(ud / "sandbox_tmp"))
+        self.assertEqual(plan["config"]["argv"], ["cmd.exe", "/c", "echo", "hi"])
+
+    def test_wrap_passthrough_and_exec_cwd_for_windows_providers(self):
+        import sandbox
+        ws = self.ws.resolve()
+        argv = ["cmd.exe", "/c", "echo hi"]
+        for prov in ("appcontainer", "restricted"):
+            st = sandbox.SandboxStatus("narrow", prov, prov, "test")
+            self.assertEqual(sandbox.wrap_argv(argv, ws, st), argv)
+        st_ac = sandbox.SandboxStatus("narrow", "appcontainer", "appcontainer", "test")
+        self.assertEqual(sandbox.exec_cwd(ws, st_ac, "/fallback"),
+                         str(ws / "workspace"))
+        st_rs = sandbox.SandboxStatus("narrow", "restricted", "restricted", "test")
+        self.assertEqual(sandbox.exec_cwd(ws, st_rs, "/fallback"), "/fallback")
+        st_mac = sandbox.SandboxStatus("narrow", "narrow", "seatbelt", "macOS")
+        self.assertEqual(sandbox.exec_cwd(ws, st_mac, "/fallback"), "/fallback")
+
+    def test_unavailable_sandbox_respects_fallback(self):
+        import sandbox
+        st = sandbox.SandboxStatus("narrow", "off", "none", "boom")
+        with mock.patch.object(sandbox, "status", return_value=st):
+            vals = {"HARNESS_EXEC_SANDBOX": "narrow",
+                    "HARNESS_SANDBOX_FALLBACK": "fail"}
+            argv, _st, err = hc.wrap_exec_argv(self.ws, ["echo", "x"], vals)
+            self.assertIsNotNone(err)
+            self.assertTrue(err.get("blocked"))
+            self.assertIn("boom", err["error"])
+            self.assertEqual(argv, ["echo", "x"])
+            vals["HARNESS_SANDBOX_FALLBACK"] = "confirm"
+            argv2, _st2, err2 = hc.wrap_exec_argv(self.ws, ["echo", "x"], vals)
+            self.assertIsNone(err2)
+            self.assertEqual(argv2, ["echo", "x"])
+
+    def test_launcher_pure_helpers(self):
+        import sandbox_win
+        block = sandbox_win.build_env_block({"b": "2", "A": "1", "BAD=K": "x"})
+        self.assertIn("A=1\x00", block)
+        self.assertIn("b=2\x00", block)
+        self.assertNotIn("BAD=K", block)
+        self.assertTrue(block.endswith("\x00\x00"))
+        self.assertEqual(sandbox_win.command_line(["echo", "hi"]), "echo hi")
+        self.assertEqual(sandbox_win.command_line(["a b", 'c"d']),
+                         subprocess.list2cmdline(["a b", 'c"d']))
+        merged = sandbox_win.merge_launch_env({"A": "1"}, {"TEMP": "T", "TMP": "T2"})
+        self.assertEqual(merged, {"A": "1", "TEMP": "T", "TMP": "T2"})
+
+
+@unittest.skipUnless(os.name == "nt", "Windows sandbox only")
+class WindowsSandboxTests(Base):
+    """Windows 内核级执行沙箱（AppContainer + icacls 授权 + 受限令牌降级）。
+
+    这些用例只在 Windows（CI core-windows）上跑：真实调用 run_cmd / run_python
+    验证负向（读 .env / audit、写源码与禁止文件夹）与正向（workspace 读写、
+    Python、cmd、超时强杀、后台任务）。
+    """
+
+    VALS = {
+        "HARNESS_EXEC_SANDBOX": "narrow",
+        "HARNESS_SANDBOX_FALLBACK": "confirm",
+        "HARNESS_EXEC_ENV_CLEAN": "1",
+        "HARNESS_EXEC_ENV_ALLOW": "",
+        "HARNESS_SANDBOX_BWRAP": "",
+    }
+
+    def setUp(self):
+        super().setUp()
+        import app_paths
+        import config_store
+        import sandbox
+        self.app_paths = app_paths
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self._ud = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_sbx_ud_"))
+        self._old_ud = app_paths.user_dir
+        self._old_read = config_store.read_values
+        app_paths.user_dir = lambda: self._ud
+        self._vals = dict(config_store.DEFAULTS)
+        self._vals.update(self.VALS)
+        config_store.read_values = lambda *a, **k: dict(self._vals)
+        sandbox.clear_cache()
+        (self.ws / "workspace").mkdir(exist_ok=True)
+        (self.ws / "audit").mkdir(exist_ok=True)
+        (self.ws / "audit" / "secret.txt").write_text("TOPSECRET_AUDIT", encoding="utf-8")
+        (self._ud / ".env").write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+
+    def tearDown(self):
+        self.sandbox.clear_cache()
+        self.app_paths.user_dir = self._old_ud
+        self.config_store.read_values = self._old_read
+        shutil.rmtree(self._ud, ignore_errors=True)
+        super().tearDown()
+
+    def _tools(self):
+        return {getattr(t, "name", ""): t for t in hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+            confirm_fn=lambda kind, detail: True)}
+
+    def test_status_selects_appcontainer(self):
+        st = self.sandbox.status(self.ws, self._vals)
+        self.assertNotEqual(st.effective, "off", st.detail)
+        self.assertEqual(st.provider, st.effective, st.detail)
+        self.assertEqual(st.provider, "appcontainer", st.detail)
+
+    def test_tools_positive_and_negative(self):
+        by = self._tools()
+        py = by["run_python"]
+        cmd = by["run_cmd"]
+        ws = self.ws.resolve()
+        ud = self._ud.resolve()
+        ws_dir = ws / "workspace"
+        audit_file = ws / "audit" / "secret.txt"
+        in_file = ws_dir / "in.txt"
+        out_file = ws_dir / "out.txt"
+        cmd_file = ws_dir / "cmd.txt"
+
+        good = py.invoke({"code": "print('PY_OK')"})
+        self.assertTrue(good.get("ok"), good)
+        self.assertIn("PY_OK", good.get("output", ""))
+        in_file.write_text("WS_INPUT", encoding="utf-8")
+        rd = py.invoke({"code": "print(open(r'" + str(in_file) + "').read())"})
+        self.assertTrue(rd.get("ok"), rd)
+        self.assertIn("WS_INPUT", rd.get("output", ""))
+        wr = py.invoke({"code": "open(r'" + str(out_file) + "', 'w').write('WROTE')"})
+        self.assertTrue(wr.get("ok"), wr)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "WROTE")
+
+        # 读/写 audit：内核拒绝
+        bad = py.invoke({"code": "print(open(r'" + str(audit_file) + "').read())"})
+        self.assertFalse(bad.get("ok"), bad)
+        self.assertNotIn("TOPSECRET_AUDIT", bad.get("output", ""))
+        badw = py.invoke(
+            {"code": "open(r'" + str(audit_file) + "', 'a').write('X')"})
+        self.assertFalse(badw.get("ok"), badw)
+        self.assertEqual(audit_file.read_text(encoding="utf-8"), "TOPSECRET_AUDIT")
+
+        # 读/写 .env：用 bytes 拼出文件名绕过关键词闸门，验证是内核层拦截
+        env_base = ("import pathlib; p = pathlib.Path(r'" + str(ud) + "') / "
+                    "bytes([46, 101, 110, 118]).decode(); ")
+        badenv = py.invoke({"code": env_base + "print(p.read_text())"})
+        self.assertFalse(badenv.get("blocked"), badenv)
+        self.assertFalse(badenv.get("ok"), badenv)
+        self.assertNotIn("ENVSECRET", badenv.get("output", ""))
+        badenvw = py.invoke({"code": env_base + "p.write_text('pwn')"})
+        self.assertFalse(badenvw.get("blocked"), badenvw)
+        self.assertFalse(badenvw.get("ok"), badenvw)
+        self.assertEqual((ud / ".env").read_text(encoding="utf-8"),
+                         "OPENAI_API_KEY=sk-ENVSECRET")
+
+        # 程序源码 / 未授权目录不可写
+        src = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_src_"))
+        try:
+            evil = src / "evil.py"
+            badsrc = py.invoke(
+                {"code": "open(r'" + str(evil) + "', 'w').write('x')"})
+            self.assertFalse(badsrc.get("ok"), badsrc)
+            self.assertFalse(evil.exists())
+        finally:
+            shutil.rmtree(src, ignore_errors=True)
+
+        # cmd 正/负向
+        ec = cmd.invoke({"command": "echo CMD_OK"})
+        self.assertTrue(ec.get("ok"), ec)
+        self.assertIn("CMD_OK", ec.get("output", ""))
+        wcmd = cmd.invoke(
+            {"command": 'echo CMD_WROTE> "' + str(cmd_file) + '"'})
+        self.assertTrue(wcmd.get("ok"), wcmd)
+        self.assertIn("CMD_WROTE", cmd_file.read_text(encoding="utf-8"))
+        acmd = cmd.invoke({"command": 'type "' + str(audit_file) + '"'})
+        self.assertFalse(acmd.get("ok"), acmd)
+        self.assertNotIn("TOPSECRET_AUDIT", acmd.get("output", ""))
+
+    def test_kernel_deny_rule_for_blocked_folder_inside_workspace(self):
+        ws = self.ws.resolve()
+        blocked = ws / "workspace" / "blocked"
+        blocked.mkdir(parents=True, exist_ok=True)
+        (blocked / "x.txt").write_text("BLOCKED_DATA", encoding="utf-8")
+        self._vals["HARNESS_DENY_DIRS"] = json.dumps(
+            [{"path": str(blocked), "recursive": True}])
+        self.sandbox.clear_cache()
+        py = self._tools()["run_python"]
+        code = ("import pathlib; d = pathlib.Path(r'" + str(ws / "workspace")
+                + "') / ('bl' + 'ocked'); print((d / 'x.txt').read_text())")
+        res = py.invoke({"code": code})
+        self.assertFalse(res.get("ok"), res)
+        self.assertNotIn("BLOCKED_DATA", res.get("output", ""))
+        ok = py.invoke({"code": "print('STILL_OK')"})
+        self.assertTrue(ok.get("ok"), ok)
+        self.assertIn("STILL_OK", ok.get("output", ""))
+
+    def test_timeout_kills_sandboxed_process(self):
+        old_tmo = os.environ.get("HARNESS_JOB_TIMEOUT")
+        os.environ["HARNESS_JOB_TIMEOUT"] = "1"
+        try:
+            py = self._tools()["run_python"]
+            t0 = time.time()
+            res = py.invoke({"code": "import time; time.sleep(30)"})
+            self.assertFalse(res.get("ok"), res)
+            self.assertIn("timed out", res.get("error", ""))
+            self.assertLess(time.time() - t0, 20)
+        finally:
+            if old_tmo is None:
+                os.environ.pop("HARNESS_JOB_TIMEOUT", None)
+            else:
+                os.environ["HARNESS_JOB_TIMEOUT"] = old_tmo
+
+    def test_background_exec_runs_in_sandbox(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        out = ag._run_exec("print('JOB_OK')", "win-bg-1", None,
+                           {"language": "python", "timeout": 20})
+        self.assertIn("JOB_OK", out)
+        audit_file = self.ws.resolve() / "audit" / "secret.txt"
+        code = "print(open(r'" + str(audit_file) + "').read())"
+        out2 = ag._run_exec(code, "win-bg-2", None,
+                            {"language": "python", "timeout": 20})
+        self.assertNotIn("TOPSECRET_AUDIT", out2)
+
+
 class I18nTests(unittest.TestCase):
     """英文界面不出现中文（用户输入/模型输出除外）。"""
 

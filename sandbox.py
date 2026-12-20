@@ -1,13 +1,17 @@
-"""sandbox.py — 执行类子进程的 L0/L1 防护（不含 L2/Windows L1）
+"""sandbox.py — 执行类子进程的 L0/L1 防护（不含 L2）
 
 L0（全平台）：sanitize_env() 剔除环境变量里的密钥类变量（子进程默认继承
 os.environ，而 config_store 会把 .env 的值同步进去）。
 
-L1（macOS/Linux）：
+L1（按平台）：
   * macOS：用系统自带 /usr/bin/sandbox-exec 加载 seatbelt profile，
     “允许默认 + 拒绝受保护路径”，命令由 sandbox-exec 直接 exec，无额外常驻进程。
   * Linux：用 bubblewrap 的 mount namespace 遮蔽受保护路径（Landlock 是
     allow-list，做不了“只拒子路径”），没有 bwrap 时不启用，由调用方回退确认流。
+  * Windows：默认用 AppContainer（内核级低权限容器，默认拒绝，只给 workspace、
+    专用临时目录和 Python 运行时授权；icacls 授权见 _apply_windows_acl）；
+    AppContainer 不可用时降级为受限令牌 + 低完整性（只阻止写中等完整性位置，
+    读取隔离有限，README 写明边界）。实际启动由 sandbox_win.py 完成。
 
 设计约束：
   * 只作用于执行类子进程（run_bash / run_cmd / run_python / spawn_job），
@@ -18,11 +22,14 @@ L1（macOS/Linux）：
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,8 +44,8 @@ REQUESTED_MODES = ("off", "narrow")
 @dataclass
 class SandboxStatus:
     requested: str              # 配置值
-    effective: str              # off | narrow
-    provider: str               # seatbelt | bwrap | none
+    effective: str              # off | narrow | appcontainer | restricted
+    provider: str               # seatbelt | bwrap | appcontainer | restricted | none
     detail: str = ""
     bwrap_path: str | None = None
 
@@ -184,6 +191,9 @@ def sanitize_env(env: dict[str, str] | None = None,
 
 # ---------------------------------------------------------------- L1 detect
 _BWRAP_PROBE: dict[str, bool] = {}
+_WIN_PROBE_CACHE: dict[tuple[str, str], tuple[str, str, str]] = {}
+_WIN_ACL_CACHE: set[tuple] = set()
+_WIN_INTEGRITY_CACHE: set[tuple] = set()
 
 
 def _bwrap_works(path: str) -> bool:
@@ -202,7 +212,280 @@ def _bwrap_works(path: str) -> bool:
 
 
 def clear_cache() -> None:
+    """清空平台探活与 Windows 授权同步缓存（测试/修改配置后调用）。"""
     _BWRAP_PROBE.clear()
+    _WIN_PROBE_CACHE.clear()
+    _WIN_ACL_CACHE.clear()
+    _WIN_INTEGRITY_CACHE.clear()
+
+
+# ---------------------------------------------------------------- Windows
+def windows_profile_name(ws: Path) -> str:
+    """按 workspace + 用户数据目录派生稳定的 AppContainer Profile 名。
+
+    名字只含字母数字/点，长度 < 64（CreateAppContainerProfile 的限制）；
+    不同 workspace 用不同 profile，避免旧 workspace 的授权残留到新 workspace。
+    """
+    raw = (os.path.normcase(str(_real(ws))) + "|"
+           + os.path.normcase(str(_real(app_paths.user_dir()))))
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f"LocalHarness.Exec.{digest}"
+
+
+def _win_probe(ws: Path) -> tuple[str, str, str]:
+    """实际拉起 sandbox_win.py 自检：先试 AppContainer，失败再试受限令牌。"""
+    script = Path(__file__).with_name("sandbox_win.py")
+    exe = sys.executable
+    if not script.is_file() or not exe:
+        return ("off", "none", "Windows sandbox launcher missing")
+    env, _removed = sanitize_env(os.environ, [])
+    ws_r = _real(ws)
+    profile = windows_profile_name(ws_r)
+    try:
+        r = subprocess.run(
+            [exe, str(script), "--probe", "appcontainer",
+             "--profile", profile, "--workspace", str(ws_r)],
+            capture_output=True, timeout=25, env=env)
+        if r.returncode == 0:
+            return ("appcontainer", "appcontainer", "Windows AppContainer")
+        _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
+        msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:220]
+        app_err = f"AppContainer probe failed (rc={r.returncode}): {msg}"
+    except Exception as e:
+        app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
+    try:
+        r = subprocess.run(
+            [exe, str(script), "--probe", "restricted", "--workspace", str(ws_r)],
+            capture_output=True, timeout=25, env=env)
+        if r.returncode == 0:
+            return ("restricted", "restricted",
+                    "Windows restricted token + low integrity (partial: blocks writes "
+                    "to medium-integrity files, does not isolate reads); " + app_err)
+        _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
+        msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:160]
+        return ("off", "none",
+                f"{app_err}; restricted probe failed (rc={r.returncode}): {msg}")
+    except Exception as e:
+        return ("off", "none",
+                f"{app_err}; restricted probe error: {type(e).__name__}: {str(e)[:160]}")
+
+
+def _windows_status(ws: Path, requested: str) -> SandboxStatus:
+    if os.name != "nt":
+        return SandboxStatus(requested, "off", "none",
+                             "Windows sandbox is only available on Windows")
+    ws_r = _real(ws)
+    key = (str(ws_r), str(_real(app_paths.user_dir())))
+    if key not in _WIN_PROBE_CACHE:
+        _WIN_PROBE_CACHE[key] = _win_probe(ws_r)
+    eff, prov, detail = _WIN_PROBE_CACHE[key]
+    return SandboxStatus(requested, eff, prov, detail)
+
+
+def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
+    """执行类子进程的工作目录：AppContainer 用 workspace（容器只能访问授权目录）。"""
+    if st.provider == "appcontainer":
+        w = _real(ws) / "workspace"
+        try:
+            w.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            error_log.swallow("sandbox.exec_cwd", e)
+        if w.is_dir():
+            return str(w)
+    return str(fallback)
+
+
+def windows_launch_plan(argv: list[str], ws: Path,
+                        env_path: str | Path | None = None) -> dict:
+    """生成 Windows 沙箱启动计划（纯函数，不触碰系统；供测试与 materialize_launch 使用）。
+
+    授权口径：
+      * workspace 与专用临时目录：Modify（可读写执行）；
+      * Python 运行时目录（sys.prefix / base_prefix / 解释器目录 / _MEIPASS）：Read+Execute；
+      * .env / mcp.json / audit / sessions / logs / 会话库：**不授予**任何权限
+        （AppContainer 默认拒绝）；若受保护路径或用户禁止文件夹落在授权目录内部，
+        追加显式 deny 规则。
+    """
+    ws_r = _real(ws)
+    ud = _real(app_paths.user_dir())
+    workspace = ws_r / "workspace"
+    temp = ud / "sandbox_tmp"
+    paths = protected_paths(ws_r, env_path)
+
+    grants: list[dict] = []
+    seen_grant: set[tuple[str, str]] = set()
+
+    def add_grant(p: Path, rights: str, why: str) -> None:
+        rp = _real(p)
+        k = (str(rp), rights)
+        if k in seen_grant:
+            return
+        seen_grant.add(k)
+        grants.append({"path": str(rp), "rights": rights, "why": why})
+
+    add_grant(workspace, "M", "workspace")
+    add_grant(temp, "M", "temp")
+    runtime_roots: list[Path] = []
+    for cand in (getattr(sys, "base_prefix", ""), getattr(sys, "prefix", ""),
+                 os.path.dirname(sys.executable or "")):
+        if cand:
+            runtime_roots.append(_real(cand))
+    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        runtime_roots.append(_real(sys._MEIPASS))
+    for r in runtime_roots:
+        if r.is_dir():
+            add_grant(r, "RX", "runtime")
+
+    grant_roots = [Path(g["path"]) for g in grants]
+    denies: list[dict] = []
+    seen_deny: dict[str, dict] = {}
+
+    def add_deny(p: Path, recursive: bool) -> None:
+        rp = _real(p)
+        if not any(_under(rp, root) for root in grant_roots):
+            return
+        key = str(rp)
+        if key in seen_deny:
+            if recursive:
+                seen_deny[key]["recursive"] = True
+            return
+        item = {"path": key, "recursive": bool(recursive)}
+        seen_deny[key] = item
+        denies.append(item)
+
+    for p in paths["read_deny"]:
+        add_deny(p, True)
+    try:
+        for entry in config_store.deny_dirs():
+            p = Path(entry["path"]).expanduser()
+            add_deny(p, bool(entry.get("recursive", True)))
+    except Exception as e:
+        error_log.swallow("sandbox.windows_launch_plan", e)
+
+    argv_s = [str(a) for a in argv]
+    cwd = str(workspace)
+    extra_env = {"TEMP": str(temp), "TMP": str(temp)}
+    return {
+        "profile_name": windows_profile_name(ws_r),
+        "grants": grants,
+        "denies": denies,
+        "low_integrity": [str(workspace), str(temp)],
+        "cwd": cwd,
+        "temp": str(temp),
+        "extra_env": extra_env,
+        "argv": argv_s,
+        "config": {"argv": argv_s, "cwd": cwd, "extra_env": extra_env},
+    }
+
+
+def _icacls(args: list[str]) -> tuple[bool, str]:
+    exe = shutil.which("icacls") or os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+    try:
+        r = subprocess.run([exe] + args, capture_output=True, text=True,
+                           errors="replace", timeout=300)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:160]}"
+    if r.returncode == 0:
+        return True, ""
+    msg = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+    msg = msg.replace("\r", " ").replace("\n", " ")
+    return False, (msg[:300] or f"icacls rc={r.returncode}")
+
+
+def _apply_windows_acl(plan: dict, sid: str) -> None:
+    key = (sid, tuple((g["path"], g["rights"]) for g in plan["grants"]),
+           tuple((d["path"], bool(d.get("recursive", True))) for d in plan["denies"]))
+    if key in _WIN_ACL_CACHE:
+        return
+    for g in plan["grants"]:
+        if g["why"] != "runtime":
+            try:
+                Path(g["path"]).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(f"sandbox mkdir failed for {g['path']}: {e}") from e
+    for g in plan["grants"]:
+        p = g["path"]
+        if not os.path.exists(p):
+            if g["why"] == "runtime":
+                continue
+            raise RuntimeError(f"sandbox path missing: {p}")
+        spec = f"*{sid}:(OI)(CI){g['rights']}"
+        ok, msg = _icacls([p, "/grant", spec, "/T", "/C", "/Q"])
+        if not ok:
+            raise RuntimeError(f"icacls grant failed for {p}: {msg}")
+    for d in plan["denies"]:
+        p = d["path"]
+        if not os.path.exists(p):
+            continue
+        recursive = bool(d.get("recursive", True))
+        spec = f"*{sid}:(OI)(CI)F" if recursive else f"*{sid}:(F)"
+        args = [p, "/deny", spec]
+        if recursive:
+            args.append("/T")
+        args += ["/C", "/Q"]
+        ok, msg = _icacls(args)
+        if not ok:
+            raise RuntimeError(f"icacls deny failed for {p}: {msg}")
+    _WIN_ACL_CACHE.add(key)
+
+
+def _apply_windows_low_integrity(plan: dict) -> None:
+    paths = tuple(plan.get("low_integrity") or ())
+    key = ("low", paths)
+    if key in _WIN_INTEGRITY_CACHE:
+        return
+    for p in paths:
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        ok, msg = _icacls([p, "/setintegritylevel", "(OI)(CI)Low", "/T", "/C", "/Q"])
+        if not ok:
+            raise RuntimeError(f"icacls setintegritylevel failed for {p}: {msg}")
+    _WIN_INTEGRITY_CACHE.add(key)
+
+
+def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
+                       env_path: str | Path | None = None):
+    """返回 (实际要执行的 argv, 清理函数|None)。
+
+    POSIX（seatbelt/bwrap）与沙箱关闭时原样返回：argv 已在 wrap_argv 包装好。
+    Windows 沙箱无法通过包装 argv 生效（需要 STARTUPINFOEX/受限令牌），
+    这里改为把配置写到沙箱专用临时目录，并返回 sandbox_win.py 启动器命令行；
+    调用方应在子进程结束后调用清理函数（启动器读取后也会自行删除配置）。
+    """
+    if os.name != "nt" or st.provider not in ("appcontainer", "restricted"):
+        return list(argv), None
+    plan = windows_launch_plan(argv, ws, env_path)
+    temp = Path(plan["temp"])
+    temp.mkdir(parents=True, exist_ok=True)
+    Path(plan["cwd"]).mkdir(parents=True, exist_ok=True)
+    cfg = dict(plan["config"])
+    if st.provider == "appcontainer":
+        import sandbox_win
+        sid = sandbox_win.ensure_profile(plan["profile_name"])
+        _apply_windows_acl(plan, sid)
+        cfg["provider"] = "appcontainer"
+        cfg["sid"] = sid
+    else:
+        _apply_windows_low_integrity(plan)
+        cfg["provider"] = "restricted"
+    cfg_path = temp / f"launch-{os.getpid()}-{uuid.uuid4().hex}.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    launcher = [sys.executable, str(Path(__file__).with_name("sandbox_win.py")),
+                "--config", str(cfg_path)]
+
+    def _cleanup() -> None:
+        try:
+            cfg_path.unlink()
+        except OSError as e:
+            error_log.swallow("sandbox.cleanup_launch_config", e)
+
+    return launcher, _cleanup
 
 
 def status(ws: Path, values: dict | None = None) -> SandboxStatus:
@@ -232,6 +515,9 @@ def status(ws: Path, values: dict | None = None) -> SandboxStatus:
                                  "bubblewrap present but unusable (unprivileged userns?)")
         return SandboxStatus(requested, "off", "none",
                              "bubblewrap not found (install bubblewrap or set HARNESS_SANDBOX_BWRAP)")
+
+    if sys.platform.startswith("win"):
+        return _windows_status(ws, requested)
 
     return SandboxStatus(requested, "off", "none", "no narrow sandbox on this platform")
 
@@ -343,7 +629,11 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
 
 def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
               env_path: str | Path | None = None) -> list[str]:
-    """按 status.effective 包装 argv；不可用/关闭时原样返回。"""
+    """按 status.effective 包装 argv；不可用/关闭时原样返回。
+
+    Windows 的 AppContainer / 受限令牌无法靠 argv 包装，由 materialize_launch
+    交给 sandbox_win.py 启动器，这里原样返回。
+    """
     argv = [str(a) for a in argv]
     if st.effective == "off" or not argv:
         return argv
@@ -352,4 +642,6 @@ def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
         return ["/usr/bin/sandbox-exec", "-p", profile] + argv
     if st.provider == "bwrap":
         return _bwrap_argv(argv, ws, st, env_path)
+    if st.provider in ("appcontainer", "restricted"):
+        return argv
     return argv

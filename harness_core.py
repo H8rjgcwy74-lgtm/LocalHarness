@@ -1429,6 +1429,38 @@ def wrap_exec_argv(ws: Path, argv: list[str], values: dict | None = None):
     return sandbox.wrap_argv(argv, ws, st), st, None
 
 
+def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
+                     timeout: int):
+    """执行类子进程（run_bash / run_cmd / run_python 共用）。
+
+    负责平台沙箱的实际启动（POSIX 已在 argv 包装好；Windows 由
+    sandbox.materialize_launch 交给 sandbox_win.py）、超时强杀整棵进程树与清理。
+    返回 (returncode, stdout, stderr, timeout_error|None)；启动失败时抛出异常。
+    """
+    import subprocess
+    cleanup = None
+    try:
+        cmd, cleanup = sandbox.materialize_launch(argv, ws, st)
+        proc = subprocess.Popen(
+            cmd, shell=False, cwd=cwd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace",
+            start_new_session=(os.name != "nt"))
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=3)
+            except Exception as e:
+                error_log.swallow("harness_core.run_exec_capture", e)
+            return None, "", "", f"timed out ({timeout}s)"
+        return proc.returncode, out or "", err or "", None
+    finally:
+        if cleanup is not None:
+            cleanup()
+
+
 _SAFE_PROP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 
 
@@ -3051,22 +3083,23 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return _serr
             if auto_argv is None and not _ask_confirm(kind, command):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
-            import subprocess
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
-                # 普通命令：用户主目录执行；自动放行的只读命令：workspace 内、不经 shell
-                r = subprocess.run(wrapped, shell=False,
-                                   cwd=str(ws) if auto_argv is not None else str(Path.home()),
-                                   env=env,
-                                   capture_output=True, text=True, timeout=tmo,
-                                   errors="replace")
+                # 普通命令：用户主目录执行（Windows AppContainer 用 workspace）；
+                # 自动放行的只读命令：workspace 内、不经 shell
+                run_cwd = sandbox.exec_cwd(
+                    ws, st, str(ws) if auto_argv is not None else str(Path.home()))
+                rc, _stdout, _stderr, _timed_out = run_exec_capture(
+                    wrapped, ws, st, run_cwd, env, tmo)
+                if _timed_out is not None:
+                    return {"ok": False, "error": f"command timed out ({tmo}s)"}
                 # 完整保留 stdout/stderr：截断会丢掉 cat/grep 等命令的关键行。
-                out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
-                                          if r.stderr else "")
-                err_l = (r.stderr or "").lower()
-                if (st.effective != "off" and r.returncode != 0
+                out = _stdout + (("\n[stderr] " + _stderr) if _stderr else "")
+                err_l = _stderr.lower()
+                if (st.effective != "off" and rc != 0
                         and ("operation not permitted" in err_l
-                             or "permission denied" in err_l)):
+                             or "permission denied" in err_l
+                             or "access is denied" in err_l)):
                     emit(f"[sandbox_blocked] tool={kind}\n")
                     if audit is not None:
                         try:
@@ -3074,27 +3107,25 @@ def build_tools(ws: Path, bridge: CloudBridge,
                                       data={"tool": kind, **digest(command)})
                         except Exception as e:
                             error_log.swallow("harness_core.build_tools._run_shell", e)
-                emit(f"[{kind}] rc={r.returncode} sandbox={st.effective} cmd={command[:120]}\n")
+                emit(f"[{kind}] rc={rc} sandbox={st.effective} cmd={command[:120]}\n")
                 if audit is not None:
                     try:
                         audit.log("exec.cmd" if kind == "cmd" else "exec.bash",
                                   actor="agent",
-                                  data={"returncode": r.returncode,
+                                  data={"returncode": rc,
                                         "auto": auto_argv is not None,
                                         "sandbox": st.effective,
                                         **digest(command)})
                     except Exception as e:
                         error_log.swallow("harness_core.build_tools._run_shell", e)
-                return {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
-            except subprocess.TimeoutExpired:
-                return {"ok": False, "error": f"command timed out ({tmo}s)"}
+                return {"ok": rc == 0, "returncode": rc, "output": out}
             except Exception as e:
                 return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
         if IS_WINDOWS:
             @tool
             def run_cmd(command: str) -> dict:
-                """Run a Windows cmd.exe command with the user's privileges. ONLY available when execution is enabled; every call requires the user's confirmation in the GUI. Use cmd syntax (dir, copy, type, ...); use run_python for scripts. Never attempt to read audit/, sessions/ or .env."""
+                """Run a Windows cmd.exe command with the user's privileges. ONLY available when execution is enabled; every call requires the user's confirmation in the GUI. Use cmd syntax (dir, copy, type, ...); use run_python for scripts. Runs inside the sandbox with the workspace as the working directory; only the workspace and a dedicated temp folder are accessible. Never attempt to read audit/, sessions/ or .env."""
                 return _run_shell(command, "cmd", ["cmd.exe", "/c", command], False)
         else:
             @tool
@@ -3104,7 +3135,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
 
         @tool
         def run_python(code: str) -> dict:
-            """Execute Python code with the user's privileges. ONLY available when execution is enabled; every call requires the user's confirmation in the GUI. Never read audit/, sessions/ or .env."""
+            """Execute Python code with the user's privileges. ONLY available when execution is enabled; every call requires the user's confirmation in the GUI. On Windows, runs inside the sandbox with the workspace as the working directory and access limited to the workspace and a dedicated temp folder. Never read audit/, sessions/ or .env."""
             _k = _kw_hit_cmd(code)
             if _k:
                 return _kw_block(_k, "run_python", "code")
@@ -3122,19 +3153,20 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return _serr
             if not _ask_confirm("python", code):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
-            import subprocess
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
             try:
-                r = subprocess.run(wrapped, cwd=str(Path.home()), env=env,
-                                   capture_output=True, text=True, timeout=tmo,
-                                   errors="replace")
+                run_cwd = sandbox.exec_cwd(ws, st, str(Path.home()))
+                rc, _stdout, _stderr, _timed_out = run_exec_capture(
+                    wrapped, ws, st, run_cwd, env, tmo)
+                if _timed_out is not None:
+                    return {"ok": False, "error": f"code timed out ({tmo}s)"}
                 # 完整保留 stdout/stderr，便于模型拿到全部打印结果。
-                out = (r.stdout or "") + (("\n[stderr] " + (r.stderr or ""))
-                                          if r.stderr else "")
-                err_l = (r.stderr or "").lower()
-                if (st.effective != "off" and r.returncode != 0
+                out = _stdout + (("\n[stderr] " + _stderr) if _stderr else "")
+                err_l = _stderr.lower()
+                if (st.effective != "off" and rc != 0
                         and ("operation not permitted" in err_l
-                             or "permission denied" in err_l)):
+                             or "permission denied" in err_l
+                             or "access is denied" in err_l)):
                     emit("[sandbox_blocked] tool=python\n")
                     if audit is not None:
                         try:
@@ -3142,17 +3174,15 @@ def build_tools(ws: Path, bridge: CloudBridge,
                                       data={"tool": "python", **digest(code)})
                         except Exception as e:
                             error_log.swallow("harness_core.build_tools.run_python", e)
-                emit(f"[run_python] rc={r.returncode} sandbox={st.effective} code={code[:120]}\n")
+                emit(f"[run_python] rc={rc} sandbox={st.effective} code={code[:120]}\n")
                 if audit is not None:
                     try:
                         audit.log("exec.python", actor="agent",
-                                  data={"returncode": r.returncode,
+                                  data={"returncode": rc,
                                         "sandbox": st.effective, **digest(code)})
                     except Exception as e:
                         error_log.swallow("harness_core.build_tools.run_python", e)
-                return {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
-            except subprocess.TimeoutExpired:
-                return {"ok": False, "error": f"code timed out ({tmo}s)"}
+                return {"ok": rc == 0, "returncode": rc, "output": out}
             except Exception as e:
                 return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
@@ -5115,18 +5145,24 @@ class Agent:
                 reason = "error"
                 err = _serr["error"]
             else:
-                proc = subprocess.Popen(
-                    wrapped, shell=False, cwd=str(Path.home()), env=env,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, errors="replace",
-                    start_new_session=(not IS_WINDOWS))
-                self.runner.register_proc(run_id, proc)
+                run_cwd = sandbox.exec_cwd(self.ws, st, str(Path.home()))
+                cmd_argv, _cleanup = sandbox.materialize_launch(wrapped, self.ws, st)
                 try:
-                    out, err = proc.communicate(timeout=tmo)
-                except subprocess.TimeoutExpired:
-                    reason = "timeout"
-                    self._kill_proc_group(proc)
-                    out, err = proc.communicate()
+                    proc = subprocess.Popen(
+                        cmd_argv, shell=False, cwd=run_cwd, env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, errors="replace",
+                        start_new_session=(not IS_WINDOWS))
+                    self.runner.register_proc(run_id, proc)
+                    try:
+                        out, err = proc.communicate(timeout=tmo)
+                    except subprocess.TimeoutExpired:
+                        reason = "timeout"
+                        self._kill_proc_group(proc)
+                        out, err = proc.communicate()
+                finally:
+                    if _cleanup is not None:
+                        _cleanup()
         except Exception as e:
             reason = "error"
             out, err = "", f"{type(e).__name__}: {str(e)[:200]}"
@@ -5156,7 +5192,8 @@ class Agent:
         err_l = (err or "").lower()
         if (st is not None and st.effective != "off" and rc != 0
                 and ("operation not permitted" in err_l
-                     or "permission denied" in err_l)):
+                     or "permission denied" in err_l
+                     or "access is denied" in err_l)):
             if emit:
                 try:
                     emit("[sandbox_blocked] tool=spawn_job\n")

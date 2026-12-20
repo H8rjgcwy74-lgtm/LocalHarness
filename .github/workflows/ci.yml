@@ -85,6 +85,11 @@ jobs:
           HARNESS_SKIP_GUI: "1"
         run: python -m unittest -v test
 
+      - name: Run Windows sandbox tests (AppContainer)
+        env:
+          HARNESS_SKIP_GUI: "1"
+        run: python -m unittest -v test.WindowsSandboxPlanTests test.WindowsSandboxTests
+
   gui-smoke:
     name: Tk smoke (macOS)
     # 只在手动触发时跑：macOS runner 成本高，而 GUI 冒烟改动频率低。

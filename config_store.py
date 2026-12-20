@@ -77,7 +77,8 @@ DEFAULTS = {
     # 用户自定义的“禁止 agent 访问”文件夹：JSON 列表
     # [{"path": "/abs/path", "recursive": true}]
     "HARNESS_DENY_DIRS": "[]",
-    # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径（macOS seatbelt / Linux bwrap）
+    # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径
+    # （macOS seatbelt / Linux bwrap / Windows AppContainer，不可用时 Windows 降级受限令牌+低完整性）
     # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
     "HARNESS_EXEC_SANDBOX": "narrow",
     "HARNESS_SANDBOX_FALLBACK": "confirm",
