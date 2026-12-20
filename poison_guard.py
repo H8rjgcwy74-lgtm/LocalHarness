@@ -458,19 +458,54 @@ class PoisonGuard:
                  user_text_fn: Callable[[], str] | None = None,
                  config_fn: Callable[[], dict] | None = None,
                  reviewer_transport: Callable[[dict, list, float], str] | None = None,
-                 canary_base: Path | None = None):
+                 canary_base: Path | None = None,
+                 session_getter: Callable[[], str] | None = None):
         self.ws = Path(ws).resolve()
         self.audit = audit
         self._on_log = on_log
         self._user_text_fn = user_text_fn
         self._config_fn = config_fn
         self._transport = reviewer_transport
-        self._registry = UntrustedRegistry()
+        self._session_getter = session_getter
+        self._registries: dict[str, UntrustedRegistry] = {}
+        self._recents: dict[str, deque] = {}
         self._canary = CanaryManager(self.ws, audit=audit, base_dir=canary_base)
         self._lock = threading.RLock()
-        self._recent: deque[str] = deque(maxlen=6)
         self._cache: "OrderedDict[str, dict]" = OrderedDict()
         self._cache_lock = threading.Lock()
+
+    def _sid(self) -> str:
+        try:
+            return str(self._session_getter() or "") if self._session_getter else ""
+        except Exception:
+            return ""
+
+    @property
+    def _registry(self) -> UntrustedRegistry:
+        """按当前会话隔离的来源登记表（并发会话之间互不影响）。"""
+        sid = self._sid()
+        with self._lock:
+            reg = self._registries.get(sid)
+            if reg is None:
+                reg = UntrustedRegistry()
+                self._registries[sid] = reg
+            return reg
+
+    @property
+    def _recent(self) -> deque:
+        """按当前会话隔离的最近受守卫动作摘要（不跨会话进评审提示）。"""
+        sid = self._sid()
+        with self._lock:
+            d = self._recents.get(sid)
+            if d is None:
+                d = deque(maxlen=6)
+                self._recents[sid] = d
+            return d
+
+    def drop_session(self, sid: str) -> None:
+        with self._lock:
+            self._registries.pop(str(sid or ""), None)
+            self._recents.pop(str(sid or ""), None)
 
     # ---------- config / audit helpers ----------
     def _values(self) -> dict:

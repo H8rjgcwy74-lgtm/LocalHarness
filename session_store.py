@@ -250,6 +250,11 @@ class SessionStore:
             error_log.swallow("session_store.SessionStore.clear_summary", e)
 
     def create_session(self, title: str | None = None, *, activate: bool = True,
+                       _bootstrap: bool = False):
+        with self._lock:
+            return self._create_session_locked(title=title, activate=activate, _bootstrap=_bootstrap)
+
+    def _create_session_locked(self, title: str | None = None, *, activate: bool = True,
                        _bootstrap: bool = False) -> dict:
         sid = _new_id()
         n = len(self.index["sessions"]) + 1
@@ -269,7 +274,11 @@ class SessionStore:
             self._log("session.create", sid, {"title": meta["title"]})
         return meta
 
-    def switch(self, sid: str) -> list[Any]:
+    def switch(self, sid: str):
+        with self._lock:
+            return self._switch_locked(sid)
+
+    def _switch_locked(self, sid: str) -> list[Any]:
         if self._meta(sid) is None:
             raise ValueError(f"unknown session: {sid}")
         self.index["active"] = sid
@@ -365,7 +374,11 @@ class SessionStore:
                 self._invalidate(sid)
                 raise
 
-    def delete(self, sid: str) -> bool:
+    def delete(self, sid: str):
+        with self._lock:
+            return self._delete_locked(sid)
+
+    def _delete_locked(self, sid: str) -> bool:
         meta = self._meta(sid)
         if meta is None:
             return False
@@ -403,7 +416,11 @@ class SessionStore:
         })
         return True
 
-    def rename(self, sid: str, title: str) -> bool:
+    def rename(self, sid: str, title: str):
+        with self._lock:
+            return self._rename_locked(sid, title)
+
+    def _rename_locked(self, sid: str, title: str) -> bool:
         meta = self._meta(sid)
         if meta is None:
             return False
@@ -414,7 +431,11 @@ class SessionStore:
         self._log("session.rename", sid, {"title": new})
         return True
 
-    def clear_messages(self, sid: str | None = None) -> bool:
+    def clear_messages(self, sid: str | None = None):
+        with self._lock:
+            return self._clear_messages_locked(sid)
+
+    def _clear_messages_locked(self, sid: str | None = None) -> bool:
         """清空当前会话消息：旧文件归档，新文件为空，会话本身保留。"""
         sid = sid or self.index.get("active")
         meta = self._meta(sid) if sid else None
@@ -450,6 +471,11 @@ class SessionStore:
 
     # ---------- 消息流 ----------
     def load_messages(self, sid: str | None = None) -> list[Any]:
+        # 同一 SQLite 连接跨线程复用：读也串行化（与 append_messages 同一把 RLock）
+        with self._lock:
+            return self._load_messages_locked(sid)
+
+    def _load_messages_locked(self, sid: str | None = None) -> list[Any]:
         sid = sid or self.index.get("active")
         if not sid:
             return []
@@ -675,6 +701,10 @@ class SessionStore:
                                    level="error", session_id=sid)
 
     def _load_records_cached(self, sid: str | None) -> list[dict]:
+        with self._lock:
+            return self._load_records_cached_locked(sid)
+
+    def _load_records_cached_locked(self, sid: str | None) -> list[dict]:
         key = str(sid or self.index.get("active") or "")
         path = self._records_path(key)
         if path is None:
@@ -737,6 +767,10 @@ class SessionStore:
 
     def load_messages_seq(self, sid: str | None = None) -> tuple[list[Any], list[int]]:
         """同 load_messages，但同时给出每条消息的 seq（一一对应）。"""
+        with self._lock:
+            return self._load_messages_seq_locked(sid)
+
+    def _load_messages_seq_locked(self, sid: str | None = None) -> tuple[list[Any], list[int]]:
         key = str(sid or self.index.get("active") or "")
         path = self._records_path(key)
         if path is None:

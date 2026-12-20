@@ -17,6 +17,7 @@ import tempfile
 import argparse
 import threading
 import queue
+from collections import deque
 import subprocess
 import webbrowser
 import tkinter as tk
@@ -704,6 +705,7 @@ class HarnessGUI:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self._wake_pending = False
+        self._wake_alarm_pending = False
         self._stream_tag: str | None = None
         self._stream_tags: list[str] = []
         self._stream_pending = ""
@@ -732,8 +734,19 @@ class HarnessGUI:
         self._font_prompted = False
         self._font_fallback = False
         self._resize_job = None
-        self._view_sid = None          # 回合进行中只读查看的会话（None = 跟随 agent 活动会话）
-        self._unread_sids: set[str] = set()   # 在其他会话里完成回复的会话标记
+        self._view_sid = None          # 兼容保留；现在界面始终显示活动会话
+        self._unread_sids: set[str] = set()   # 在后台会话里完成回复的会话标记
+        # ---- 多会话并发：按会话的运行时界面状态 ----
+        self.running_sids: set[str] = set()        # 有回合在跑的会话
+        self._stopping_sids: set[str] = set()      # 已点停止、等待收尾的会话
+        self._live_buf: dict[str, list] = {}       # sid -> 本轮实时事件（流式/工具），切回时重放
+        self._live_base: dict[str, int] = {}       # sid -> 本轮开始前的历史长度（判断是否已落盘）
+        self._compressing_sids: set[str] = set()   # 正在压缩上下文的会话
+        self._pending_sends: dict[str, str] = {}   # sid -> 压缩完成后要发送的消息
+        self._pending_auto_sids: set[str] = set()  # sid -> 压缩完成后要起的自动回合
+        self._wake_pending_sids: set[str] = set()  # sid -> 回合忙/休眠时记下的唤醒
+        self._wake_alarm_sids: set[str] = set()    # 被唤醒原因是闹钟（toast 区分）
+        self._auto_ctx_keys: dict[str, tuple] = {} # sid -> 自动压缩去重键
         try:
             self.agent.set_wake_callback(self._on_agent_wake)
         except Exception as e:
@@ -750,6 +763,10 @@ class HarnessGUI:
         self._setting_sessions = False
         self._pending_action = None
         self._confirm_dialog = None
+        # 多会话并发：确认/选择请求排队，一次只弹一个（后来的请求不顶掉/不静默拒绝前面的）
+        self._confirm_queue: deque = deque()
+        self._confirm_active = None
+        self._pending_choices: deque = deque()
         self._toast_seq = 0
         self.current_tab = "chat"
         self._mcp_dirty = False   # 回复期间改过 MCP 勾选 → 回复结束后再重建工具
@@ -788,8 +805,16 @@ class HarnessGUI:
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+        # 闹钟调度：GUI/唤醒回调都就绪后再启动，重启后到期的闹钟此时补触发
+        root.after(250, self._start_alarms)
         if self._font_fallback:
             root.after(800, self._maybe_prompt_font)
+
+    def _start_alarms(self):
+        try:
+            self.agent.start_alarms()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._start_alarms", e)
 
     def _tk_exception(self, exc_type, exc, tb):
         import traceback as _tb
@@ -2510,10 +2535,18 @@ class HarnessGUI:
             if r.get("kind") == "media":
                 sub = (r.get("payload") or {}).get("kind") or ""
                 kind = "MEDIA" + (f" {t('media.kind.' + sub)}" if sub else "")
+            elif r.get("kind") == "alarm":
+                kind = "ALARM"
             else:
                 kind = "JOB" if r.get("kind") == "exec" else "AGENT"
-            head = (f"{r.get('created_at','')}  [{kind}]  [{st_txt}]  "
-                    f"{r.get('prompt','')[:60]}")
+            if r.get("kind") == "alarm":
+                fire_iso = (r.get("payload") or {}).get("fire_at_iso", "")
+                head = (f"{r.get('created_at','')}  [{kind}]  [{st_txt}]  "
+                        f"{t('alarm.fires_at', time=fire_iso)}  "
+                        f"{r.get('prompt','')[:60]}")
+            else:
+                head = (f"{r.get('created_at','')}  [{kind}]  [{st_txt}]  "
+                        f"{r.get('prompt','')[:60]}")
             ttk.Label(card, text=head, style="Field.TLabel",
                       wraplength=760, justify="left").pack(anchor="w")
             if r.get("result_preview"):
@@ -2531,7 +2564,9 @@ class HarnessGUI:
                           lambda rid=r.get("id"): (self.agent.runner.delete(rid),
                                                    self._refresh_tasks()),
                           parent_bg=CARD, radius=8, padx=8).pack(side="left")
-        active = sum(1 for r in runs if r.get("status") in ("pending", "running"))
+        active = sum(1 for r in runs
+                     if r.get("status") in ("pending", "running")
+                     and r.get("kind") != "alarm")
         summary = t("task.summary").format(total=len(runs), active=active)
         if mgr is not None:
             summary += "  ｜  " + t("mcp.summary").format(
@@ -4493,82 +4528,143 @@ class HarnessGUI:
         return win
 
     def _confirm(self, text, action):
-        if getattr(self, "_exec_confirm_event", None) is not None:
-            self._hide_confirm()
-        self._pending_action = action
-        self._open_confirm_dialog(text, yes_text=t("confirm"), danger=False,
-                                  yes_cmd=self._confirm_yes,
-                                  cancel_cmd=self._hide_confirm)
+        """本地确认（删除/清空等）：进入确认队列，避免顶掉正在等待的后台确认。"""
+        self._enqueue_confirm({"type": "local", "message": text, "action": action})
 
-    def _hide_confirm(self):
-        # 执行确认：取消 = 拒绝，唤醒等待的后台线程
-        ev = getattr(self, "_exec_confirm_event", None)
-        if ev is not None:
-            self._exec_confirm_event = None
-            self._exec_confirm_result = False
-            self._close_confirm_dialog()
-            ev.set()
+    def _enqueue_confirm(self, req: dict):
+        self._confirm_queue.append(req)
+        if self._confirm_active is None:
+            self._show_next_confirm()
+
+    def _session_title_for(self, sid: str) -> str:
+        sid = str(sid or "")
+        if not sid:
+            return ""
+        try:
+            for m in self.agent.list_sessions():
+                if m.get("id") == sid:
+                    return str(m.get("title") or "")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._session_title_for", e)
+        return ""
+
+    def _show_next_confirm(self):
+        """显示队列里的下一个确认；队列空时把等待中的选择卡放出来。"""
+        if getattr(self, "_confirm_active", None) is not None:
             return
+        while self._confirm_queue:
+            req = self._confirm_queue.popleft()
+            rtype = req.get("type")
+            if rtype == "exec":
+                self._confirm_active = req
+                kind = str(req.get("kind") or "")
+                detail = str(req.get("detail") or "")
+                label = t(f"confirm.kind.{kind}") if kind in (
+                    "bash", "cmd", "python", "memory", "mcp", "dsh_plugin",
+                    "poison") else kind
+                high = _is_high_risk(kind, detail)
+                if kind == "poison":
+                    preview = detail.replace("\n", " ")[:420]
+                else:
+                    preview = detail.replace("\n", " ")[:(300 if high else 180)]
+                if kind == "poison":
+                    tpl = "confirm.poison_warning"
+                elif kind == "history":
+                    tpl = "confirm.history"
+                elif high:
+                    tpl = "confirm.exec_danger"
+                else:
+                    tpl = "confirm.exec"
+                body = t(tpl, label=label, preview=preview)
+                title = self._session_title_for(req.get("session_id") or "")
+                if title:
+                    body = t("confirm.from_session", title=title) + "\n" + body
+                self._pending_action = None
+                self._open_confirm_dialog(
+                    body,
+                    yes_text=t("confirm.allow_anyway") if high else t("confirm"),
+                    danger=high, yes_cmd=self._confirm_yes,
+                    cancel_cmd=self._hide_confirm)
+                return
+            if rtype == "local":
+                self._confirm_active = req
+                self._pending_action = req.get("action")
+                self._open_confirm_dialog(str(req.get("message") or ""),
+                                          yes_text=t("confirm"), danger=False,
+                                          yes_cmd=self._confirm_yes,
+                                          cancel_cmd=self._hide_confirm)
+                return
+        self._confirm_active = None
+        self._show_next_choice()
+
+    def _resolve_confirm(self, allowed: bool):
+        """用户对当前弹窗做了选择（或显式取消）：只结算当前这一个，再弹下一个。"""
+        req = getattr(self, "_confirm_active", None)
+        self._confirm_active = None
         self._pending_action = None
         self._close_confirm_dialog()
+        if req is not None:
+            if req.get("type") == "exec":
+                box = req.get("box")
+                if isinstance(box, dict):
+                    box["ok"] = bool(allowed)
+                self._exec_confirm_result = bool(allowed)
+                ev = req.get("event")
+                if ev is not None:
+                    try:
+                        ev.set()
+                    except Exception as e:
+                        error_log.swallow(
+                            "harness_gui.HarnessGUI._resolve_confirm", e)
+            elif req.get("type") == "local":
+                action = req.get("action")
+                if allowed and action:
+                    try:
+                        action()
+                    except Exception as e:
+                        error_log.swallow(
+                            "harness_gui.HarnessGUI._resolve_confirm.action", e)
+        self._show_next_confirm()
+
+    def _hide_confirm(self):
+        self._resolve_confirm(False)
 
     def _confirm_yes(self):
-        # 执行确认：同意 = 允许执行，唤醒后台线程
-        ev = getattr(self, "_exec_confirm_event", None)
-        if ev is not None:
-            self._exec_confirm_event = None
-            self._exec_confirm_result = True
-            self._close_confirm_dialog()
-            ev.set()
-            return
-        action = self._pending_action
-        self._hide_confirm()
-        if action:
-            action()
+        self._resolve_confirm(True)
 
-    def _show_exec_confirm(self, kind: str, detail: str, event):
-        """GUI 线程：弹出"允许执行？"模态确认窗，event 由后台线程等待。"""
-        if (getattr(self, "_exec_confirm_event", None) is not None
-                or getattr(self, "_confirm_dialog", None) is not None):
-            self._hide_confirm()
-        self._exec_confirm_event = event
-        self._exec_confirm_result = False
-        # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
-        label = t(f"confirm.kind.{kind}") if kind in (
-            "bash", "cmd", "python", "memory", "mcp", "dsh_plugin", "poison") else kind
-        high = _is_high_risk(kind, detail)
-        if kind == "poison":
-            preview = str(detail).replace("\n", " ")[:420]
-        else:
-            preview = str(detail).replace("\n", " ")[:(300 if high else 180)]
-        # history 用自己的句式（"执行 翻查…"读起来别扭）
-        if kind == "poison":
-            tpl = "confirm.poison_warning"
-        elif kind == "history":
-            tpl = "confirm.history"
-        elif high:
-            tpl = "confirm.exec_danger"
-        else:
-            tpl = "confirm.exec"
-        self._open_confirm_dialog(
-            t(tpl, label=label, preview=preview),
-            yes_text=t("confirm.allow_anyway") if high else t("confirm"),
-            danger=high, yes_cmd=self._confirm_yes,
-            cancel_cmd=self._hide_confirm)
+    def _show_exec_confirm(self, kind: str, detail: str, event,
+                           session_id: str = "", box: dict | None = None):
+        """GUI 线程：把后台执行确认请求排入确认队列（一次只弹一个，不顶掉前面的）。"""
+        self._enqueue_confirm({"type": "exec", "kind": kind, "detail": detail,
+                               "event": event, "box": box,
+                               "session_id": session_id})
 
-    def _request_exec_confirm(self, kind: str, detail: str) -> bool:
+    def _request_exec_confirm(self, kind: str, detail: str,
+                              session_id: str = "") -> bool:
         """后台线程调用：把确认请求交给 GUI 主线程，阻塞等待用户决定。
-        无超时——等待直到用户明确选择。"""
+        无超时——等待直到用户明确选择；结果按请求独立保存（并发请求互不覆盖）。"""
         import threading
         ev = threading.Event()
-        self.q.put(("confirm_exec", (kind, detail, ev)))
+        box = {"ok": False}
+        self.q.put(("confirm_exec", (kind, detail, ev, box, session_id)))
         ev.wait()
-        return bool(getattr(self, "_exec_confirm_result", False))
+        return bool(box.get("ok"))
 
     # ---------- 决策卡（ask_user，多选一） ----------
-    def _show_choice(self, question: str, options: list[str], event):
-        """GUI 线程：显示多选一卡片（复用底部 bar 区域，独立组件）。"""
+    def _show_choice(self, question: str, options: list[str], event,
+                     box: dict | None = None):
+        """GUI 线程：显示多选一卡片；弹窗打开或已有选择卡时排队，不覆盖前一个。"""
+        if (getattr(self, "_confirm_active", None) is not None
+                or getattr(self, "_confirm_dialog", None) is not None
+                or getattr(self, "_choice_event", None) is not None):
+            self._pending_choices.append((question, options, event, box))
+            return
+        self._show_choice_now(question, options, event, box)
+
+    def _show_choice_now(self, question: str, options: list[str], event,
+                         box: dict | None = None):
         self._choice_event = event
+        self._choice_box = box
         self._choice_answer = ""
         # 销毁旧按钮
         for w in getattr(self, "_choice_btns", []):
@@ -4586,12 +4682,25 @@ class HarnessGUI:
             self._choice_btns.append(b)
         self.choice_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
 
+    def _show_next_choice(self):
+        if (getattr(self, "_confirm_active", None) is not None
+                or getattr(self, "_confirm_dialog", None) is not None
+                or getattr(self, "_choice_event", None) is not None):
+            return
+        if self._pending_choices:
+            q, opts, ev, box = self._pending_choices.popleft()
+            self._show_choice(q, opts, ev, box=box)
+
     def _pick_choice(self, value: str):
         ev = getattr(self, "_choice_event", None)
         if ev is None:
             return
         self._choice_answer = value
+        box = getattr(self, "_choice_box", None)
+        if isinstance(box, dict):
+            box["answer"] = value
         self._choice_event = None
+        self._choice_box = None
         for w in getattr(self, "_choice_btns", []):
             try:
                 w.destroy()
@@ -4600,14 +4709,16 @@ class HarnessGUI:
         self._choice_btns = []
         self.choice_bar.pack_forget()
         ev.set()
+        self._show_next_choice()
 
     def _request_choice(self, question: str, options: list[str]) -> str:
-        """后台线程调用：弹决策卡，阻塞等用户选（无超时）。"""
+        """后台线程调用：弹决策卡，阻塞等用户选（无超时）；结果按请求独立保存。"""
         import threading
         ev = threading.Event()
-        self.q.put(("choice", (question, options, ev)))
+        box = {"answer": ""}
+        self.q.put(("choice", (question, options, ev, box)))
         ev.wait()
-        return str(getattr(self, "_choice_answer", ""))
+        return str(box.get("answer", "") or getattr(self, "_choice_answer", ""))
 
     def _busy_guard(self):
         if self.busy:
@@ -4656,85 +4767,100 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._ctx_chat_status", e)
 
-    def _maybe_auto_compress(self) -> bool:
-        """只在“用户刚发消息 / 后台任务回来”时调用；回合中间绝不触发。"""
-        if self._ui_no_session or self.busy or self._compressing:
+    def _maybe_auto_compress(self, sid=None) -> bool:
+        """只在“用户刚发消息 / 后台任务回来”时调用；回合中间绝不触发。按会话判断。"""
+        if self._ui_no_session:
+            return False
+        sid = str(sid or self._viewed_sid())
+        if not sid or sid in self.running_sids or sid in self._compressing_sids:
             return False
         if str(getattr(self, "setting_vars", {}).get(
                 "HARNESS_CTX_COMPACT", "auto")).strip().lower() in (
                 "off", "0", "false", "no"):
             return False
-        st = self.agent.context_usage()
+        try:
+            st = self.agent.context_usage(sid)
+        except Exception:
+            return False
         pct = int(st.get("pct", 0) or 0)
         trigger = float(st.get("trigger", 0.80) or 0.80)
         if pct < int(trigger * 100):
             return False
-        sid = self.agent.sessions.active_id() or ""
-        key = (sid, len(self.agent.history or []), int(st.get("folded", 0) or 0))
-        if key == self._auto_ctx_key:
+        try:
+            hist = self.agent.snapshot_history(sid)
+        except Exception:
+            hist = []
+        key = (sid, len(hist), int(st.get("folded", 0) or 0))
+        if self._auto_ctx_keys.get(sid) == key:
             return False
-        self._auto_ctx_key = key
-        return self._compress_context(auto=True)
+        self._auto_ctx_keys[sid] = key
+        return self._compress_context(auto=True, sid=sid)
 
-    def _compress_context(self, auto: bool = False) -> bool:
-        if self._ui_no_session:
+    def _compress_context(self, auto: bool = False, sid=None) -> bool:
+        sid = str(sid or self._viewed_sid())
+        if not sid:
             if not auto:
                 self._toast(t("toast.pick_session"))
             return False
-        if self.busy:
-            if not auto:
-                self._toast(t("busy"))
-            return False
-        if self._compressing:
+        if sid in self._compressing_sids:
             if not auto:
                 self._toast(t("ctx.compressing"))
             return False
-        st = self.agent.context_usage()
+        if sid in self.running_sids:
+            if not auto:
+                self._toast(t("busy"))
+            return False
+        try:
+            st = self.agent.context_usage(sid)
+        except Exception:
+            st = {}
         if int(st.get("pct", 0) or 0) <= 0:
             if not auto:
                 self._toast(t("ctx.nothing"))
             return False
-        self._compressing = True
-        self._ctx_chat_status("ctx.chat_compressing")
-        try:
-            self.ctx_compress_btn.set_enabled(False)
-            self.ctx_compress_btn.set_text(t("ctx.compressing"))
-        except Exception as e:
-            error_log.swallow("harness_gui.HarnessGUI._compress_context", e)
-        self._toast(t("ctx.compressing"))
+        self._compressing_sids.add(sid)
+        self._sync_busy_flag()
+        if sid == self._viewed_sid():
+            self._ctx_chat_status("ctx.chat_compressing")
+            try:
+                self.ctx_compress_btn.set_enabled(False)
+                self.ctx_compress_btn.set_text(t("ctx.compressing"))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._compress_context", e)
+            self._toast(t("ctx.compressing"))
         target = float(st.get("target", 0.20) or 0.20)
-        threading.Thread(target=self._compress_worker, args=(target,),
+        threading.Thread(target=self._compress_worker, args=(target, sid),
                          daemon=True).start()
         return True
 
-    def _compress_worker(self, target_ratio=0.20):
+    def _compress_worker(self, target_ratio=0.20, sid=None):
+        sid = str(sid or self._viewed_sid())
         def progress(i, n):
-            self.q.put(("ctx_progress", (i, n)))
+            self.q.put(("ctx_progress", (sid, i, n)))
         try:
             res = self.agent.compress_session_context(
-                target_ratio=target_ratio, on_progress=progress)
+                target_ratio=target_ratio, on_progress=progress, session_id=sid)
         except Exception as e:
             error_log.report_error(
                 "context", "compress", e, level="error",
-                session_id=(self.agent.active_session_id() or ""),
-                user_visible=True)
+                session_id=sid, user_visible=True)
             res = {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:200]}"}
-        self.q.put(("ctx_done", res))
+        self.q.put(("ctx_done", (sid, res)))
 
     def _update_ctx_status(self):
-        """侧栏显示当前会话的上下文占用百分比（从会话历史估算，空会话 0%）。"""
+        """侧栏显示当前查看会话的上下文占用百分比（从会话历史估算，空会话 0%）。"""
         w = getattr(self, "ctx_status", None)
         if w is None:
             return
-        if self._ui_no_session:
+        sid = self._viewed_sid()
+        if self._ui_no_session or not sid:
             w.set_text(t("ctx.usage", pct=0))
             w.set_colors(fg=SIDE_TEXT)
             return
-        if self._readonly_viewing():
-            w.set_text(t("ctx.readonly_view"))
-            w.set_colors(fg=SIDE_TEXT)
-            return
-        st = self.agent.context_usage()
+        try:
+            st = self.agent.context_usage(sid)
+        except Exception:
+            st = {}
         used = int(st.get("used", 0) or 0)
         window = int(st.get("window", 0) or 0)
         pct = int(st.get("pct", 0) or 0)
@@ -5078,7 +5204,8 @@ class HarnessGUI:
                            key=lambda s: s.get("created_at", ""))
             active = self.agent.active_session_id()
             viewed = self._view_sid_current()
-            readonly = self._readonly_viewing()
+            readonly = False
+            running = tuple(sorted(self.running_sids))
             # 按会话名过滤（大小写不敏感）
             query = (self.search_var.get().strip().lower()
                      if hasattr(self, "search_var") else "")
@@ -5091,7 +5218,7 @@ class HarnessGUI:
             # 选中项短暂消失又重现，看起来像会话蓝底在闪
             sig = tuple((m.get("id"), m.get("title"), m.get("message_count"))
                         for m in metas) + (active, viewed, query, self._ui_no_session,
-                                           tuple(sorted(self._unread_sids)))
+                                           tuple(sorted(self._unread_sids)), running)
             if getattr(self, "_session_sig", None) == sig:
                 return
             self._session_sig = sig
@@ -5103,6 +5230,8 @@ class HarnessGUI:
             active_iid = None
             for m in metas:
                 title = m.get('title', t('session.default'))
+                if m["id"] in self.running_sids:
+                    title = "▶ " + title
                 if m["id"] in self._unread_sids and m["id"] != viewed:
                     title = "● " + title
                 count = t('session.msg_count', n=m.get('message_count', 0))
@@ -5152,40 +5281,84 @@ class HarnessGUI:
         self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
 
     def _set_session_controls(self, enabled: bool):
-        for name in ("send_btn", "ctx_compress_btn", "upload_btn"):
-            w = getattr(self, name, None)
-            if w is not None:
-                try:
-                    w.set_enabled(bool(enabled))
-                except Exception as e:
-                    error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
         if not enabled:
+            for name in ("send_btn", "ctx_compress_btn", "upload_btn"):
+                w = getattr(self, name, None)
+                if w is not None:
+                    try:
+                        w.set_enabled(False)
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
             try:
                 self._hide_stop()
             except Exception as e:
                 error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
+            return
+        for name in ("send_btn", "upload_btn"):
+            w = getattr(self, name, None)
+            if w is not None:
+                try:
+                    w.set_enabled(True)
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._set_session_controls", e)
+        self._update_turn_controls()
 
-    # ---------------- 回合进行中的只读会话查看 ----------------
+    # ---------------- 多会话并发：按会话的视图/运行状态 ----------------
+    def _viewed_sid(self) -> str:
+        if getattr(self, "_ui_no_session", False):
+            return ""
+        return self.agent.active_session_id() or ""
+
+    def _view_running(self) -> bool:
+        sid = self._viewed_sid()
+        return bool(sid) and sid in self.running_sids
+
+    def _sid_busy(self, sid: str) -> bool:
+        """会话是否在跑/压缩中（内核运行态 + GUI 侧排队/启动窗口都算）。"""
+        sid = str(sid or "")
+        return bool(sid) and (self.agent.is_session_running(sid)
+                              or sid in self.running_sids
+                              or sid in self._compressing_sids)
+
+    def _sync_busy_flag(self):
+        # self.busy 保留为“是否有任意会话在跑”（设置/后端等全局操作据此拦截）
+        self.busy = bool(self.running_sids) or bool(getattr(self, "_compressing_sids", None))
+
+    def _update_turn_controls(self):
+        """按当前查看会话是否在跑，更新停止按钮 / 压缩按钮 / 发送按钮状态。"""
+        try:
+            sid = self._viewed_sid()
+            running = bool(sid) and sid in self.running_sids
+            if running:
+                self._show_stop()
+            else:
+                self._hide_stop()
+            if getattr(self, "send_btn", None) is not None:
+                self.send_btn.set_enabled(bool(sid))
+            if getattr(self, "ctx_compress_btn", None) is not None:
+                comp = bool(sid) and sid in self._compressing_sids
+                self.ctx_compress_btn.set_enabled(bool(sid) and not running and not comp)
+                self.ctx_compress_btn.set_text(
+                    t("ctx.compressing") if comp else t("ctx.compress"))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._update_turn_controls", e)
+
     def _readonly_viewing(self) -> bool:
-        """是否正在回合进行中只读查看另一个会话（不是 agent 当前活动会话）。"""
-        vs = getattr(self, "_view_sid", None)
-        return bool(vs) and vs != (self.agent.active_session_id() or "")
+        """多会话并发后不再有只读查看：任何会话都可查看/发送/停止。"""
+        return False
 
     def _view_sid_current(self):
-        """当前界面显示的是哪个会话：只读查看时是 _view_sid，否则跟活动会话。"""
-        if self._readonly_viewing():
-            return self._view_sid
+        """当前界面显示的会话（始终是 agent 的活动会话）。"""
         return self.agent.active_session_id()
 
     def _messages_for_view(self) -> list:
-        """对话区应渲染的消息：只读查看时从会话记录加载，绝不替换 agent.history。"""
-        if self._readonly_viewing():
-            try:
-                msgs, _seqs = self.agent.sessions.load_messages_seq(self._view_sid)
-                return list(msgs)
-            except Exception as e:
-                error_log.swallow("harness_gui._messages_for_view", e)
-                return []
+        """对话区应渲染的消息：取当前查看会话 runtime 的快照（线程安全）。"""
+        try:
+            sid = self._view_sid_current()
+            if sid and hasattr(self.agent, "snapshot_history"):
+                return list(self.agent.snapshot_history(sid))
+        except Exception as e:
+            error_log.swallow("harness_gui._messages_for_view", e)
         return list(getattr(self.agent, "history", []))
 
     def _reset_stream_state(self):
@@ -5194,17 +5367,8 @@ class HarnessGUI:
         self._stream_pending = ""
 
     def _return_to_live_view(self, toast: bool = False):
-        """从只读查看回到正在回复的活动会话（不切换 agent 会话）。"""
-        if not self._view_sid:
-            return
+        """兼容保留：不再有只读查看模式。"""
         self._view_sid = None
-        self._unread_sids.discard(self.agent.active_session_id() or "")
-        self._reset_stream_state()
-        self._reload_chat()
-        self._refresh_sessions()
-        self._update_ctx_status()
-        if toast:
-            self._toast(t("session.view_live"))
 
     def _chat_cancel_render(self):
         """取消正在进行的窗口化渲染。"""
@@ -5266,6 +5430,7 @@ class HarnessGUI:
             self._nav_reset()
             self.chat_wrap.place_forget()
             self.welcome.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self._replay_live_for_view()
             return
         self._ensure_chat_visible()
         self.chat.configure(state="normal")
@@ -5359,6 +5524,7 @@ class HarnessGUI:
             error_log.swallow("harness_gui.HarnessGUI._render_chat_batch", e)
         self._chat_render_anchor = None
         self.chat.configure(state="disabled")
+        self._replay_live_for_view()
 
     def _render_history_message(self, m, pending_calls: dict[str, str]):
         ts = (getattr(m, "additional_kwargs", {}) or {}).get("ts", "")
@@ -6587,47 +6753,26 @@ class HarnessGUI:
             error_log.swallow("harness_gui.HarnessGUI._sync_session_selection", e)
 
     def _on_tv_dblclick(self, event):
-        """双击 Treeview 会话：改名。"""
+        """双击 Treeview 会话：改名（运行中也可改名，不影响回合）。"""
         iid = self._tv_iid_at(event.y)
         sids = getattr(self, "session_sids", [])
         if iid and iid in sids:
-            if self.busy:
-                self._toast(t("busy"), error=True)
-                self.root.after_idle(self._sync_session_selection)
-                return
             self._session_rename(sids.index(iid))
 
     def _on_session_click(self, idx: int):
+        """切换当前查看会话：多会话并发下随时可切（运行中的会话照常在后台跑）。"""
         if self._setting_sessions:
             return
         sid = self.session_sids[idx] if idx < len(self.session_sids) else None
         if not sid:
             return
         active = self.agent.active_session_id()
-        if self.busy:
-            # 回合进行中：不切换 agent 的活动会话（正在跑的回合绑定在 active 上），
-            # 只允许只读查看其它会话；点回 active 恢复实时视图。
-            if sid == active:
-                self._unread_sids.discard(sid)
-                if self._view_sid:
-                    self._return_to_live_view(toast=True)
-                else:
-                    self._refresh_sessions()
-            else:
-                self._view_sid = sid
-                self._unread_sids.discard(sid)
-                self._reset_stream_state()
-                self._reload_chat()
-                self._refresh_sessions()
-                self._render_audit()
-                self._update_ctx_status()
-                self._toast(t("session.readonly_view"))
-            self.root.after_idle(self._sync_session_selection)
-            return
         self._view_sid = None
         if not self._ui_no_session and sid == active:
             self._unread_sids.discard(sid)
+            self._update_turn_controls()
             self._refresh_sessions()
+            self.root.after_idle(self._sync_session_selection)
             return
         self.agent.switch_session(sid)
         self._unread_sids.discard(sid)
@@ -6637,6 +6782,8 @@ class HarnessGUI:
         self._refresh_sessions()
         self._render_audit()
         self._update_ctx_status()
+        self._update_turn_controls()
+        self.root.after_idle(self._sync_session_selection)
 
     def _session_rename(self, idx: int):
         """双击某会话改名：先切到它，再进入改名输入框。"""
@@ -6668,7 +6815,8 @@ class HarnessGUI:
         if self._ui_no_session:
             self._toast(t("toast.pick_session"))
             return
-        if self._busy_guard():
+        if self._view_running():
+            self._toast(t("busy"), error=True)
             return
         sid = self.agent.active_session_id()
         if not sid:
@@ -6689,8 +6837,7 @@ class HarnessGUI:
             self._toast(t("toast.renamed", t=title[:20]))
 
     def _new_session(self):
-        if self._busy_guard():
-            return
+        # 多会话并发：其它会话在跑时也能新建会话继续聊
         self.agent.new_session()
         self._ui_no_session = False
         self._set_session_controls(True)
@@ -6698,39 +6845,72 @@ class HarnessGUI:
         self._refresh_sessions()
         self._render_audit()
         self._update_ctx_status()
+        self._update_turn_controls()
         self._toast(t("toast.created"))
 
     def _delete_session(self):
         if self._ui_no_session:
             self._toast(t("toast.pick_session"))
             return
-        if self._busy_guard():
-            return
         sid = self.agent.active_session_id()
-        if sid:
-            self._confirm(t("confirm.delete_session", t=self.header_session.cget("text")),
-                          lambda: self._do_delete(sid))
+        if not sid:
+            return
+        if self._sid_busy(sid):
+            self._toast(t("session.running_block"), error=True)
+            return
+        self._confirm(t("confirm.delete_session", t=self.header_session.cget("text")),
+                      lambda: self._do_delete(sid))
 
     def _do_delete(self, sid):
-        self.agent.delete_session(sid)
+        if self._sid_busy(sid):
+            self._toast(t("session.running_block"), error=True)
+            return
+        ok = self.agent.delete_session(sid)
+        if ok is False:
+            self._toast(t("session.running_block"), error=True)
+            return
+        # 删会话后清掉它的任务/闹钟记录与界面缓存；任务页立即刷新
+        self._live_buf.pop(sid, None)
+        self._live_base.pop(sid, None)
+        self._unread_sids.discard(sid)
+        self._pending_sends.pop(sid, None)
+        self._pending_auto_sids.discard(sid)
+        self._compressing_sids.discard(sid)
+        self._stopping_sids.discard(sid)
+        self._wake_pending_sids.discard(sid)
+        self._wake_alarm_sids.discard(sid)
+        self._auto_ctx_keys.pop(sid, None)
+        self._view_sid = None
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
         self._update_ctx_status()
+        self._update_turn_controls()
+        try:
+            self._refresh_tasks(force=True)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._do_delete", e)
         self._toast(t("toast.deleted"))
 
     def _clear(self):
         if self._ui_no_session:
             self._toast(t("toast.pick_session"))
             return
-        if self._busy_guard():
-            return
         sid = self.agent.active_session_id()
-        if sid:
-            self._confirm(t("confirm.clear"), lambda: self._do_clear(sid))
+        if not sid:
+            return
+        if self._sid_busy(sid):
+            self._toast(t("session.running_block"), error=True)
+            return
+        self._confirm(t("confirm.clear"), lambda: self._do_clear(sid))
 
     def _do_clear(self, sid):
-        self.agent.clear_history()
+        if self._sid_busy(sid):
+            self._toast(t("session.running_block"), error=True)
+            return
+        self.agent.clear_history(sid)
+        self._live_buf.pop(sid, None)
+        self._live_base.pop(sid, None)
         self._reload_chat()
         self._refresh_sessions()
         self._render_audit()
@@ -7362,6 +7542,110 @@ class HarnessGUI:
         self._send()
         return "break"
 
+    # ---------------- 多会话并发：实时事件缓冲与重放 ----------------
+    def _live_record(self, sid, kind, data):
+        try:
+            self._live_buf.setdefault(str(sid), []).append((kind, data))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._live_record", e)
+
+    def _apply_view_event(self, sid, kind, data):
+        """把某会话的实时事件画到当前对话区（仅当 sid 就是当前查看会话时调用）。"""
+        if str(sid) != self._viewed_sid():
+            return
+        try:
+            if kind == "stream":
+                self._stream_append(str(data or ""))
+            elif kind == "tool_call":
+                name, args, call_id = data
+                self._append_tool_block(str(name), args,
+                                        call_id=str(call_id or ""))
+            elif kind == "tool_result":
+                name, content, call_id = data
+                key = str(call_id or "")
+                if key and key in self._tool_blocks:
+                    self._update_tool_block(key, content)
+                else:
+                    self._append_tool_block(str(name or "tool"), {}, content,
+                                            call_id=key, live=False)
+            elif kind == "you":
+                self._append_chat_msg(t("you"), str(data or ""))
+            elif kind == "answer":
+                self._clear_stream_bubbles()
+                self._append_chat_msg("agent", str(data or ""))
+                try:
+                    vals = config_store.read_values(self.env_path)
+                    if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
+                            and not str(data).startswith(t("media.done"))):
+                        self._speak_async(str(data))
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._apply_view_event", e)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._apply_view_event", e)
+
+    def _replay_live_for_view(self):
+        """切回仍在运行的会话后，补画本轮已发生但尚未落盘的实时事件。"""
+        try:
+            sid = self._viewed_sid()
+            buf = self._live_buf.get(sid) or []
+            if not sid or not buf:
+                return
+            ans = ""
+            for k, d in buf:
+                if k == "answer":
+                    ans = str(d or "")
+            if any(k == "answer" for k, _ in buf):
+                # 已收到最终答复：若历史快照里还没有它（如分批渲染期间到达），补画一次
+                if ans:
+                    msgs = getattr(self, "_chat_msgs", []) or []
+                    last = msgs[-1] if msgs else None
+                    last_text = str(getattr(last, "content", "") or "").strip()
+                    if not (getattr(last, "type", "") == "ai"
+                            and (last_text == ans.strip()
+                                 or last_text.endswith(ans.strip()))):
+                        self._clear_stream_bubbles()
+                        self._append_chat_msg("agent", ans)
+                        try:
+                            vals = config_store.read_values(self.env_path)
+                            if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
+                                    and not ans.startswith(t("media.done"))):
+                                self._speak_async(ans)
+                        except Exception as e:
+                            error_log.swallow(
+                                "harness_gui.HarnessGUI._replay_live_for_view", e)
+                return
+            base = self._live_base.get(sid)
+            msgs = getattr(self, "_chat_msgs", []) or []
+            if base is not None and len(msgs) > int(base):
+                return           # 本轮已落盘进历史，重放会重复
+            for k, d in list(buf):
+                if k in ("stream", "tool_call", "tool_result", "you"):
+                    self._apply_view_event(sid, k, d)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._replay_live_for_view", e)
+
+    def _begin_turn(self, sid, text, images=None):
+        """在指定会话启动一个用户回合（不要求它就是当前查看会话）。"""
+        sid = str(sid or "")
+        if not sid or sid in self.running_sids or not self.agent.sessions.known(sid):
+            return False
+        self.running_sids.add(sid)
+        self._stopping_sids.discard(sid)
+        self._live_buf[sid] = []
+        self._live_base.pop(sid, None)
+        if sid == self._viewed_sid():
+            self._chat_follow = True
+            self._append_chat_msg(t("you"), text)
+        else:
+            self._live_record(sid, "you", text)
+        self._sync_busy_flag()
+        if sid == self._viewed_sid():
+            self._update_turn_controls()
+        self._refresh_sessions()
+        threading.Thread(target=self._worker,
+                         args=(text, images or [], sid), daemon=True).start()
+        return True
+
     def _send(self):
         text = self.entry.get("1.0", "end").strip()
         if not text or text == t("entry.placeholder"):
@@ -7369,65 +7653,66 @@ class HarnessGUI:
         if self._ui_no_session:
             self._toast(t("toast.pick_session"))
             return
-        if getattr(self, "_compressing", False):
-            self._toast(t("ctx.compressing"))
-            return
-        if self._readonly_viewing():
-            self._toast(t("session.readonly_cannot_send"), error=True)
+        sid = self._viewed_sid()
+        if not sid:
+            self._toast(t("toast.pick_session"))
             return
         if getattr(self, "media_var", None) is not None and self.media_var.get():
             self._send_media(text)
             return
-        if self.busy:
-            # 编排进行中：用户指示不打断，排队注入 inbox，下一轮生效；
-            # 回合中间不做自动压缩。
+        if sid in self._compressing_sids:
+            self._toast(t("ctx.compressing"))
+            return
+        if sid in self.running_sids:
+            # 本会话编排进行中：用户指示不打断，排队注入 inbox，下一轮生效
             runner = getattr(self.agent, "runner", None)
             if runner is not None:
-                runner.inject_user(text)
-                self._append_chat_msg(t("you"), text)
+                runner.inject_user(text, session_id=sid)
+                if sid == self._viewed_sid():
+                    self._append_chat_msg(t("you"), text)
+                else:
+                    self._live_record(sid, "you", text)
                 self._toast(t("task.queued"))
             else:
                 self._toast(t("busy"), error=True)
             self.entry.delete("1.0", "end")
             return
-        if self._skip_auto_once:
-            self._skip_auto_once = False
-        elif self._maybe_auto_compress():
+        if self._maybe_auto_compress(sid):
             # 先整理本会话记忆，完成后再真正发出这条消息
-            self._pending_send = text
+            self._pending_sends[sid] = text
             self.entry.delete("1.0", "end")
             return
         self.entry.delete("1.0", "end")
-        self._chat_follow = True
-        self._append_chat_msg(t("you"), text)
         # 从消息里提取图片/视频路径：多模态模型直接看，纯文本模型自动降级为路径文字
         images = file_bridge.find_media_paths(self.ws, text)
-        self.busy = True
-        self.send_btn.set_enabled(False)
-        self._show_stop()
-        threading.Thread(target=self._worker, args=(text, images), daemon=True).start()
+        self._begin_turn(sid, text, images)
 
     def _show_stop(self):
-        self._stopping = False
+        sid = self._viewed_sid()
+        stopping = bool(sid) and sid in self._stopping_sids
         try:
-            self.stop_btn.set_text(t("chat.stop"))
-            self.stop_btn.set_enabled(True)
+            self.stop_btn.set_text(t("chat.stopping") if stopping else t("chat.stop"))
+            self.stop_btn.set_enabled(not stopping)
             self.stop_btn.pack(side="right", padx=(0, 6), pady=8)
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._show_stop", e)
 
     def _hide_stop(self):
-        self._stopping = False
         try:
             self.stop_btn.pack_forget()
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._hide_stop", e)
 
     def _stop_agent(self):
-        if not self.busy or self._stopping:
+        sid = self._viewed_sid()
+        if not sid or sid not in self.running_sids or sid in self._stopping_sids:
             return
-        self._stopping = True
-        self.agent.request_stop()
+        self._stopping_sids.add(sid)
+        # 用户明确停止：丢弃该会话挂起的唤醒，避免收尾后又自动起回合抢跑
+        self._wake_pending_sids.discard(sid)
+        self._wake_alarm_sids.discard(sid)
+        self._pending_auto_sids.discard(sid)
+        self.agent.request_stop(sid)
         try:
             self.stop_btn.set_text(t("chat.stopping"))
             self.stop_btn.set_enabled(False)
@@ -7499,7 +7784,7 @@ class HarnessGUI:
         try:
             rec = self.agent.submit_media(text, kind=kind, steps=steps, seed=seed,
                                           image=str(image or ""), timeout=timeout,
-                                          sleep=not self.busy)
+                                          sleep=not self.running_sids)
         except Exception as e:
             self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
             return
@@ -7578,85 +7863,111 @@ class HarnessGUI:
         if not quiet:
             self._toast(t("tts.stop"))
 
-    def _worker(self, text, images=None):
+    def _worker(self, text, images=None, sid=None):
+        sid = str(sid or self._viewed_sid())
         def progress(s):
             self.q.put(("log", s))
+        def put(kind, data):
+            self.q.put((kind, (sid, data)))
         def on_token(s):
-            self.q.put(("stream", s))
+            put("stream", s)
         def on_tool(name, args, call_id=""):
-            self.q.put(("tool_call", (name, args, call_id)))
+            put("tool_call", (name, args, call_id))
         def on_tool_result(name, content, call_id=""):
-            self.q.put(("tool_result", (name, content, call_id)))
+            put("tool_result", (name, content, call_id))
+        def on_round(base=None):
+            self.q.put(("round", (sid, int(base) if base is not None else 0)))
         try:
             ans = self.agent.chat(text, on_progress=progress, images=images,
                                   on_token=on_token, on_tool=on_tool,
-                                  on_tool_result=on_tool_result)
-            self.q.put(("answer", ans))
+                                  on_tool_result=on_tool_result,
+                                  session_id=sid, on_round=on_round)
+            put("answer", ans)
         except ChatCancelled:
-            self.q.put(("answer", t("chat.stopped")))
+            put("answer", t("chat.stopped"))
         except Exception as e:
             error_log.report_error(
                 "chat", "run", e, level="error",
-                session_id=(self.agent.active_session_id() or ""),
+                session_id=sid,
                 user_visible=True)
-            self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
+            put("answer", f"[error] {type(e).__name__}: {str(e)[:200]}")
         finally:
-            self.q.put(("done", ""))
+            self.q.put(("done", sid))
 
     def _on_agent_wake(self, run_id):
         """TaskRunner 在任务线程回调：只投队列，处理留在主线程。"""
         self.q.put(("wake", run_id))
 
-    def _start_auto_turn(self):
-        """后台任务完成且当前空闲：自动起一轮汇总，不用用户再发消息。"""
-        if self.busy:
+    def _start_auto_turn(self, sid=None):
+        """指定会话（默认当前查看会话）有后台结果且空闲：自动起一轮汇总。"""
+        sid = str(sid or self._viewed_sid())
+        if not sid or not self.agent.sessions.known(sid):
+            sid = self._viewed_sid()
+        if not sid:
             return
         runner = getattr(self.agent, "runner", None)
-        if runner is None or not runner.has_inbox():
+        if runner is None or not runner.has_inbox_for(sid):
+            self._wake_pending_sids.discard(sid)
+            self._wake_alarm_sids.discard(sid)
+            return
+        if sid in self.running_sids:
+            self._wake_pending_sids.add(sid)
             return
         # 本地模型正为媒体任务休眠：先延后汇总，等媒体收尾唤醒后再补跑
         try:
             if getattr(self.agent, "is_llm_sleeping", lambda: False)():
-                self._wake_pending = True
+                self._wake_pending_sids.add(sid)
                 return
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._start_auto_turn", e)
-        if self._skip_auto_once:
-            self._skip_auto_once = False
-        elif self._maybe_auto_compress():
-            self._pending_auto_turn = True
+        if self._maybe_auto_compress(sid):
+            self._pending_auto_sids.add(sid)
             return
-        self.busy = True
-        self.send_btn.set_enabled(False)
-        self._show_stop()
-        self._toast(t("task.auto_wake"))
-        threading.Thread(target=self._auto_worker, daemon=True).start()
+        self.running_sids.add(sid)
+        self._stopping_sids.discard(sid)
+        self._live_buf[sid] = []
+        self._live_base.pop(sid, None)
+        self._sync_busy_flag()
+        is_alarm = sid in self._wake_alarm_sids
+        self._wake_alarm_sids.discard(sid)
+        self._wake_pending_sids.discard(sid)
+        if sid == self._viewed_sid():
+            self._update_turn_controls()
+            self._toast(t("alarm.wake") if is_alarm else t("task.auto_wake"))
+        self._refresh_sessions()
+        threading.Thread(target=self._auto_worker, args=(sid,), daemon=True).start()
 
-    def _auto_worker(self):
+    def _auto_worker(self, sid=None):
+        sid = str(sid or self._viewed_sid())
         def progress(s):
             self.q.put(("log", s))
+        def put(kind, data):
+            self.q.put((kind, (sid, data)))
         def on_token(s):
-            self.q.put(("stream", s))
+            put("stream", s)
         def on_tool(name, args, call_id=""):
-            self.q.put(("tool_call", (name, args, call_id)))
+            put("tool_call", (name, args, call_id))
         def on_tool_result(name, content, call_id=""):
-            self.q.put(("tool_result", (name, content, call_id)))
+            put("tool_result", (name, content, call_id))
+        def on_round(base=None):
+            self.q.put(("round", (sid, int(base) if base is not None else 0)))
         try:
-            ans = self.agent.resume_from_inbox(on_progress=progress,
-                                               on_token=on_token, on_tool=on_tool,
-                                               on_tool_result=on_tool_result)
+            ans = self.agent.resume_from_inbox(
+                on_progress=progress, on_token=on_token, on_tool=on_tool,
+                on_tool_result=on_tool_result, session_id=sid,
+                on_round=on_round)
             if ans:
-                self.q.put(("answer", ans))
+                put("answer", ans)
         except ChatCancelled:
-            self.q.put(("answer", t("chat.stopped")))
+            put("answer", t("chat.stopped"))
         except Exception as e:
             error_log.report_error(
                 "chat", "auto_turn", e, level="error",
-                session_id=(self.agent.active_session_id() or ""),
+                session_id=sid,
                 user_visible=True)
-            self.q.put(("answer", f"[error] {type(e).__name__}: {str(e)[:200]}"))
+            put("answer", f"[error] {type(e).__name__}: {str(e)[:200]}")
         finally:
-            self.q.put(("done", ""))
+            self.q.put(("done", sid))
 
     # ---------------- 关窗 / 转后台 / 真正退出 ----------------
     def _close_to_background_enabled(self) -> bool:
@@ -7710,11 +8021,13 @@ class HarnessGUI:
         try:
             runner = getattr(self.agent, "runner", None)
             if runner is not None:
+                # 待触发闹钟不算「进行中的工作」：退出确认不该因为它弹窗
                 n = sum(1 for r in runner.list_runs(limit=200)
-                        if r.get("status") in ("pending", "running"))
+                        if r.get("status") in ("pending", "running")
+                        and r.get("kind") != "alarm")
         except Exception:
             n = 0
-        return (bool(self.busy) or n > 0), n
+        return (bool(self.running_sids) or bool(self.busy) or n > 0), n
 
     def request_quit(self, ask: bool = True):
         """真正退出（Cmd+Q / 菜单退出 / 关闭且未开转后台）。"""
@@ -7769,7 +8082,7 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
 
-    def _poll(self):
+    def _poll(self, once: bool = False):
         if getattr(self, "_quitting", False):
             return
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
@@ -7783,7 +8096,7 @@ class HarnessGUI:
         # 每 5 秒检查系统深浅色（约 50 次 × 100ms），未手动覆盖时自动跟随
         if not bg and not self.busy and self._poll_tick % 50 == 0:
             self._check_system_theme()
-        if not bg and not self.busy and self._poll_tick % 20 == 0:
+        if not bg and self._poll_tick % 20 == 0:
             self._refresh_sessions()
         # 「任务」页自动轮询（约 1s 一次，内容没变不重建）——不需要手动点刷新
         if not bg and self._poll_tick % 10 == 0 and \
@@ -7797,75 +8110,83 @@ class HarnessGUI:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     self._on_log_line(str(payload or ""))
-                elif kind == "stream":
-                    if not self._readonly_viewing():
-                        self._stream_append(str(payload or ""))
-                elif kind == "tool_call":
-                    if not self._readonly_viewing():
-                        name, args, call_id = payload
-                        self._append_tool_block(str(name), args, call_id=str(call_id or ""))
+                elif kind in ("stream", "tool_call", "tool_result", "answer"):
+                    # 多会话并发：事件带会话 id；当前查看的会话实时上屏，其它会话进缓冲
+                    try:
+                        sid, data = payload
+                    except Exception:
+                        sid, data = self._viewed_sid(), payload
+                    sid = str(sid or self._viewed_sid())
+                    self._live_record(sid, kind, data)
+                    if sid == self._viewed_sid():
+                        # 历史分批渲染期间先缓冲，渲染完成由 _replay_live_for_view 统一补画
+                        if not getattr(self, "_chat_loading", False):
+                            self._apply_view_event(sid, kind, data)
+                    elif kind == "answer":
+                        self._unread_sids.add(sid)
+                elif kind == "round":
+                    try:
+                        sid, base = payload
+                    except Exception:
+                        sid, base = self._viewed_sid(), 0
+                    sid = str(sid or self._viewed_sid())
+                    self._live_buf[sid] = []
+                    self._live_base[sid] = int(base or 0)
                 elif kind == "ctx_progress":
-                    i, n = payload
                     try:
-                        self.ctx_compress_btn.set_text(t("ctx.progress", i=i, n=n))
-                    except Exception as e:
-                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
-                elif kind == "ctx_done":
-                    self._compressing = False
-                    try:
-                        self.ctx_compress_btn.set_enabled(True)
-                        self.ctx_compress_btn.set_text(t("ctx.compress"))
-                    except Exception as e:
-                        error_log.swallow("harness_gui.HarnessGUI._poll", e)
-                    res = payload or {}
-                    if res.get("ok"):
-                        self._ctx_chat_status("ctx.chat_done")
-                        self._toast(t("ctx.compress_done", n=res.get("folded", 0)))
-                        self._update_ctx_status()
-                    elif res.get("reason") == "nothing_to_compress":
-                        self._ctx_chat_status("ctx.chat_nothing")
-                        self._toast(t("ctx.nothing"))
-                    else:
-                        self._ctx_chat_status("ctx.chat_failed")
-                        self._toast(t("ctx.fail", e=str(res.get("reason", ""))[:120]),
-                                    error=True)
-                    if self._pending_send:
-                        pending = self._pending_send
-                        self._pending_send = None
-                        self.entry.delete("1.0", "end")
-                        self.entry.insert("1.0", pending)
-                        self._skip_auto_once = True
-                        self._send()
-                    elif self._pending_auto_turn:
-                        self._pending_auto_turn = False
-                        self._skip_auto_once = True
-                        self._start_auto_turn()
-                elif kind == "tool_result":
-                    if not self._readonly_viewing():
-                        name, content, call_id = payload
-                        key = str(call_id or "")
-                        if key and key in self._tool_blocks:
-                            self._update_tool_block(key, content)
-                        else:
-                            self._append_tool_block(str(name or "tool"), {}, content,
-                                                    call_id=key, live=False)
-                elif kind == "answer":
-                    if self._readonly_viewing():
-                        # 正在只读看别的会话：回复已落盘到原会话，不写入当前视图
+                        sid, i, n = payload
+                    except Exception:
+                        sid, i, n = self._viewed_sid(), 0, 0
+                    if sid == self._viewed_sid():
                         try:
-                            self._unread_sids.add(self.agent.active_session_id() or "")
-                        except Exception as e:
-                            error_log.swallow("harness_gui._poll.answer", e)
-                    else:
-                        self._clear_stream_bubbles()
-                        self._append_chat_msg("agent", payload)
-                        try:
-                            vals = config_store.read_values(self.env_path)
-                            if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
-                                    and not payload.startswith(t("media.done"))):
-                                self._speak_async(payload)
+                            self.ctx_compress_btn.set_text(t("ctx.progress", i=i, n=n))
                         except Exception as e:
                             error_log.swallow("harness_gui.HarnessGUI._poll", e)
+                elif kind == "ctx_done":
+                    try:
+                        sid, res = payload
+                    except Exception:
+                        sid, res = self._viewed_sid(), payload
+                    sid = str(sid or self._viewed_sid())
+                    res = res or {}
+                    self._compressing_sids.discard(sid)
+                    self._sync_busy_flag()
+                    viewed_now = self._viewed_sid()
+                    if sid == viewed_now:
+                        try:
+                            self.ctx_compress_btn.set_enabled(True)
+                            self.ctx_compress_btn.set_text(t("ctx.compress"))
+                        except Exception as e:
+                            error_log.swallow("harness_gui.HarnessGUI._poll", e)
+                    if res.get("ok"):
+                        if sid == viewed_now:
+                            self._ctx_chat_status("ctx.chat_done")
+                            self._toast(t("ctx.compress_done", n=res.get("folded", 0)))
+                            self._update_ctx_status()
+                    elif res.get("reason") == "nothing_to_compress":
+                        if sid == viewed_now:
+                            self._ctx_chat_status("ctx.chat_nothing")
+                            self._toast(t("ctx.nothing"))
+                    else:
+                        if sid == viewed_now:
+                            self._ctx_chat_status("ctx.chat_failed")
+                            self._toast(t("ctx.fail", e=str(res.get("reason", ""))[:120]),
+                                        error=True)
+                    if sid in self._pending_sends:
+                        pending = self._pending_sends.pop(sid)
+                        if pending:
+                            if sid == self._viewed_sid():
+                                self.entry.delete("1.0", "end")
+                                self.entry.insert("1.0", pending)
+                                self._send()
+                            else:
+                                images = file_bridge.find_media_paths(self.ws, pending)
+                                self._begin_turn(sid, pending, images)
+                    elif sid in self._pending_auto_sids:
+                        self._pending_auto_sids.discard(sid)
+                        self._start_auto_turn(sid)
+                    if sid == viewed_now:
+                        self._update_turn_controls()
                 elif kind == "tts_state":
                     state, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
@@ -7924,93 +8245,112 @@ class HarnessGUI:
                             else:
                                 self._toast(t("backend.wake.fail", e=e[:120]),
                                             error=True)
-                        # 唤醒完成：若收件箱有被延后的后台结果，补跑自动汇总
+                        # 唤醒完成：若收件箱有被延后的后台结果，按会话补跑自动汇总
                         if early or info.get("ok"):
                             try:
                                 runner = getattr(self.agent, "runner", None)
+                                todo = set(self._wake_pending_sids)
                                 if runner is not None and runner.has_inbox():
-                                    if self.busy:
-                                        self._wake_pending = True
-                                    else:
-                                        self._start_auto_turn()
+                                    for rid, s in runner.inbox_run_sessions():
+                                        if rid == "user":
+                                            continue
+                                        if s and self.agent.sessions.known(s):
+                                            todo.add(s)
+                                self._wake_pending_sids.clear()
+                                for s in todo:
+                                    self._start_auto_turn(s)
                             except Exception as e:
                                 error_log.swallow("harness_gui._poll.backend", e)
                     self._refresh_backends(silent=True)
                 elif kind == "media_done":
                     info = payload or {}
-                    viewed = self._view_sid_current() or ""
-                    if (info.get("session") or "") in ("", viewed):
+                    m_sid = str(info.get("session") or "")
+                    viewed = self._viewed_sid() or ""
+                    if m_sid in ("", viewed):
                         role = "agent" if info.get("ok") else t("media.notice_role")
                         self._append_chat_msg(role, info.get("text", ""))
                     else:
+                        if self.agent.sessions.known(m_sid):
+                            self._unread_sids.add(m_sid)
                         self._toast(t("media.done_other"))
                     if getattr(self, "_current_tab_key", "") == "tasks":
                         self._refresh_tasks()
                 elif kind == "confirm_exec":
-                    ck, cdetail, cev = payload
-                    if self._readonly_viewing():
-                        self._return_to_live_view()
-                    self._show_exec_confirm(ck, cdetail, cev)
+                    try:
+                        ck, cdetail, cev, cbox, csid = payload
+                    except Exception:
+                        ck, cdetail, cev = payload[:3]
+                        cbox, csid = None, ""
+                    self._show_exec_confirm(ck, cdetail, cev,
+                                            session_id=csid, box=cbox)
                 elif kind == "choice":
-                    cq, copts, cev = payload
-                    if self._readonly_viewing():
-                        self._return_to_live_view()
-                    self._show_choice(cq, copts, cev)
+                    try:
+                        cq, copts, cev, cbox = payload
+                    except Exception:
+                        cq, copts, cev = payload[:3]
+                        cbox = None
+                    self._show_choice(cq, copts, cev, box=cbox)
                 elif kind == "wake":
-                    # 后台任务完成：空闲就立刻汇总；忙就记下来，本轮结束时再起
-                    if self.busy:
-                        self._wake_pending = True
+                    # 后台任务完成/闹钟到点：按发起会话唤醒自动回合（可后台并发）
+                    sid = self._viewed_sid()
+                    try:
+                        rec = (self.agent.runner.detail(payload)
+                               if payload else None)
+                        if rec:
+                            sid = str(rec.get("session_id") or sid)
+                            if rec.get("kind") == "alarm":
+                                self._wake_alarm_sids.add(sid)
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll.wake", e)
+                    if sid and not self.agent.sessions.known(sid):
+                        sid = self._viewed_sid()
+                        self._wake_alarm_sids.discard(sid)
+                    if sid in self.running_sids:
+                        self._wake_pending_sids.add(sid)
                     else:
-                        self._start_auto_turn()
+                        self._start_auto_turn(sid)
                 elif kind == "done":
-                    was_readonly = self._readonly_viewing()
-                    view_sid = self._view_sid if was_readonly else None
-                    active_sid = self.agent.active_session_id() or ""
-                    self.busy = False
-                    self.send_btn.set_enabled(True)
-                    self._hide_stop()
-                    self._clear_stream_bubbles()
-                    if was_readonly and view_sid:
-                        # 回复期间在只读看别的会话：结束后把当前查看的会话设为活动会话，
-                        # 原会话标记未读；之后点回去即可看到完整回复（记录已落盘）。
-                        try:
-                            old_title = next(
-                                (m.get("title", "") for m in self.agent.list_sessions()
-                                 if m.get("id") == active_sid), "")
-                            if active_sid:
-                                self._unread_sids.add(active_sid)
-                            if self.agent.sessions.known(view_sid):
-                                self.agent.switch_session(view_sid)
-                                self._view_sid = None
-                                self._ui_no_session = False
-                                self._set_session_controls(True)
-                                self._reload_chat()
-                            else:
-                                self._view_sid = None
-                                self._reload_chat()
-                            self._toast(t("session.reply_done_other",
-                                          t=old_title or t("session.default")))
-                        except Exception as e:
-                            error_log.swallow("harness_gui._poll.done", e)
-                            self._view_sid = None
-                    else:
-                        self._view_sid = None
-                        self._unread_sids.discard(active_sid)
+                    sid = str(payload or "") or self._viewed_sid()
+                    was_stopping = sid in self._stopping_sids
+                    self.running_sids.discard(sid)
+                    self._stopping_sids.discard(sid)
+                    self._live_buf.pop(sid, None)
+                    self._live_base.pop(sid, None)
+                    viewed = self._viewed_sid()
+                    if sid and sid == viewed:
+                        self._clear_stream_bubbles()
+                        self._unread_sids.discard(sid)
+                        self._render_audit()
+                        self._update_ctx_status()
+                        self._update_turn_controls()
+                        if getattr(self, "_current_tab_key", "") == "tasks":
+                            self._refresh_tasks()
+                    elif sid:
+                        self._unread_sids.add(sid)
+                    self._sync_busy_flag()
                     self._refresh_sessions()
-                    self._render_audit()
-                    self._update_ctx_status()
-                    if getattr(self, "_mcp_dirty", False):
-                        self._after_mcp_change()   # 回复期间改过 MCP 勾选 → 现在重建工具
-                    if getattr(self, "_dsh_dirty", False):
+                    if getattr(self, "_mcp_dirty", False) and not self.running_sids:
+                        self._after_mcp_change()   # 都结束后再重建工具
+                    if getattr(self, "_dsh_dirty", False) and not self.running_sids:
                         self._after_dsh_change()
-                    if getattr(self, "_current_tab_key", "") == "tasks":
-                        self._refresh_tasks()
-                    if getattr(self, "_wake_pending", False):
-                        self._wake_pending = False
-                        self._start_auto_turn()
+                    if sid in self._wake_pending_sids:
+                        self._wake_pending_sids.discard(sid)
+                        if was_stopping:
+                            self._wake_alarm_sids.discard(sid)
+                        else:
+                            self._start_auto_turn(sid)
+                    elif not was_stopping:
+                        # 回合刚结束时的收件箱兜底（如注入的用户指示/结果恰好在收口瞬间到达）
+                        try:
+                            runner = getattr(self.agent, "runner", None)
+                            if (runner is not None and sid
+                                    and runner.has_inbox_for(sid)):
+                                self._start_auto_turn(sid)
+                        except Exception as e:
+                            error_log.swallow("harness_gui.HarnessGUI._poll.done", e)
         except queue.Empty:
             pass
-        if getattr(self, "_quitting", False):
+        if once or getattr(self, "_quitting", False):
             return
         self.root.after(100, self._poll)
 
@@ -8074,7 +8414,14 @@ def main(splash=None):
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
-        return app._request_exec_confirm(kind, detail) if app else False
+        if not app:
+            return False
+        sid = ""
+        try:
+            sid = agent._current_session_id()
+        except Exception as e:
+            error_log.swallow("harness_gui.main.confirm_session", e)
+        return app._request_exec_confirm(kind, detail, session_id=sid)
     def _ask_from_agent(question, options):
         app = app_holder.get("app")
         answer = app._request_choice(question, options) if app else ""

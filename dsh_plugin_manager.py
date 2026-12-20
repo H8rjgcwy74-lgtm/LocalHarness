@@ -633,7 +633,7 @@ class DSHPluginManager:
             return [dict(s) for s in self._specs]
 
     def call(self, plugin_id: str, tool: str, arguments: dict | None = None,
-             timeout: float | None = None) -> dict:
+             timeout: float | None = None, session_id: str = "") -> dict:
         host = self._host
         if host is None:
             msg = self._host_error or "DSH plugin host is not running"
@@ -641,7 +641,7 @@ class DSHPluginManager:
         wait = float(timeout) if (timeout is not None and timeout > 0) else self._call_timeout
         call_id = uuid.uuid4().hex[:12]
         with self._lock:
-            self._active_calls[call_id] = host
+            self._active_calls[call_id] = (host, str(session_id or ""))
         grace = min(1.0, max(0.15, wait * 0.1))
         try:
             res = host.request("call", {
@@ -682,16 +682,25 @@ class DSHPluginManager:
             error_log.swallow("dsh_plugin_manager._cancel_call", e)
             return False
 
-    def cancel_active(self, reason: str = "cancelled") -> int:
+    def cancel_active(self, reason: str = "cancelled",
+                      session_id: str | None = None) -> int:
         """请求取消当前正在执行的插件调用（例如用户点「停止」）。
 
+        session_id 给定时只取消该会话发起的调用（多会话并发时停止 A 不误伤 B）；
+        不传则取消全部（兼容旧调用）。
         通过非阻塞的 cancel 通知发送；插件是否立即响应取决于其是否尊重 AbortSignal，
         但 sidecar 的调用包装会在收到 cancel 后立即返回，不会继续阻塞对话回合。
         """
         with self._lock:
             active = list(self._active_calls.items())
         count = 0
-        for cid, host in active:
+        for cid, entry in active:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                host, csid = entry
+            else:
+                host, csid = entry, ""
+            if session_id is not None and str(csid or "") != str(session_id or ""):
+                continue
             if self._cancel_call(host, cid, reason):
                 count += 1
         if count:

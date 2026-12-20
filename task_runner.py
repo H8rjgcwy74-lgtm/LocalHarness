@@ -10,6 +10,9 @@
     进程重启后能恢复「已结束但未投递」的结果，未结束的标 interrupted。
   * 状态只在转换点写盘：start / finish / cancel / delete。
   * 审计 run_id 通过 thread-local 自动注入（见 audit_log.current_run_id）。
+  * 闹钟（kind=alarm）：一次性定时任务。记录与其它任务同表落盘、在任务页里
+    像普通任务一样取消/删除；到点由调度线程投递到 inbox 并唤醒主 agent。
+    待触发闹钟不占 outstanding（不阻塞当前回合）、重启后保持 pending。
 """
 from __future__ import annotations
 
@@ -55,15 +58,18 @@ class TaskRunner:
         self._procs: dict[str, Any] = {}          # exec 任务的 Popen 句柄，供精确 kill
         self._exec_executor: Callable[..., str] | None = None  # exec（纯进程）执行器
         self._media_executor: Callable[..., str] | None = None  # 媒体生成执行器
-        # outstanding：已 submit 但结果尚未投递到 inbox 的任务数（不含 media）。
+        # outstanding：已 submit 但结果尚未投递到 inbox 的任务数（不含 media/alarm）。
         # 用于编排循环的停止判断，消除「状态已 finish 但 inbox 还没 put」的竞态窗口。
+        # 全局值保留给旧调用方；按会话一份供多会话并发各自等待自己的任务。
         self._outstanding = 0
+        self._outstanding_by_sid: dict[str, int] = {}
         self._pool = ThreadPoolExecutor(max_workers=max(1, max_workers),
                                         thread_name_prefix="lh-child")
         self._serial = threading.Lock()          # 串行模式用
         self._max_workers = max(1, max_workers)
         self._on_finish = on_finish              # 可选：结果落盘回调
         self._shutdown = False
+        self._alarm_thread: threading.Thread | None = None
         self._index = self._load_index()
         self._runs = {}
         for r in self._index.get("runs", []):
@@ -107,10 +113,11 @@ class TaskRunner:
                 except Exception as e:
                     error_log.swallow("task_runner._load_index", e)
             obj = {"version": 1, "runs": runs}
-        # 进程重启后：running / pending 标记成 interrupted（僵尸）
+        # 进程重启后：running / pending 标记成 interrupted（僵尸）；
+        # 待触发闹钟（kind=alarm）保持 pending，重启后由调度线程继续计时/补触发。
         changed = False
         for r in obj["runs"]:
-            if r.get("status") in ("running", "pending"):
+            if r.get("status") in ("running", "pending") and r.get("kind") != "alarm":
                 r["status"] = "interrupted"
                 r["updated_at"] = _now()
                 changed = True
@@ -222,6 +229,9 @@ class TaskRunner:
             # media 是纯后台生成：不参与「同回合等待」的计数，用户可继续聊天
             if kind != "media":
                 self._outstanding += 1
+                sid_key = str(session_id or "")
+                self._outstanding_by_sid[sid_key] = \
+                    self._outstanding_by_sid.get(sid_key, 0) + 1
             self._persist(run_id)
         self._audit("task.start", run_id, {"mode": rec["mode"], "kind": kind,
                                            "prompt": prompt[:400]}, session_id)
@@ -234,6 +244,145 @@ class TaskRunner:
                                   f"{type(e).__name__}: {str(e)[:160]}",
                          ok=False, kind=kind)
         return dict(rec)
+
+    # ---------- 闹钟（定时唤醒主 agent） ----------
+    def submit_alarm(self, note: str, fire_at: float, *, session_id: str = "") -> dict:
+        """创建一个一次性闹钟（kind=alarm）。不占线程池/outstanding，到点由调度线程
+        把 note 投进 inbox（kind=alarm）并触发唤醒回调；时长与数量均不设上限。"""
+        run_id = "a_" + uuid.uuid4().hex[:12]
+        now = _now()
+        try:
+            fire_at = float(fire_at)
+        except (TypeError, ValueError):
+            return {"error": "invalid fire_at"}
+        try:
+            fire_iso = datetime.fromtimestamp(fire_at).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            return {"error": "fire_at out of range"}
+        rec = {
+            "id": run_id,
+            "session_id": session_id,
+            "kind": "alarm",
+            "prompt": str(note)[:2000],
+            "mode": "parallel",
+            "depends_on": "",
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+            "finished_at": "",
+            "result_preview": "",
+            "result_file": "",
+            "delivered": False,
+            "error": "",
+            "payload": {"fire_at": fire_at, "fire_at_iso": fire_iso},
+        }
+        with self._cond:
+            if self._shutdown:
+                return {"error": "runner is shutting down"}
+            self._runs[run_id] = rec
+            self._cancel[run_id] = threading.Event()
+            self._persist(run_id)
+            self._ensure_alarm_thread_locked()
+            self._cond.notify_all()
+        self._audit("alarm.set", run_id,
+                    {"fire_at": fire_iso, "note": str(note)[:400]}, session_id)
+        return dict(rec)
+
+    def start_alarms(self) -> None:
+        """启动闹钟调度线程（应用启动且回调就绪后调用；会补触发已到期的持久化闹钟）。"""
+        with self._cond:
+            if self._shutdown:
+                return
+            self._ensure_alarm_thread_locked()
+            self._cond.notify_all()
+
+    def _ensure_alarm_thread_locked(self) -> None:
+        t = self._alarm_thread
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(target=self._alarm_loop, daemon=True, name="lh-alarm")
+        self._alarm_thread = t
+        t.start()
+
+    def _alarm_loop(self) -> None:
+        """调度线程：按最近 deadline 等待，到点逐个触发；无闹钟时阻塞等待。"""
+        while True:
+            due: list[str] = []
+            with self._cond:
+                if self._shutdown:
+                    return
+                now = time.time()
+                next_deadline: float | None = None
+                for rid, rec in self._runs.items():
+                    if rec.get("kind") != "alarm" or rec.get("status") != "pending":
+                        continue
+                    ev = self._cancel.get(rid)
+                    if ev is not None and ev.is_set():
+                        due.append(rid)
+                        continue
+                    try:
+                        fa = float((rec.get("payload") or {}).get("fire_at"))
+                    except (TypeError, ValueError):
+                        fa = now          # 时间缺失/损坏：当作立即到期，不丢闹钟
+                    if fa <= now:
+                        due.append(rid)
+                    elif next_deadline is None or fa < next_deadline:
+                        next_deadline = fa
+                if not due:
+                    if next_deadline is None:
+                        self._cond.wait()
+                    else:
+                        timeout = next_deadline - time.time()
+                        if timeout > 0:
+                            self._cond.wait(timeout=timeout)
+                    continue
+            for rid in due:
+                self._fire_alarm(rid)
+
+    def _fire_alarm(self, run_id: str) -> None:
+        with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is None or rec.get("kind") != "alarm":
+                return
+            if rec.get("status") != "pending":
+                return
+            ev = self._cancel.get(run_id)
+            if ev is not None and ev.is_set():
+                self._finish(run_id, "", ok=False, cancelled=True, kind="alarm")
+                return
+            note = str(rec.get("prompt") or "")
+            self._finish(run_id, note, ok=True, kind="alarm")
+
+    def pending_alarms(self) -> list[dict]:
+        """当前待触发的闹钟（按触发时间升序）。"""
+        with self._lock:
+            now = time.time()
+            out = []
+            for rec in self._runs.values():
+                if rec.get("kind") != "alarm" or rec.get("status") != "pending":
+                    continue
+                p = rec.get("payload") or {}
+                try:
+                    fa = float(p.get("fire_at"))
+                except (TypeError, ValueError):
+                    fa = now
+                out.append({
+                    "alarm_id": rec.get("id"),
+                    "fire_at": fa,
+                    "fires_at": str(p.get("fire_at_iso") or ""),
+                    "seconds_left": max(0, int(fa - now)),
+                    "note": rec.get("prompt", ""),
+                    "session_id": rec.get("session_id", ""),
+                })
+            out.sort(key=lambda x: x["fire_at"])
+            return out
+
+    def cancel_alarm(self, run_id: str) -> bool:
+        """只取消闹钟任务（不误取消同 id 的普通任务）。"""
+        rec = self.detail(str(run_id or ""))
+        if not rec or rec.get("kind") != "alarm":
+            return False
+        return self.cancel(rec.get("id"))
 
     def _execute(self, run_id: str, prompt: str, mode: str,
                  kind: str = "agent", payload: dict | None = None):
@@ -340,6 +489,9 @@ class TaskRunner:
         with self._lock:
             rec = self._runs.get(run_id)
             if rec is None:
+                # 任务记录已被 purge_session 删除：执行器此时才收尾，顺手清理保留的取消标记
+                self._cancel.pop(run_id, None)
+                self._procs.pop(run_id, None)
                 return
             # 幂等：已结束的任务不重复收尾
             if rec.get("status") not in ("pending", "running"):
@@ -358,14 +510,21 @@ class TaskRunner:
             if not ok and not cancelled:
                 rec["error"] = text[:300]
             # media 结果不进 inbox（由 GUI 回调直接上屏/写会话），直接视为已投递
-            rec["delivered"] = (kind == "media")
+            rec["delivered"] = (kind == "media" or
+                                (kind == "alarm" and cancelled))
             self._persist(run_id)
             sid = rec.get("session_id", "")
+            orig_sid = str(sid or "")
             self._cancel.pop(run_id, None)
             self._procs.pop(run_id, None)
-            self._audit("task.cancel" if cancelled else
-                        ("task.finish" if ok else "task.fail"),
-                        run_id, {"result": text[:400]}, sid)
+            if kind == "alarm":
+                ev_name = ("alarm.fire" if ok and not cancelled else
+                           ("alarm.cancel" if cancelled else "alarm.fail"))
+                self._audit(ev_name, run_id, {"note": text[:400]}, sid)
+            else:
+                self._audit("task.cancel" if cancelled else
+                            ("task.finish" if ok else "task.fail"),
+                            run_id, {"result": text[:400]}, sid)
             if self._on_finish is not None:
                 try:
                     handled = bool(self._on_finish(run_id, text))
@@ -378,13 +537,25 @@ class TaskRunner:
                 # 回调已直接投递（例如会话已切走，结果写回原会话记录）
                 rec["delivered"] = True
                 self._persist(run_id)
+            # 回调可能把已删除会话的任务回退到活动会话：以刷新后的 sid 入箱
+            sid = str(rec.get("session_id") or sid or "")
             # 投递到 inbox（含取消标记、kind 与发起会话，让主 agent 路由到正确会话）；
             # 先投递再减 outstanding：编排循环看到 outstanding=0 时，结果一定已在 inbox 里
-            if kind != "media":
+            if kind == "alarm":
+                # 只有「到点触发」才进 inbox 唤醒；被取消的闹钟只收尾不唤醒
+                if not handled and not cancelled and ok:
+                    self._inbox.append((run_id, text, True, "alarm", sid))
+            elif kind != "media":
                 if not handled:
                     self._inbox.append(
                         (run_id, text, ok and not cancelled, kind, sid))
                 self._outstanding = max(0, self._outstanding - 1)
+                sk = orig_sid
+                cur = self._outstanding_by_sid.get(sk, 0)
+                if cur <= 1:
+                    self._outstanding_by_sid.pop(sk, None)
+                else:
+                    self._outstanding_by_sid[sk] = cur - 1
             self._cond.notify_all()
             self._prune()
 
@@ -415,6 +586,11 @@ class TaskRunner:
                 ev = threading.Event()
                 self._cancel[run_id] = ev
             ev.set()
+            if rec.get("kind") == "alarm":
+                # 闹钟不跑线程/进程：取消即收尾（任务页里和其他任务一样点取消）
+                self._finish(run_id, "", ok=False, cancelled=True, kind="alarm")
+                self._cond.notify_all()
+                return True
             proc = self._procs.get(run_id)
         # exec 任务：精确 SIGKILL 子进程（等价 pkill -9 但不靠名字匹配、不误伤）。
         # 杀整个进程组——bash 命令常派生子进程，只杀主进程会留孤儿。
@@ -481,10 +657,43 @@ class TaskRunner:
                 self._cond.wait(timeout=remaining)
             return True
 
-    def running_count(self) -> int:
-        """尚未把结果投递到 inbox 的任务数（供编排循环判断是否可以收口）。"""
+    def wait_for_inbox_for(self, session_id: str, timeout: float = 5.0) -> bool:
+        """阻塞等待指定会话（或无归属）的 inbox 条目（或超时）。不消费条目。"""
+        sid = str(session_id or "")
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while True:
+                for it in self._inbox:
+                    s = str(it[4] if len(it) > 4 else "")
+                    if not s or s == sid:
+                        return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+
+    def drain_inbox_for(self, session_id: str) -> list[tuple[str, str, bool, str, str]]:
+        """只取出属于指定会话（或无归属）的 inbox 条目，其它会话的留在队列里。"""
+        sid = str(session_id or "")
         with self._lock:
-            return self._outstanding
+            out: list[tuple[str, str, bool, str, str]] = []
+            keep: deque = deque()
+            for it in self._inbox:
+                s = str(it[4] if len(it) > 4 else "")
+                if (not s) or s == sid:
+                    out.append(it)
+                else:
+                    keep.append(it)
+            self._inbox = keep
+            return out
+
+    def running_count(self, session_id: str | None = None) -> int:
+        """尚未把结果投递到 inbox 的任务数（供编排循环判断是否可以收口）。
+        传 session_id 只统计该会话的任务；不传返回全局总数（兼容旧调用）。"""
+        with self._lock:
+            if session_id is None:
+                return self._outstanding
+            return int(self._outstanding_by_sid.get(str(session_id or ""), 0))
 
     def recover_undelivered(self) -> list[dict]:
         """启动时取出「已结束但还没投递」的结果（上一次进程崩溃/退出遗留）。
@@ -584,6 +793,66 @@ class TaskRunner:
                 error_log.swallow("task_runner.delete", e)
         return removed
 
+    def purge_session(self, session_id: str) -> int:
+        """删会话时清理它的任务列表：取消在跑/待触发的、移除全部记录与收件箱条目。"""
+        sid = str(session_id or "")
+        if not sid:
+            return 0
+        ids: list[str] = []
+        procs: list[Any] = []
+        with self._lock:
+            for r in self._index["runs"]:
+                if str(r.get("session_id") or "") != sid:
+                    continue
+                rid = r.get("id")
+                if rid and rid not in ids:
+                    ids.append(rid)
+            for rid in list(self._runs):
+                rec = self._runs.get(rid) or {}
+                if str(rec.get("session_id") or "") == sid and rid not in ids:
+                    ids.append(rid)
+            for rid in ids:
+                rec = self._runs.get(rid) or {}
+                was_running = rec.get("status") == "running"
+                if rec.get("status") in ("pending", "running"):
+                    ev = self._cancel.get(rid)
+                    if ev is None:
+                        ev = threading.Event()
+                        self._cancel[rid] = ev
+                    ev.set()
+                    proc = self._procs.get(rid)
+                    if proc is not None:
+                        procs.append(proc)
+                self._runs.pop(rid, None)
+                # 在跑任务保留已置位的 cancel event 一小段时间：register_proc 依赖它
+                # 处理「Popen 之后、注册之前」被取消的窗口（执行器最终 _finish 时清理）。
+                if not was_running:
+                    self._cancel.pop(rid, None)
+                self._procs.pop(rid, None)
+            self._index["runs"] = [r for r in self._index["runs"]
+                                   if str(r.get("session_id") or "") != sid]
+            sub = int(self._outstanding_by_sid.pop(sid, 0) or 0)
+            self._outstanding = max(0, self._outstanding - sub)
+            self._inbox = deque(
+                it for it in self._inbox
+                if str(it[4] if len(it) > 4 else "") != sid)
+            self._save_index()
+            self._cond.notify_all()
+        for proc in procs:
+            try:
+                self._kill_proc(proc)
+            except Exception as e:
+                error_log.swallow("task_runner.purge_session.kill", e)
+        for rid in ids:
+            for p in (self._run_path(rid), self._out_path(rid)):
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    error_log.swallow("task_runner.purge_session.unlink", e)
+        return len(ids)
+
     def shutdown_now(self, timeout: float = 3.0) -> dict:
         """应用真正退出时调用：取消全部在跑任务、杀子进程、短暂等待后强收尾。
 
@@ -592,8 +861,10 @@ class TaskRunner:
         """
         self._shutdown = True
         with self._lock:
+            # 待触发闹钟不取消：保持 pending 落盘，下次启动继续计时/补触发
             active = [rid for rid, r in self._runs.items()
-                      if r.get("status") in ("pending", "running")]
+                      if r.get("status") in ("pending", "running")
+                      and r.get("kind") != "alarm"]
         for rid in active:
             self.cancel(rid)
         try:
@@ -624,6 +895,12 @@ class TaskRunner:
                 self._persist(rid)
                 if was_kind != "media":
                     self._outstanding = max(0, self._outstanding - 1)
+                    sk = str(rec.get("session_id") or "")
+                    cur = self._outstanding_by_sid.get(sk, 0)
+                    if cur <= 1:
+                        self._outstanding_by_sid.pop(sk, None)
+                    else:
+                        self._outstanding_by_sid[sk] = cur - 1
                 self._cancel.pop(rid, None)
                 self._procs.pop(rid, None)
             self._cond.notify_all()
@@ -632,6 +909,11 @@ class TaskRunner:
 
     def shutdown(self, wait: bool = False):
         self._shutdown = True
+        try:
+            with self._cond:
+                self._cond.notify_all()
+        except Exception as e:
+            error_log.swallow("task_runner.shutdown", e)
         self._pool.shutdown(wait=wait, cancel_futures=True)
 
 
