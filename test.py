@@ -672,6 +672,16 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         st_mac = sandbox.SandboxStatus("narrow", "narrow", "seatbelt", "macOS")
         self.assertEqual(sandbox.exec_cwd(ws, st_mac, "/fallback"), "/fallback")
 
+    def test_permission_denial_detection_is_localized(self):
+        import sandbox
+        for txt in ("Operation not permitted", "Permission denied",
+                    "Access is denied.", "[WinError 5] 拒绝访问。",
+                    "PermissionError: [Errno 13] Permission denied: 'x'",
+                    "アクセスが拒否されました", "Zugriff verweigert"):
+            self.assertTrue(sandbox.looks_like_denial(txt), txt)
+        for txt in ("", "command not found", "file not found", "OK"):
+            self.assertFalse(sandbox.looks_like_denial(txt), txt)
+
     def test_unavailable_sandbox_respects_fallback(self):
         import sandbox
         st = sandbox.SandboxStatus("narrow", "off", "none", "boom")
@@ -1265,12 +1275,112 @@ class AuditIntegrityTests(Base):
         self.assertTrue(v2["ok"], v2)
         anchor = audit_integrity.read_anchor(self.ws)
         self.assertEqual(anchor["seq"], recs[-1]["seq"])
+        lb = anchor.get("legacy_backfill") or {}
+        self.assertEqual(lb.get("count"), 2)
+        self.assertEqual(lb.get("seq_first"), 4)
+        self.assertEqual(lb.get("seq_last"), 5)
+        self.assertEqual(v2.get("legacy_backfilled", {}).get("count"), 2)
+        st = a2.integrity_status()
+        self.assertEqual(st["legacy_backfilled"], 2)
+        # 后续正常写入继续保留一次性补签标记（锚点签名覆盖该字段）
+        a2.log("after.backfill")
+        anchor2 = audit_integrity.read_anchor(self.ws)
+        self.assertEqual((anchor2.get("legacy_backfill") or {}).get("count"), 2)
+        self.assertTrue(verify_chain(self.ws)["ok"])
         conn = lh_db.connect(self.ws)
         db_recs = lh_db.all_audit(conn)
         conn.close()
-        self.assertEqual(len(db_recs), len(recs))
+        self.assertEqual(len(db_recs), len(self._lines()))
         self.assertTrue(all(str(r.get("hmac") or "")
                             for r in db_recs if int(r["seq"]) >= 4))
+
+    def _append_unsigned_records(self, n: int, tag: str = "fn") -> list[dict]:
+        import audit_integrity
+        existing = self._lines()
+        prev = existing[-1]["hash"] if existing else "0" * 64
+        seq = int(existing[-1]["seq"]) if existing else 0
+        conn = lh_db.connect(self.ws)
+        new = []
+        for i in range(n):
+            seq += 1
+            rec = {"seq": seq, "ts": 1797681042.0 + i,
+                   "ts_local": "2026-12-19 19:50:42",
+                   "event": "app.background", "session_id": "", "run_id": "",
+                   "actor": "user", "data": {"tag": tag}, "prev_hash": prev}
+            rec["hash"] = audit_integrity.record_hash(rec)
+            prev = rec["hash"]
+            new.append(rec)
+        with self._jsonl().open("a", encoding="utf-8") as f:
+            for r in new:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        for r in new:
+            self.assertTrue(lh_db.insert_audit(conn, r))
+        lh_db.commit(conn)
+        conn.close()
+        return new
+
+    def test_legacy_backfill_is_one_time_and_second_unsigned_append_is_rejected(self):
+        """一次性补签：首次升级后，再出现的无签名记录一律告警不代签（防止洗白）。"""
+        import audit_log
+        import audit_integrity
+        a = get_audit(self.ws)
+        for name in ("t.one", "t.two", "t.three"):
+            a.log(name)
+        self._append_unsigned_records(2, "legacy")
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertEqual(a2.hmac_backfilled, 2)
+        self.assertFalse(a2.degraded, a2.degraded_reason)
+        self.assertTrue(verify_chain(self.ws)["ok"])
+        anchor_before = audit_integrity.read_anchor(self.ws)
+        self.assertEqual(int(anchor_before["seq"]), 6)   # 3 + 2 补签 + backfill 事件
+        # 模拟之后再次出现无签名追加（伪造/旧版混用）：不得再被自动补签
+        self._append_unsigned_records(1, "forged")
+        self.assertFalse(verify_chain(self.ws)["ok"])
+        audit_log._AUDITORS.clear()
+        a3 = get_audit(self.ws)
+        self.assertEqual(a3.hmac_backfilled, 0)
+        self.assertTrue(a3.degraded)
+        self.assertIn("missing hmac", a3.degraded_reason)
+        last = self._lines()[-1]
+        self.assertEqual(int(last["seq"]), 7)
+        self.assertFalse(last.get("hmac"))
+        anchor_after = audit_integrity.read_anchor(self.ws)
+        self.assertEqual(int(anchor_after["seq"]), 6)    # 锚点未被推进
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("missing hmac", v["error"])
+        self.assertEqual(a3.integrity_status()["legacy_backfilled"], 2)
+
+    def test_backfill_consumed_by_signed_event_when_anchor_lacks_marker(self):
+        """升级前（51aca43）已补签的数据：锚点无标记，但链内签名事件也视为已消费。"""
+        import audit_log
+        import audit_integrity
+        a = get_audit(self.ws)
+        for name in ("t.one", "t.two", "t.three"):
+            a.log(name)
+        self._append_unsigned_records(2, "legacy")
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertEqual(a2.hmac_backfilled, 2)
+        anchor = audit_integrity.read_anchor(self.ws)
+        key = audit_integrity.load_key(self.ws)
+        # 模拟旧版本修复的锚点：字段齐全且签名有效，但没有 legacy_backfill 标记
+        audit_integrity.write_anchor(
+            self.ws, seq=int(anchor["seq"]), hash_=str(anchor["hash"]),
+            hmac_from=int(anchor["hmac_from"]), key=key)
+        self.assertNotIn("legacy_backfill", audit_integrity.read_anchor(self.ws))
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v.get("legacy_backfilled", {}).get("count"), 2)
+        # 后续无签名追加仍必须被拒绝（链内 audit.hmac_backfill 事件已消费补签机会）
+        self._append_unsigned_records(1, "forged")
+        audit_log._AUDITORS.clear()
+        a3 = get_audit(self.ws)
+        self.assertEqual(a3.hmac_backfilled, 0)
+        self.assertTrue(a3.degraded)
+        self.assertIn("missing hmac", a3.degraded_reason)
+        self.assertFalse(verify_chain(self.ws)["ok"])
 
     def test_missing_hmac_at_or_before_anchor_not_sealed(self):
         """锚点覆盖范围内（seq <= anchor.seq）缺签名视为异常，绝不自动代签。"""

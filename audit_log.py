@@ -152,6 +152,47 @@ def _verify_records(records: list[dict], source: str, key: bytes = b"",
     return True, ""
 
 
+def _normalize_backfill(info: Any) -> dict:
+    """规范化“旧版补签”标记；结构无效/计数非正一律视为无标记。"""
+    if not isinstance(info, dict):
+        return {}
+    try:
+        count = int(info.get("count", 0) or 0)
+        first = int(info.get("seq_first", 0) or 0)
+        last = int(info.get("seq_last", 0) or 0)
+    except Exception:
+        return {}
+    if count <= 0:
+        return {}
+    out: dict[str, Any] = {"count": count, "seq_first": first, "seq_last": last}
+    at = info.get("at")
+    if isinstance(at, (int, float)):
+        out["at"] = round(float(at), 3)
+    return out
+
+
+def legacy_backfill_from_records(records: list[dict]) -> dict:
+    """从已签名的 audit.hmac_backfill 事件恢复补签标记（兼容升级前已补签的数据）。
+
+    只认带 hmac 的事件；调用方应在链校验通过后使用（事件签名不可伪造）。
+    """
+    for rec in reversed(records or []):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("event") != "audit.hmac_backfill" or not str(rec.get("hmac") or ""):
+            continue
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+        info = _normalize_backfill({
+            "count": data.get("count", 0),
+            "seq_first": data.get("seq_first", 0),
+            "seq_last": data.get("seq_last", 0),
+            "at": rec.get("ts", 0),
+        })
+        if info:
+            return info
+    return {}
+
+
 class AuditLogger:
     """追加写、哈希链 + HMAC 的事件日志（JSONL 为主，SQLite 为镜像）。"""
 
@@ -168,6 +209,7 @@ class AuditLogger:
         self.startup_repaired = 0
         self.hmac_backfilled = 0
         self.hmac_backfill_info: dict = {}
+        self._legacy_backfill: dict = {}
         self._anchor_broken = False
         self._key_preexisting = False
         try:
@@ -187,23 +229,35 @@ class AuditLogger:
         self.degraded_reason = str(reason or "")[:300]
 
     def integrity_status(self) -> dict:
+        lb = _normalize_backfill(self._legacy_backfill)
         return {"degraded": bool(self.degraded),
                 "reason": self.degraded_reason,
                 "hmac": bool(self._key),
                 "startup_issue": self.startup_issue,
                 "hmac_backfilled": int(self.hmac_backfilled or 0),
+                "legacy_backfilled": int(lb.get("count", 0) or 0),
+                "legacy_backfill": lb,
                 "anchor_path": str(audit_integrity.anchor_path(self.ws))}
 
     def _seal_legacy_missing_hmac(self, records: list[dict], anchor: dict) -> tuple[bool, dict]:
-        """旧版本（无 HMAC）在同一数据目录追加的记录：校验链/镜像/锚点后补签。
+        """旧版本（无 HMAC）在同一数据目录追加的记录：校验链/镜像/锚点后**一次性**补签。
 
         仅当：哈希链与已有 HMAC 全部有效、锚点本身有效且与链内记录对齐、
-        所有缺签记录都在锚点 seq 之后、SQLite 镜像逐条一致（含 hmac 状态）时，
-        才用当前密钥为缺签记录补上 HMAC（hmac 不参与 record_hash，hash 链不变），
-        原子重写 JSONL、同步 SQLite 并推进锚点。任一条件不满足一律不代签。
+        所有缺签记录都在锚点 seq 之后、SQLite 镜像逐条一致（含 hmac 状态），
+        且此前从未补签过（锚点无 legacy_backfill 标记、链内无 audit.hmac_backfill
+        事件）时，才用当前密钥为缺签记录补上 HMAC（hmac 不参与 record_hash，hash
+        链不变），原子重写 JSONL、同步 SQLite，并在锚点写入一次性 legacy_backfill
+        标记后推进锚点。任一条件不满足一律不代签（之后新增的无签记录只会告警）。
+
         返回 (是否补签, 信息)。
         """
         if not records or anchor is None or not self._key or self.db is None:
+            return False, {}
+        # 一次性消费：已经补签过（锚点标记或链内签名事件）就永不再次自动代签，
+        # 防止日后任意新增的无签名记录被启动流程“洗白”。
+        if _normalize_backfill(anchor.get("legacy_backfill")):
+            return False, {}
+        if legacy_backfill_from_records(records):
             return False, {}
         try:
             hmac_from = max(1, int(self._hmac_from or 1))
@@ -283,18 +337,20 @@ class AuditLogger:
             ok_db = False
         if not ok_db:
             return False, {}
-        # 7) 推进锚点到链尾（之后 _init_integrity 会写一条带签名的 audit.hmac_backfill）
+        # 7) 推进锚点到链尾（并写入一次性 legacy_backfill 标记；之后 _init_integrity
+        #    会写一条带签名的 audit.hmac_backfill）
         tail_seq = int(records[-1].get("seq", 0) or 0)
         tail_hash = str(records[-1].get("hash") or "")
+        marker = {"count": len(missing), "seq_first": missing[0][1],
+                  "seq_last": missing[-1][1], "at": round(time.time(), 3)}
         try:
             audit_integrity.write_anchor(
                 self.ws, seq=tail_seq, hash_=tail_hash,
-                hmac_from=hmac_from, key=self._key)
+                hmac_from=hmac_from, key=self._key, legacy_backfill=marker)
         except Exception as e:
             error_log.report_error("audit", "hmac_backfill_anchor", e, level="error")
             return False, {}
-        return True, {"count": len(missing), "seq_first": missing[0][1],
-                      "seq_last": missing[-1][1], "hmac_from": hmac_from}
+        return True, {**marker, "hmac_from": hmac_from}
 
     def _init_integrity(self) -> None:
         try:
@@ -329,6 +385,7 @@ class AuditLogger:
                 self._hmac_from = max(1, int(anchor.get("hmac_from") or 1))
             except Exception:
                 self._hmac_from = 1
+            self._legacy_backfill = _normalize_backfill(anchor.get("legacy_backfill"))
         elif first_hmac_seq:
             self._hmac_from = first_hmac_seq
         elif tail_seq > 0:
@@ -354,10 +411,16 @@ class AuditLogger:
             if sealed:
                 self.hmac_backfilled = int(info.get("count", 0) or 0)
                 self.hmac_backfill_info = dict(info)
+                self._legacy_backfill = _normalize_backfill(info)
                 anchor = audit_integrity.read_anchor(self.ws)
                 ok_jsonl, err_jsonl = _verify_records(
                     records, "jsonl", self._key, self._hmac_from)
                 _LOG.info("audit hmac backfill: %s", info)
+
+        # 兼容升级前（51aca43）已补签但锚点尚无标记的数据：从已签名的
+        # audit.hmac_backfill 事件恢复持久标记，后续写入锚点时带回去。
+        if ok_jsonl and not self._legacy_backfill:
+            self._legacy_backfill = legacy_backfill_from_records(records)
 
         # JSONL 是主记录：合法时把 SQLite 缺失的行补齐（镜像修复）。
         # SQLite 多出/不一致的行不在这里掩盖，由 verify_chain 报告。
@@ -502,8 +565,10 @@ class AuditLogger:
                                            extra={"event": event})
             if not self._anchor_broken:
                 try:
-                    audit_integrity.write_anchor(self.ws, seq=new_seq, hash_=h,
-                                                 hmac_from=self._hmac_from, key=self._key)
+                    audit_integrity.write_anchor(
+                        self.ws, seq=new_seq, hash_=h,
+                        hmac_from=self._hmac_from, key=self._key,
+                        legacy_backfill=self._legacy_backfill or None)
                 except Exception as e:
                     self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
                     error_log.report_error("audit", "write_anchor", e,
@@ -559,7 +624,8 @@ def verify_chain(ws: Path) -> dict:
     """
     ws = Path(ws).resolve()
     result: dict[str, Any] = {"ok": False, "count": 0, "error": "",
-                              "anchored": False, "hmac": False, "anchor_seq": 0}
+                              "anchored": False, "hmac": False, "anchor_seq": 0,
+                              "legacy_backfilled": {}}
     try:
         jsonl_path = ws / "audit" / "events.jsonl"
         if jsonl_path.exists():
@@ -649,6 +715,11 @@ def verify_chain(ws: Path) -> dict:
                     result["error"] = f"anchor mismatch at seq {aseq}"
                     return result
 
+        legacy_bf = _normalize_backfill(anchor.get("legacy_backfill")) if anchor else {}
+        if not legacy_bf:
+            legacy_bf = legacy_backfill_from_records(records)
+        if legacy_bf:
+            result["legacy_backfilled"] = legacy_bf
         result["ok"] = True
         result["count"] = count
         if count == 0:

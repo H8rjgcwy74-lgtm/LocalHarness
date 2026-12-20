@@ -6693,13 +6693,32 @@ class HarnessGUI:
         v = self.agent.verify_audit()
         ok = v.get("ok")
         err = str(v.get("error") or "")
+        lb = v.get("legacy_backfilled") if isinstance(v.get("legacy_backfilled"), dict) else {}
+        try:
+            lb_count = int(lb.get("count", 0) or 0)
+            lb_first = int(lb.get("seq_first", 0) or 0)
+            lb_last = int(lb.get("seq_last", 0) or 0)
+        except Exception:
+            lb_count, lb_first, lb_last = 0, 0, 0
         if ok:
-            self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
+            if lb_count > 0:
+                self.chain_lbl.set_text(t("chain.ok_backfilled",
+                                          n=v.get("count", 0), m=lb_count))
+            else:
+                self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
         else:
             self.chain_lbl.set_text(t("chain.fail_detail", e=err[:60])
                                     if err else t("chain.fail"))
-        self.chain_lbl.set_colors(fill=OK_BG if ok else WARN_BG,
-                                  fg=CYAN_DARK if ok else WARN_FG)
+        warn_chain = (not ok) or lb_count > 0
+        self.chain_lbl.set_colors(fill=WARN_BG if warn_chain else OK_BG,
+                                  fg=WARN_FG if warn_chain else CYAN_DARK)
+        if ok and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
+            self._audit_backfill_notified = True
+            try:
+                self._security_warning(t("chain.backfill_notice", m=lb_count,
+                                         first=lb_first, last=lb_last))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_audit", e)
         if ok:
             self._audit_warn_sig = None
         elif getattr(self, "_audit_warn_sig", None) != err[:200]:

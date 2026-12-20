@@ -323,8 +323,13 @@ def verify_anchor(anchor: dict, key: bytes) -> tuple[bool, str]:
 
 
 def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
-                 key: bytes) -> Path:
-    """原子写入锚点并签名。失败会抛异常（调用方标记降级）。"""
+                 key: bytes, legacy_backfill: dict | None = None) -> Path:
+    """原子写入锚点并签名。失败会抛异常（调用方标记降级）。
+
+    legacy_backfill：一次性旧版补签的持久标记（含 count/seq_first/seq_last/at）。
+    只要它出现在签名锚点里，后续启动就不再允许自动补签（避免长期信任
+    任意新增的无签名记录）；该标记同时用于 GUI 持续提示“含升级时补签记录”。
+    """
     p = anchor_path(ws)
     _ensure_dir(p.parent)
     anchor = {
@@ -335,6 +340,26 @@ def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
         "key_fp": key_fingerprint(key),
         "updated_at": round(time.time(), 3),
     }
+    if isinstance(legacy_backfill, dict):
+        try:
+            cnt = int(legacy_backfill.get("count", 0) or 0)
+        except Exception:
+            cnt = 0
+        if cnt > 0:
+            try:
+                first = int(legacy_backfill.get("seq_first", 0) or 0)
+                last = int(legacy_backfill.get("seq_last", 0) or 0)
+            except Exception:
+                first, last = 0, 0
+            at = legacy_backfill.get("at")
+            if not isinstance(at, (int, float)):
+                at = anchor["updated_at"]
+            anchor["legacy_backfill"] = {
+                "count": cnt,
+                "seq_first": first,
+                "seq_last": last,
+                "at": round(float(at), 3),
+            }
     if key:
         anchor["mac"] = anchor_mac(anchor, key)
     text = json.dumps(anchor, ensure_ascii=False, sort_keys=True)

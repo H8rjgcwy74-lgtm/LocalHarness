@@ -3095,11 +3095,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     return {"ok": False, "error": f"command timed out ({tmo}s)"}
                 # 完整保留 stdout/stderr：截断会丢掉 cat/grep 等命令的关键行。
                 out = _stdout + (("\n[stderr] " + _stderr) if _stderr else "")
-                err_l = _stderr.lower()
                 if (st.effective != "off" and rc != 0
-                        and ("operation not permitted" in err_l
-                             or "permission denied" in err_l
-                             or "access is denied" in err_l)):
+                        and sandbox.looks_like_denial(_stderr)):
                     emit(f"[sandbox_blocked] tool={kind}\n")
                     if audit is not None:
                         try:
@@ -3162,11 +3159,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     return {"ok": False, "error": f"code timed out ({tmo}s)"}
                 # 完整保留 stdout/stderr，便于模型拿到全部打印结果。
                 out = _stdout + (("\n[stderr] " + _stderr) if _stderr else "")
-                err_l = _stderr.lower()
                 if (st.effective != "off" and rc != 0
-                        and ("operation not permitted" in err_l
-                             or "permission denied" in err_l
-                             or "access is denied" in err_l)):
+                        and sandbox.looks_like_denial(_stderr)):
                     emit("[sandbox_blocked] tool=python\n")
                     if audit is not None:
                         try:
@@ -5159,7 +5153,11 @@ class Agent:
                     except subprocess.TimeoutExpired:
                         reason = "timeout"
                         self._kill_proc_group(proc)
-                        out, err = proc.communicate()
+                        try:
+                            out, err = proc.communicate(timeout=3)
+                        except Exception as e:
+                            error_log.swallow("harness_core.Agent._run_exec", e)
+                            out, err = "", ""
                 finally:
                     if _cleanup is not None:
                         _cleanup()
@@ -5189,11 +5187,8 @@ class Agent:
             text = "[JOB_ERROR] " + text
         if not text.strip():
             text = f"[JOB_RESULT] empty output (rc={rc}, {elapsed}s)"
-        err_l = (err or "").lower()
         if (st is not None and st.effective != "off" and rc != 0
-                and ("operation not permitted" in err_l
-                     or "permission denied" in err_l
-                     or "access is denied" in err_l)):
+                and sandbox.looks_like_denial(err)):
             if emit:
                 try:
                     emit("[sandbox_blocked] tool=spawn_job\n")

@@ -189,6 +189,22 @@ def sanitize_env(env: dict[str, str] | None = None,
     return src, removed
 
 
+def looks_like_denial(text: str) -> bool:
+    """判断执行输出是否像沙箱/系统权限拒绝（跨平台 + 常见语言，不依赖英文硬编码）。"""
+    t = str(text or "").lower()
+    if not t:
+        return False
+    markers = (
+        "operation not permitted", "permission denied", "access is denied",
+        "permissionerror", "winerror 5", "errno 13",
+        # 中文 / 日文 / 韩文 / 俄文 / 德文 / 法文 / 西文 Windows 常见提示
+        "拒绝访问", "访问被拒绝", "アクセスが拒否", "액세스가 거부",
+        "отказано в доступе", "zugriff verweigert", "accès refusé",
+        "acceso denegado",
+    )
+    return any(m in t for m in markers)
+
+
 # ---------------------------------------------------------------- L1 detect
 _BWRAP_PROBE: dict[str, bool] = {}
 _WIN_PROBE_CACHE: dict[tuple[str, str], tuple[str, str, str]] = {}
