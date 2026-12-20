@@ -440,11 +440,14 @@ class SandboxTests(Base):
         argv = sandbox._bwrap_argv(["true"], ws, st)
         proc_envs = sandbox._proc_environ_paths()
         proc_env = f"/proc/{os.getpid()}/environ"
+        task_dir = f"/proc/{os.getpid()}/task"
         if pathlib.Path(proc_env).exists():
             self.assertIn(proc_env, proc_envs)
             joined = " ".join(argv)
             for ep in proc_envs:
                 self.assertIn(f"--ro-bind /dev/null {ep}", joined)
+            if pathlib.Path(task_dir).is_dir():
+                self.assertIn(f"--tmpfs {task_dir}", joined)
 
     def test_profile_denies_program_root_but_allows_workspace(self):
         import sandbox
@@ -828,11 +831,10 @@ class WindowsSandboxTests(Base):
         ec = cmd.invoke({"command": "echo CMD_OK"})
         self.assertTrue(ec.get("ok"), ec)
         self.assertIn("CMD_OK", ec.get("output", ""))
-        wcmd = cmd.invoke(
-            {"command": 'echo CMD_WROTE> "' + str(cmd_file) + '"'})
+        wcmd = cmd.invoke({"command": "echo CMD_WROTE> cmd.txt"})
         self.assertTrue(wcmd.get("ok"), wcmd)
         self.assertIn("CMD_WROTE", cmd_file.read_text(encoding="utf-8"))
-        acmd = cmd.invoke({"command": 'type "' + str(audit_file) + '"'})
+        acmd = cmd.invoke({"command": "type ..\\audit\\secret.txt"})
         self.assertFalse(acmd.get("ok"), acmd)
         self.assertNotIn("TOPSECRET_AUDIT", acmd.get("output", ""))
 

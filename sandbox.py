@@ -427,23 +427,42 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
                 continue
             raise RuntimeError(f"sandbox path missing: {p}")
         spec = f"*{sid}:(OI)(CI){g['rights']}"
-        ok, msg = _icacls([p, "/grant", spec, "/T", "/C", "/Q"])
+        # 只给根目录加可继承 ACE（不加 /T）：Windows 会把可继承 ACE 传播到
+        # 已有子项（同时避免遍历大目录慢）。子项只拿到“继承”allow ACE，
+        # 后面的显式 deny 才不会被 icacls 误当成显式 grant 直接改写成 (N)。
+        args = [p, "/grant", spec, "/C", "/Q"]
+        ok, msg = _icacls(args)
         if not ok:
             raise RuntimeError(f"icacls grant failed for {p}: {msg}")
+    # 禁止子目录：Windows 的 AppContainer 访问检查不认针对 AppContainer SID 的
+    # 显式 DENY ACE（内核只在受限 SID 集合里找匹配，deny ACE 会被忽略），所以
+    # 这里改为“不给它任何 allow ACE”：
+    #   1) /inheritance:d 关闭继承并把继承来的 ACE 复制为显式（保留用户/系统权限）；
+    #   2) /remove:g 移除 AppContainer SID 的 allow ACE（含刚复制出来的显式项）。
+    # 之后新文件从该目录继承（不含 AppContainer SID ACE），子目录/文件全部不可访问。
+    missing_deny = False
     for d in plan["denies"]:
         p = d["path"]
         if not os.path.exists(p):
+            missing_deny = True
             continue
-        recursive = bool(d.get("recursive", True))
-        spec = f"*{sid}:(OI)(CI)F" if recursive else f"*{sid}:(F)"
-        args = [p, "/deny", spec]
+        recursive = bool(d.get("recursive", True)) and os.path.isdir(p)
+        args = [p, "/inheritance:d"]
         if recursive:
             args.append("/T")
         args += ["/C", "/Q"]
         ok, msg = _icacls(args)
         if not ok:
-            raise RuntimeError(f"icacls deny failed for {p}: {msg}")
-    _WIN_ACL_CACHE.add(key)
+            raise RuntimeError(f"icacls inheritance:d failed for {p}: {msg}")
+        args = [p, "/remove:g", f"*{sid}"]
+        if recursive:
+            args.append("/T")
+        args += ["/C", "/Q"]
+        ok, msg = _icacls(args)
+        if not ok:
+            raise RuntimeError(f"icacls remove:g failed for {p}: {msg}")
+    if not missing_deny:
+        _WIN_ACL_CACHE.add(key)
 
 
 def _apply_windows_low_integrity(plan: dict) -> None:
@@ -573,21 +592,13 @@ def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
 
 
 def _proc_environ_paths(pid: int | None = None) -> list[str]:
-    """返回 /proc/<pid>/environ 及该进程所有线程的 task/<tid>/environ 路径（仅存在的）。"""
+    """返回 /proc/<pid>/environ（仅存在的）。线程 environ 由 task 目录整体遮蔽。"""
     base = Path("/proc") / str(int(pid if pid is not None else os.getpid()))
     out: list[str] = []
     envp = base / "environ"
     try:
         if envp.exists():
             out.append(str(envp))
-    except OSError as e:
-        error_log.swallow("sandbox._proc_environ_paths", e)
-    try:
-        td = base / "task"
-        if td.is_dir():
-            for x in sorted(td.glob("*/environ")):
-                if x.exists() and str(x) not in out:
-                    out.append(str(x))
     except OSError as e:
         error_log.swallow("sandbox._proc_environ_paths", e)
     return out
@@ -632,10 +643,15 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
 
     # 遮住 GUI 主进程（及其所有线程）的 environ：启动前 shell export 的敏感变量
     # 不会被子进程经 /proc/<pid>/environ 或 /proc/<pid>/task/<tid>/environ 读到
-    # （子进程自身环境已由 sanitize_env 清洗）。
+    # （子进程自身环境已由 sanitize_env 清洗）。线程路径不逐个枚举（短命线程
+    # 会在扫描后退出，导致 bwrap 对不存在的父目录 mkdir 失败）；直接用空的
+    # tmpfs 遮住整个 /proc/<pid>/task 目录，稳定覆盖所有线程。
     try:
         for proc_env in _proc_environ_paths():
             args += ["--ro-bind", "/dev/null", proc_env]
+        task_dir = Path("/proc") / str(os.getpid()) / "task"
+        if task_dir.is_dir():
+            args += ["--tmpfs", str(task_dir)]
     except Exception as e:
         error_log.swallow("sandbox._bwrap_argv", e)
 
