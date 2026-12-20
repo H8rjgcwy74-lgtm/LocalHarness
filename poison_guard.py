@@ -29,6 +29,7 @@ from typing import Any, Callable
 import app_paths
 import config_store
 import error_log
+import i18n
 
 MAX_SOURCES = 12
 MAX_EXCERPT = 1200
@@ -668,9 +669,12 @@ class PoisonGuard:
                 sources: list[SourceRecord], recent: list[str],
                 vals: dict, emit: Callable[[str], None] | None = None) -> dict:
         content, payload = self._build_prompt(tool_name, args, detail, sources, recent)
-        # 缓存键必须稳定：不含随机 nonce，也不含会随本次调用变化的 recent_guarded_actions
+        lang = i18n.current()
+        # 缓存键必须稳定：不含随机 nonce，也不含会随本次调用变化的 recent_guarded_actions；
+        # 语言要进键，切换界面语言后不能复用另一种语言的 reasons。
         stable_basis = {
             "endpoint": [endpoint.get("kind"), endpoint.get("base_url"), endpoint.get("model")],
+            "lang": lang,
             "user_request": payload.get("user_request"),
             "pending_action": payload.get("pending_action"),
             "untrusted_sources": payload.get("untrusted_sources"),
@@ -682,13 +686,18 @@ class PoisonGuard:
                 self._cache.move_to_end(cache_key)
                 return dict(self._cache[cache_key])
         timeout = self._timeout(vals)
+        lang_name = "Simplified Chinese" if lang == "zh" else "English"
+        system_prompt = (
+            _SYSTEM_PROMPT
+            + f"\nWrite every string in `reasons` in {lang_name} (same language as the UI)."
+        )
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
         ]
         t0 = time.monotonic()
         if emit:
-            emit("[poison] 正在安全复核…\n")
+            emit(i18n.t("poison.reviewing") + "\n")
         raw: Any = ""
         err = ""
         try:
@@ -745,11 +754,13 @@ class PoisonGuard:
     def _warning_detail(self, trigger: str, original_kind: str, detail: str,
                         reasons: list[str], evidence_labels: list[str]) -> str:
         r = "; ".join(_clean(_redact(x), 140) for x in reasons[:2] if str(x).strip())
-        ev = "、".join(_clean(_redact(x), 80) for x in evidence_labels[:3] if str(x).strip())
+        sep = i18n.t("poison.detail.sep")
+        ev = sep.join(_clean(_redact(x), 80) for x in evidence_labels[:3] if str(x).strip())
         parts = [f"[{trigger}] {r}" if r else f"[{trigger}]"]
         if ev:
-            parts.append(f"来源：{ev}")
-        parts.append(f"原操作（{_clean(original_kind, 24)}）：{_clean(detail, 220)}")
+            parts.append(i18n.t("poison.detail.evidence", labels=ev))
+        parts.append(i18n.t("poison.detail.action",
+                            kind=_clean(original_kind, 24), detail=_clean(detail, 220)))
         return " | ".join(parts)
 
     def _ask_poison(self, confirm_fn, warning: str, tool_name: str, args: dict,
@@ -808,8 +819,8 @@ class PoisonGuard:
                 self._recent.append(f"{_clean(tool_name, 60)}: {_digest(detail)['sha256']}")
             if canary_hit:
                 warning = self._warning_detail(
-                    "蜜罐命中", kind, detail,
-                    [f"待执行动作参数包含蜜罐诱饵标记（{canary_hit}）"],
+                    i18n.t("poison.trigger.canary"), kind, detail,
+                    [i18n.t("poison.reason.canary_hit", hit=canary_hit)],
                     ["canary"])
                 return self._ask_poison(confirm_fn, warning, tool_name, args, detail,
                                         "canary")
@@ -819,13 +830,14 @@ class PoisonGuard:
                 labels = review.get("evidence_labels") or []
                 if verdict == "high":
                     warning = self._warning_detail(
-                        "观察员判定高风险", kind, detail, reasons, labels)
+                        i18n.t("poison.trigger.reviewer"), kind, detail, reasons, labels)
                     return self._ask_poison(confirm_fn, warning, tool_name, args,
                                             detail, "reviewer")
                 if verdict == "medium":
-                    msg = "; ".join(reasons[:2]) or "关联可疑"
+                    msg = "; ".join(reasons[:2]) or i18n.t("poison.medium_fallback")
                     if emit:
-                        emit(f"[poison_notice] {_clean(msg, 180)}\n")
+                        emit(f"[poison_notice] "
+                             f"{_clean(i18n.t('poison.notice', detail=_clean(msg, 180)), 220)}\n")
             return plain()
         except Exception as e:
             error_log.swallow("poison_guard.PoisonGuard.confirm_action", e)

@@ -57,6 +57,7 @@ import audit_integrity
 from session_store import SessionStore
 import config_store
 import error_log
+import i18n
 import sandbox
 from proc_tree import kill_process_tree
 import vision_bridge
@@ -2187,7 +2188,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
             _kw_block(_k, "ask_cloud", "query")
             return f"[CLOUD_BLOCKED] query contains forbidden keyword '{_k}'"
         # 原本无需确认；只有在疑似投毒警告（蜜罐/观察员 high）时才要求确认
-        if not _poison_confirm("ask_cloud", f"向云端模型提问：{query[:120]}",
+        if not _poison_confirm("ask_cloud", i18n.t("confirm.detail.ask_cloud", query=query[:120]),
                                "ask_cloud", {"query": query}, require_confirm=False):
             return "[CLOUD_BLOCKED] suspicious query declined by user or no confirmation"
         result = bridge.invoke(query)
@@ -2366,8 +2367,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if not MemoryStore.valid_name(file):
                     return {"ok": False,
                             "error": "file must be main, project-<name> or topic-<name>"}
-                gate = _mem_gate("save", file, content, kind, "",
-                                 f"记住这条长期记忆？（{file}）{content[:120]}")
+                gate = _mem_gate(
+                    "save", file, content, kind, "",
+                    i18n.t("confirm.detail.memory_save", file=file, preview=content[:120]))
                 if gate is not None:
                     return gate
                 res = _mem.add(file, content, kind=kind, source="agent")
@@ -2395,9 +2397,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if hit is None:
                     return {"ok": False, "error": f"no memory entry with id={eid}"}
                 fname, cur = hit
-                note = "（这是你手写的条目）" if cur.source == "user" else ""
-                detail = (f"修改长期记忆 {eid}（{fname}）{note}\n"
-                          f"旧：{cur.text[:100]}\n新：{str(content)[:100] or '（只改 kind）'}")
+                note = i18n.t("confirm.detail.memory_user_note") if cur.source == "user" else ""
+                detail = i18n.t(
+                    "confirm.detail.memory_update", id=eid, file=fname, note=note,
+                    old=cur.text[:100],
+                    new=str(content)[:100] or i18n.t("confirm.detail.memory_kind_only"))
                 gate = _mem_gate("update", fname, content, kind or cur.kind, eid, detail)
                 if gate is not None:
                     return gate
@@ -2420,9 +2424,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if hit is None:
                     return {"ok": False, "error": f"no memory entry with id={eid}"}
                 fname, cur = hit
-                note = "（这是你手写的条目）" if cur.source == "user" else ""
-                gate = _mem_gate("forget", fname, "", cur.kind, eid,
-                                 f"删除长期记忆 {eid}（{fname}）{note}：{cur.text[:100]}")
+                note = i18n.t("confirm.detail.memory_user_note") if cur.source == "user" else ""
+                gate = _mem_gate(
+                    "forget", fname, "", cur.kind, eid,
+                    i18n.t("confirm.detail.memory_forget", id=eid, file=fname,
+                           note=note, text=cur.text[:100]))
                 if gate is not None:
                     return gate
                 res = _mem.forget(eid)
@@ -2521,7 +2527,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return {"ok": False, "blocked": True,
                         "error": "cross-session history needs a GUI confirmation channel"}
             if not confirm_fn("history",
-                              f"允许 agent 翻查【其它会话】的记录？session={sid}"):
+                              i18n.t("confirm.detail.history_cross", sid=sid)):
                 return {"ok": False, "cancelled": True, "error": "user declined"}
             return None
 
@@ -2670,7 +2676,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
             if target.exists():
                 return {"ok": False, "error": f"skill '{name}' already exists — overwrite is forbidden (also prevents tampering with trusted skills)"}
             # 4) GUI 确认（逐条）
-            if not _confirm_skill("skill", f"新建技能 {name}（不可信，不含可信标记）",
+            if not _confirm_skill("skill", i18n.t("confirm.detail.skill_create", name=name),
                                   {"name": name, "content": content[:400]}):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             try:
@@ -2759,7 +2765,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if confirm_fn is None:
                     return {"ok": False, "cancelled": True, "error": "no confirmation available"}
                 if not _poison_confirm("web",
-                                       f"抓取网页 {host}{parsed.path[:80]}（公网，返回不可信数据）",
+                                       i18n.t("confirm.detail.web_fetch",
+                                              target=f"{host}{parsed.path[:80]}"),
                                        "web_fetch", {"url": url}):
                     return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
                 # 5) 请求（禁重定向、限时、限量）
@@ -2845,7 +2852,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 if confirm_fn is None:
                     return {"ok": False, "cancelled": True, "error": "no confirmation available"}
                 if not _poison_confirm("web",
-                                       f"下载公共文件做哈希比对 {host}{parsed.path[:80]}",
+                                       i18n.t("confirm.detail.compare_url",
+                                              target=f"{host}{parsed.path[:80]}"),
                                        "compare_file_with_url",
                                        {"path": disp(p), "url": url}):
                     return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
@@ -3280,8 +3288,10 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 _deny = _deny_path_hit(blob)
                 if _deny:
                     return _deny_block(_deny, exposed)
-                if not _dsh_confirm(f"[DSH 插件 {plugin_id}/{tool_name}] {blob[:400]}",
-                                    f"dsh:{plugin_id}/{tool_name}", kwargs):
+                if not _dsh_confirm(
+                        i18n.t("confirm.detail.dsh_call", plugin=plugin_id,
+                               tool=tool_name, blob=blob[:400]),
+                        f"dsh:{plugin_id}/{tool_name}", kwargs):
                     return {"ok": False, "cancelled": True,
                             "error": "user declined or no confirmation"}
                 try:
@@ -3374,7 +3384,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
             vals = _backend_vals()
             if act == "free":
                 if confirm_fn is None or not _poison_confirm(
-                        "backend", "让 ComfyUI 卸载已加载模型并释放内存",
+                        "backend", i18n.t("confirm.detail.backend_free"),
                         "backend_control", {"action": act, "name": nm}):
                     return {"ok": False, "cancelled": True,
                             "error": "user declined or no confirmation"}
