@@ -166,6 +166,8 @@ class AuditLogger:
         self.degraded_reason = ""
         self.startup_issue = ""
         self.startup_repaired = 0
+        self.hmac_backfilled = 0
+        self.hmac_backfill_info: dict = {}
         self._anchor_broken = False
         self._key_preexisting = False
         try:
@@ -189,7 +191,110 @@ class AuditLogger:
                 "reason": self.degraded_reason,
                 "hmac": bool(self._key),
                 "startup_issue": self.startup_issue,
+                "hmac_backfilled": int(self.hmac_backfilled or 0),
                 "anchor_path": str(audit_integrity.anchor_path(self.ws))}
+
+    def _seal_legacy_missing_hmac(self, records: list[dict], anchor: dict) -> tuple[bool, dict]:
+        """旧版本（无 HMAC）在同一数据目录追加的记录：校验链/镜像/锚点后补签。
+
+        仅当：哈希链与已有 HMAC 全部有效、锚点本身有效且与链内记录对齐、
+        所有缺签记录都在锚点 seq 之后、SQLite 镜像逐条一致（含 hmac 状态）时，
+        才用当前密钥为缺签记录补上 HMAC（hmac 不参与 record_hash，hash 链不变），
+        原子重写 JSONL、同步 SQLite 并推进锚点。任一条件不满足一律不代签。
+        返回 (是否补签, 信息)。
+        """
+        if not records or anchor is None or not self._key or self.db is None:
+            return False, {}
+        try:
+            hmac_from = max(1, int(self._hmac_from or 1))
+        except Exception:
+            return False, {}
+        missing: list[tuple[int, int]] = []
+        for idx, rec in enumerate(records):
+            if not isinstance(rec, dict):
+                return False, {}
+            try:
+                rseq = int(rec.get("seq", 0) or 0)
+            except Exception:
+                return False, {}
+            if rseq >= hmac_from and not str(rec.get("hmac") or ""):
+                missing.append((idx, rseq))
+        if not missing:
+            return False, {}
+        # 1) 只放过「缺 hmac」这一种问题：哈希链 + 已有 HMAC 必须全部有效
+        ok0, _ = _verify_records(records, "jsonl", self._key, None)
+        if not ok0:
+            return False, {}
+        # 2) 锚点有效、与链内记录对齐；缺签记录必须全在锚点之后（旧版追加的特征）
+        ok_a, _ = audit_integrity.verify_anchor(anchor, self._key)
+        if not ok_a:
+            return False, {}
+        try:
+            aseq = int(anchor.get("seq", 0) or 0)
+            ahash = str(anchor.get("hash") or "")
+        except Exception:
+            return False, {}
+        if aseq < 0 or aseq > len(records):
+            return False, {}
+        if aseq > 0 and str(records[aseq - 1].get("hash") or "") != ahash:
+            return False, {}
+        if any(rseq <= aseq for _, rseq in missing):
+            return False, {}
+        # 3) SQLite 镜像逐条一致（含 hmac 状态），不一致不代签
+        try:
+            db_records = lh_db.all_audit(self.db)
+        except Exception:
+            return False, {}
+        if len(db_records) != len(records):
+            return False, {}
+        for a, b in zip(records, db_records):
+            if (audit_integrity.canonical_record(a)
+                    != audit_integrity.canonical_record(b)
+                    or str(a.get("hmac") or "") != str(b.get("hmac") or "")):
+                return False, {}
+        # 4) 补签（HMAC 基于 canonical_record，不含 hmac 字段，hash 不变）
+        for idx, _rseq in missing:
+            rec = records[idx]
+            rec["hmac"] = audit_integrity.record_hmac(rec, self._key)
+        ok1, _ = _verify_records(records, "jsonl", self._key, hmac_from)
+        if not ok1:
+            return False, {}
+        # 5) 原子重写 JSONL
+        text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+        try:
+            mode = self.path.stat().st_mode & 0o777
+        except Exception:
+            mode = 0o600
+        try:
+            audit_integrity._atomic_write_fsync(self.path, text, mode=mode)
+        except Exception as e:
+            error_log.report_error("audit", "hmac_backfill_write", e, level="error")
+            return False, {}
+        # 6) 同步 SQLite 对应行
+        try:
+            ok_db = True
+            for idx, _rseq in missing:
+                if not lh_db.insert_audit(self.db, records[idx]):
+                    ok_db = False
+                    break
+            lh_db.commit(self.db)
+        except Exception as e:
+            error_log.report_error("audit", "hmac_backfill_db", e, level="error")
+            ok_db = False
+        if not ok_db:
+            return False, {}
+        # 7) 推进锚点到链尾（之后 _init_integrity 会写一条带签名的 audit.hmac_backfill）
+        tail_seq = int(records[-1].get("seq", 0) or 0)
+        tail_hash = str(records[-1].get("hash") or "")
+        try:
+            audit_integrity.write_anchor(
+                self.ws, seq=tail_seq, hash_=tail_hash,
+                hmac_from=hmac_from, key=self._key)
+        except Exception as e:
+            error_log.report_error("audit", "hmac_backfill_anchor", e, level="error")
+            return False, {}
+        return True, {"count": len(missing), "seq_first": missing[0][1],
+                      "seq_last": missing[-1][1], "hmac_from": hmac_from}
 
     def _init_integrity(self) -> None:
         try:
@@ -238,6 +343,21 @@ class AuditLogger:
             self._hmac_from if anchor is not None else None)
         if parse_err:
             ok_jsonl, err_jsonl = False, parse_err
+
+        # 旧用户升级兼容：老版本/旧安装包在同一数据目录追加的无 HMAC 记录
+        # （典型：v1.0.5 稳定版与 v1.0.6-BETA 共用数据目录）会在锚点之后缺签名。
+        # 链、镜像、锚点都自洽时自动补签并推进锚点，避免永久卡在 missing hmac；
+        # 任何异常迹象（锚点内缺签、链/镜像不一致、锚点无效等）一律不代签。
+        if (not ok_jsonl and not parse_err and anchor is not None
+                and "missing hmac" in str(err_jsonl or "")):
+            sealed, info = self._seal_legacy_missing_hmac(records, anchor)
+            if sealed:
+                self.hmac_backfilled = int(info.get("count", 0) or 0)
+                self.hmac_backfill_info = dict(info)
+                anchor = audit_integrity.read_anchor(self.ws)
+                ok_jsonl, err_jsonl = _verify_records(
+                    records, "jsonl", self._key, self._hmac_from)
+                _LOG.info("audit hmac backfill: %s", info)
 
         # JSONL 是主记录：合法时把 SQLite 缺失的行补齐（镜像修复）。
         # SQLite 多出/不一致的行不在这里掩盖，由 verify_chain 报告。
@@ -318,6 +438,18 @@ class AuditLogger:
                 self._seq, self._prev = 0, "0" * 64
         else:
             self._seq, self._prev = 0, "0" * 64
+
+        if self.hmac_backfilled and not self._anchor_broken:
+            try:
+                info = dict(self.hmac_backfill_info or {})
+                self.log("audit.hmac_backfill", actor="system", data={
+                    "count": self.hmac_backfilled,
+                    "seq_first": int(info.get("seq_first", 0) or 0),
+                    "seq_last": int(info.get("seq_last", 0) or 0),
+                    "hmac_from": int(info.get("hmac_from", self._hmac_from) or 1),
+                })
+            except Exception as e:
+                error_log.swallow("audit_log.AuditLogger._init_integrity.backfill_log", e)
 
     def log(self, event: str, *, session_id: str = "", actor: str = "system",
             data: dict | None = None, run_id: str | None = None) -> dict:

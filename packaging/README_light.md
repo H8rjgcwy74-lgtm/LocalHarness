@@ -286,7 +286,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
-- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
+- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。若旧版本（无 HMAC，如 v1.0.5 与 BETA 共用数据目录）在锚点之后追加了未签名记录，且哈希链、SQLite 镜像与锚点均自洽，启动时会自动用当前密钥补签（HMAC 不参与哈希，链不变）并推进锚点，同时记审计事件 `audit.hmac_backfill`，避免旧用户升级后卡在 `missing hmac`；锚点覆盖范围内（seq ≤ anchor.seq）缺签或任何链/镜像不一致仍按异常告警，绝不代签。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
 
 ## read_document：读 PDF / Word / PPT / Excel
 

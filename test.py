@@ -915,6 +915,85 @@ class AuditIntegrityTests(Base):
         self.assertEqual(anchor["hash"], recs[-1]["hash"])
         self.assertTrue(a.integrity_status()["hmac"])
 
+    def test_legacy_unsigned_appends_sealed_automatically(self):
+        """旧版本（无 HMAC）在锚点之后追加记录：重启时校验链/镜像/锚点自洽则自动补签。"""
+        import audit_log
+        import audit_integrity
+        a = get_audit(self.ws)
+        for name in ("t.one", "t.two", "t.three"):
+            a.log(name, data={"n": name})
+        self.assertTrue(verify_chain(self.ws)["ok"])
+        before = self._lines()
+        prev, seq = before[-1]["hash"], before[-1]["seq"]
+        conn = lh_db.connect(self.ws)
+        new = []
+        for i in range(2):
+            seq += 1
+            rec = {"seq": seq, "ts": 1797681042.0 + i,
+                   "ts_local": "2026-12-19 19:50:42",
+                   "event": "app.background" if i else "warning",
+                   "session_id": "", "run_id": "", "actor": "user",
+                   "data": {}, "prev_hash": prev}
+            rec["hash"] = audit_integrity.record_hash(rec)
+            prev = rec["hash"]
+            new.append(rec)
+        with self._jsonl().open("a", encoding="utf-8") as f:
+            for r in new:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        for r in new:
+            self.assertTrue(lh_db.insert_audit(conn, r))
+        lh_db.commit(conn)
+        conn.close()
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("missing hmac", v["error"])
+        # 模拟重启：新 logger 启动校验时自动补签并推进锚点
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertEqual(a2.hmac_backfilled, 2)
+        self.assertFalse(a2.degraded, a2.degraded_reason)
+        recs = self._lines()
+        key = audit_integrity.load_key(self.ws)
+        for r in recs:
+            if r["seq"] in (4, 5):
+                self.assertTrue(audit_integrity.verify_hmac(r, key))
+        self.assertIn("audit.hmac_backfill", [r.get("event") for r in recs])
+        v2 = verify_chain(self.ws)
+        self.assertTrue(v2["ok"], v2)
+        anchor = audit_integrity.read_anchor(self.ws)
+        self.assertEqual(anchor["seq"], recs[-1]["seq"])
+        conn = lh_db.connect(self.ws)
+        db_recs = lh_db.all_audit(conn)
+        conn.close()
+        self.assertEqual(len(db_recs), len(recs))
+        self.assertTrue(all(str(r.get("hmac") or "")
+                            for r in db_recs if int(r["seq"]) >= 4))
+
+    def test_missing_hmac_at_or_before_anchor_not_sealed(self):
+        """锚点覆盖范围内（seq <= anchor.seq）缺签名视为异常，绝不自动代签。"""
+        import audit_log
+        a = get_audit(self.ws)
+        for name in ("t.one", "t.two", "t.three"):
+            a.log(name)
+        recs = self._lines()
+        recs[1].pop("hmac", None)
+        self._jsonl().write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n",
+            encoding="utf-8")
+        conn = lh_db.connect(self.ws)
+        self.assertTrue(lh_db.insert_audit(conn, recs[1]))
+        lh_db.commit(conn)
+        conn.close()
+        self.assertFalse(verify_chain(self.ws)["ok"])
+        audit_log._AUDITORS.clear()
+        a2 = get_audit(self.ws)
+        self.assertEqual(a2.hmac_backfilled, 0)
+        self.assertTrue(a2.degraded)
+        self.assertNotIn("hmac", self._lines()[1])
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"])
+        self.assertIn("missing hmac", v["error"])
+
     def test_tail_truncation_detected_by_anchor(self):
         a = get_audit(self.ws)
         a.log("t.one")
