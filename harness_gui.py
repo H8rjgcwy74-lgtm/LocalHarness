@@ -749,6 +749,7 @@ class HarnessGUI:
         self.session_sids: list[str] = []
         self._setting_sessions = False
         self._pending_action = None
+        self._confirm_dialog = None
         self._toast_seq = 0
         self.current_tab = "chat"
         self._mcp_dirty = False   # 回复期间改过 MCP 勾选 → 回复结束后再重建工具
@@ -1354,18 +1355,6 @@ class HarnessGUI:
         if restore not in self.frames:
             restore = "chat"
         self._show_tab(restore)
-
-        self.confirm_bar = tk.Frame(area, bg=CARD)
-        self.confirm_lbl = ttk.Label(self.confirm_bar, text="", style="Field.TLabel")
-        self.confirm_lbl.pack(side="left", padx=14, pady=8)
-        self.confirm_cancel_btn = self._btn(
-            self.confirm_bar, t("cancel"), self._hide_confirm, parent_bg=CARD)
-        self.confirm_cancel_btn.pack(side="right", padx=(4, 14), pady=6)
-        self.confirm_yes_btn = self._btn(
-            self.confirm_bar, t("confirm"), self._confirm_yes, kind="accent",
-            parent_bg=CARD, radius=10)
-        self.confirm_yes_btn.pack(side="right", padx=4, pady=6)
-        self.confirm_bar.pack_forget()
 
         # 决策卡（ask_user 多选一）：独立 bar，选项按钮动态生成
         self.choice_bar = tk.Frame(area, bg=CARD)
@@ -4413,20 +4402,103 @@ class HarnessGUI:
         if seq == self._toast_seq:
             self.toast_lbl.configure(text="", fg=MUTED)
 
-    def _reset_confirm_style(self):
-        """恢复到普通确认样式（普通/高危共用同一条 bar）。"""
+    def _close_confirm_dialog(self):
+        """关闭确认弹窗（若存在），释放 grab。"""
+        dlg = getattr(self, "_confirm_dialog", None)
+        self._confirm_dialog = None
+        self._confirm_msg_lbl = None
+        self._confirm_yes_btn = None
+        self._confirm_cancel_btn = None
+        if dlg is None:
+            return
         try:
-            self.confirm_lbl.configure(style="Field.TLabel")
-            self.confirm_yes_btn.set_text(t("confirm"))
-            self.confirm_yes_btn.set_colors(fill=CYAN, fg=NAVY_DEEP)
+            if dlg.winfo_exists():
+                try:
+                    dlg.grab_release()
+                except Exception as e:
+                    error_log.swallow(
+                        "harness_gui.HarnessGUI._close_confirm_dialog.grab", e)
+                dlg.destroy()
         except Exception as e:
-            error_log.swallow("harness_gui._reset_confirm_style", e)
+            error_log.swallow("harness_gui.HarnessGUI._close_confirm_dialog", e)
+
+    def _open_confirm_dialog(self, message, *, yes_text, danger=False,
+                             yes_cmd=None, cancel_cmd=None):
+        """弹出模态确认窗：文字按宽度换行，按钮固定在底部，长文案不会把按钮挤出可视区。"""
+        self._close_confirm_dialog()
+        root = self.root
+        win = tk.Toplevel(root)
+        win.withdraw()
+        win.title(t("confirm.dialog_title"))
+        win.transient(root)
+        win.resizable(False, False)
+        win.configure(bg=CARD)
+        cancel_cmd = cancel_cmd or self._hide_confirm
+        yes_cmd = yes_cmd or self._confirm_yes
+        win.protocol("WM_DELETE_WINDOW", cancel_cmd)
+        try:
+            root.update_idletasks()
+            root_w = root.winfo_width()
+            root_h = root.winfo_height()
+            rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._open_confirm_dialog.geom", e)
+            root_w, root_h, rx, ry = 1320, 820, 0, 0
+        if root_w <= 100:
+            root_w = 1320
+        if root_h <= 100:
+            root_h = 820
+        width = max(420, min(640, root_w - 120))
+        pad = 22
+        wrap = width - pad * 2
+        outer = tk.Frame(win, bg=CARD)
+        outer.pack(fill="both", expand=True, padx=pad, pady=(18, 14))
+        lbl = ttk.Label(
+            outer, text=message,
+            style="Danger.TLabel" if danger else "Field.TLabel",
+            wraplength=wrap, justify="left", anchor="w")
+        lbl.pack(side="top", fill="x", anchor="w")
+        footer = tk.Frame(outer, bg=CARD)
+        footer.pack(side="bottom", fill="x", pady=(16, 0))
+        cancel_btn = self._btn(footer, t("cancel"), cancel_cmd, parent_bg=CARD)
+        cancel_btn.pack(side="right", padx=(8, 0))
+        yes_btn = self._btn(footer, yes_text, yes_cmd, kind="accent",
+                            parent_bg=CARD, radius=10)
+        if danger:
+            yes_btn.set_colors(fill=WARN_FG, fg="white")
+        yes_btn.pack(side="right")
+        # 键盘：Esc 取消，Enter 确认（默认焦点在弹窗上）
+        win.bind("<Escape>", lambda e: cancel_cmd())
+        win.bind("<Return>", lambda e: yes_cmd())
+        win.bind("<KP_Enter>", lambda e: yes_cmd())
+        win.update_idletasks()
+        h = max(140, win.winfo_reqheight())
+        x = rx + max(0, (root_w - width) // 2)
+        y = ry + max(0, (root_h - h) // 2)
+        win.geometry(f"{width}x{h}+{int(x)}+{int(y)}")
+        self._confirm_dialog = win
+        self._confirm_msg_lbl = lbl
+        self._confirm_yes_btn = yes_btn
+        self._confirm_cancel_btn = cancel_btn
+        win.deiconify()
+        win.lift()
+        try:
+            win.grab_set()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._open_confirm_dialog.grab", e)
+        try:
+            win.focus_force()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._open_confirm_dialog.focus", e)
+        return win
 
     def _confirm(self, text, action):
+        if getattr(self, "_exec_confirm_event", None) is not None:
+            self._hide_confirm()
         self._pending_action = action
-        self._reset_confirm_style()
-        self.confirm_lbl.configure(text=text)
-        self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
+        self._open_confirm_dialog(text, yes_text=t("confirm"), danger=False,
+                                  yes_cmd=self._confirm_yes,
+                                  cancel_cmd=self._hide_confirm)
 
     def _hide_confirm(self):
         # 执行确认：取消 = 拒绝，唤醒等待的后台线程
@@ -4434,12 +4506,11 @@ class HarnessGUI:
         if ev is not None:
             self._exec_confirm_event = None
             self._exec_confirm_result = False
-            self._reset_confirm_style()
+            self._close_confirm_dialog()
             ev.set()
             return
         self._pending_action = None
-        self._reset_confirm_style()
-        self.confirm_bar.pack_forget()
+        self._close_confirm_dialog()
 
     def _confirm_yes(self):
         # 执行确认：同意 = 允许执行，唤醒后台线程
@@ -4447,7 +4518,7 @@ class HarnessGUI:
         if ev is not None:
             self._exec_confirm_event = None
             self._exec_confirm_result = True
-            self._reset_confirm_style()
+            self._close_confirm_dialog()
             ev.set()
             return
         action = self._pending_action
@@ -4456,7 +4527,10 @@ class HarnessGUI:
             action()
 
     def _show_exec_confirm(self, kind: str, detail: str, event):
-        """GUI 线程：显示"允许执行？"确认条，event 由后台线程等待。"""
+        """GUI 线程：弹出"允许执行？"模态确认窗，event 由后台线程等待。"""
+        if (getattr(self, "_exec_confirm_event", None) is not None
+                or getattr(self, "_confirm_dialog", None) is not None):
+            self._hide_confirm()
         self._exec_confirm_event = event
         self._exec_confirm_result = False
         # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
@@ -4476,13 +4550,11 @@ class HarnessGUI:
             tpl = "confirm.exec_danger"
         else:
             tpl = "confirm.exec"
-        self._reset_confirm_style()
-        if high:
-            self.confirm_lbl.configure(style="Danger.TLabel")
-            self.confirm_yes_btn.set_text(t("confirm.allow_anyway"))
-            self.confirm_yes_btn.set_colors(fill=WARN_FG, fg="white")
-        self.confirm_lbl.configure(text=t(tpl, label=label, preview=preview))
-        self.confirm_bar.pack(side="bottom", fill="x", before=self.toast_lbl)
+        self._open_confirm_dialog(
+            t(tpl, label=label, preview=preview),
+            yes_text=t("confirm.allow_anyway") if high else t("confirm"),
+            danger=high, yes_cmd=self._confirm_yes,
+            cancel_cmd=self._hide_confirm)
 
     def _request_exec_confirm(self, kind: str, detail: str) -> bool:
         """后台线程调用：把确认请求交给 GUI 主线程，阻塞等待用户决定。

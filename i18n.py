@@ -252,6 +252,7 @@ TEXT: dict[str, dict[str, str]] = {
                             "en": "⛔ High-risk command: allow the agent to run {label}?  {preview}"},
     "confirm.poison_warning": {"zh": "⚠ 疑似受到不可信内容诱导（疑似投毒）：{preview}",
                                "en": "⚠ Possibly induced by untrusted content (suspected poisoning): {preview}"},
+    "confirm.dialog_title": {"zh": "请确认", "en": "Confirm"},
     "confirm.allow_anyway": {"zh": "仍然允许", "en": "Allow anyway"},
     "perm.poison_guard": {"zh": "开启疑似被投毒警告（BETA；独立观察员 + 蜜罐诱饵，默认关）",
                           "en": "Enable suspected prompt-poisoning warnings (BETA; independent observer + canary decoys, off by default)"},
