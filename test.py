@@ -138,6 +138,100 @@ class CloudQueryLimitTests(Base):
         self.assertIn(">= 5", res["error"])
 
 
+class CloudSearchTests(Base):
+    """ask_cloud 默认联网搜索（无开关）、端点不支持时降级、缓存 1 小时过期。"""
+
+    def test_build_cloud_enables_search_with_fallback(self):
+        import config_store
+        calls = []
+
+        class FakeLLM:
+            def __init__(self, **kw):
+                self.kw = kw
+                calls.append(kw)
+
+            def invoke(self, messages):
+                return AIMessage(content='{"answer":"x"}')
+
+        with mock.patch("langchain_openai.ChatOpenAI", FakeLLM):
+            llm = config_store.build_cloud({
+                "DATA_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "DATA_MODEL": "qwen-plus",
+                "DASHSCOPE_API_KEY": "sk-test",
+            })
+        self.assertIsInstance(llm, FakeLLM)
+        self.assertEqual(calls[0].get("extra_body"), {"enable_search": True})
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("extra_body", calls[1])
+        self.assertIsInstance(getattr(llm, "_lh_search_fallback", None), FakeLLM)
+        self.assertIn("live web search", hc.CLOUD_SYSTEM)
+        self.assertIn("sources", hc.CLOUD_SYSTEM)
+
+    def test_cloud_bridge_search_fallback_and_cache_ttl(self):
+        calls = {"search": 0, "fallback": 0}
+
+        class SearchLLM:
+            def invoke(self, messages):
+                calls["search"] += 1
+                raise RuntimeError("400 unrecognized request argument enable_search")
+
+        class FallbackLLM:
+            def invoke(self, messages):
+                calls["fallback"] += 1
+                return AIMessage(content=json.dumps({
+                    "answer": f"fresh-{calls['fallback']}",
+                    "confidence": 0.8,
+                    "sources": ["https://example.org/a"],
+                }))
+
+        llm = SearchLLM()
+        llm._lh_search_fallback = FallbackLLM()
+        bridge = hc.CloudBridge(self.ws, llm, audit=get_audit(self.ws))
+        r1 = bridge.invoke("qwen latest")
+        self.assertTrue(r1["ok"], r1)
+        self.assertFalse(r1["cached"])
+        self.assertEqual(r1["data"]["answer"], "fresh-1")
+        self.assertEqual(calls, {"search": 1, "fallback": 1})
+        events = [e["event"] for e in read_events(self.ws, 200)]
+        self.assertIn("cloud.search_unavailable", events)
+        self.assertIn("cloud.allowed", events)
+        # 新缓存：命中且不重复调用
+        r2 = bridge.invoke("qwen latest")
+        self.assertTrue(r2["cached"])
+        self.assertEqual(calls["fallback"], 1)
+        # 超过 TTL：缓存失效，重新请求
+        key = hashlib.sha256("qwen latest".encode()).hexdigest()[:24]
+        cf = self.ws / "cloud_cache" / f"{key}.json"
+        raw = json.loads(cf.read_text(encoding="utf-8"))
+        self.assertEqual(raw.get("v"), hc.CLOUD_CACHE_VERSION)
+        raw["saved_at"] = time.time() - hc.CLOUD_CACHE_TTL_SECONDS - 5
+        cf.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        r3 = bridge.invoke("qwen latest")
+        self.assertFalse(r3["cached"])
+        self.assertEqual(r3["data"]["answer"], "fresh-2")
+        self.assertEqual(calls, {"search": 2, "fallback": 2})
+        # 旧版无版本包装的永久缓存不再复用
+        key2 = hashlib.sha256("old format".encode()).hexdigest()[:24]
+        (self.ws / "cloud_cache" / f"{key2}.json").write_text(json.dumps(
+            {"answer": "stale", "confidence": 0.1, "sources": []}), encoding="utf-8")
+        r4 = bridge.invoke("old format")
+        self.assertTrue(r4["ok"])
+        self.assertFalse(r4["cached"])
+        self.assertEqual(r4["data"]["answer"], "fresh-3")
+
+    def test_cloud_bridge_no_fallback_returns_error(self):
+        class BadLLM:
+            def invoke(self, messages):
+                raise RuntimeError("boom")
+
+        r = hc.CloudBridge(self.ws, BadLLM(),
+                           audit=get_audit(self.ws)).invoke("hello")
+        self.assertFalse(r["ok"])
+        self.assertIn("cloud call failed", r["error"])
+        events = [e["event"] for e in read_events(self.ws, 100)]
+        self.assertIn("cloud.cloud_error", events)
+
+
 class AtomicWriteTests(unittest.TestCase):
     def test_retries_permission_error(self):
         with tempfile.TemporaryDirectory() as td:

@@ -775,9 +775,11 @@ TEXT: dict[str, dict[str, str]] = {
     "field.cloud_query_limit": {"zh": "ask_cloud 查询上限（字符）",
                                 "en": "ask_cloud query limit (chars)"},
     "cloud.limit_hint": {
-        "zh": "达到该长度即拒绝；默认 20（即最多 19 字符）。只限制查询长度，不改变敏感信息过滤。",
+        "zh": "达到该长度即拒绝；默认 20（即最多 19 字符）。只限制查询长度，不改变敏感信息过滤。云端调用会自动请求模型联网搜索（端点不支持该参数时降级为普通问答）；结果缓存 1 小时后过期。",
         "en": "Queries at or above this length are rejected; default 20 (max 19 chars). "
-              "This changes length only, not sensitive-data filtering."},
+              "This changes length only, not sensitive-data filtering. Cloud calls automatically "
+              "request the model's built-in web search (falls back to plain chat if the endpoint "
+              "rejects the parameter); cached answers expire after 1 hour."},
 
     # ---- 日志 tab ----
     "logs.title": {"zh": "日 志", "en": "LOGS"},

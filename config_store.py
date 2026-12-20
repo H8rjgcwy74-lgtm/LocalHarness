@@ -327,12 +327,20 @@ def build_cloud(values: dict[str, str]):
         return None
     try:
         from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
+        common = dict(
             model=values["DATA_MODEL"].strip(),
             api_key=values["DASHSCOPE_API_KEY"].strip(),
             base_url=values["DATA_BASE_URL"].strip(),
             temperature=0.7, timeout=120, max_tokens=600,
         )
+        # 云端搜索始终开启（DashScope/Qwen 兼容参数；模型在云端自行联网）。
+        # 同时准备一个不带动搜索参数的实例，仅在某端点拒绝该字段时降级重试。
+        llm = ChatOpenAI(**common, extra_body={"enable_search": True})
+        try:
+            llm._lh_search_fallback = ChatOpenAI(**common)
+        except Exception as e:
+            log.warning("cloud fallback llm init failed: %s", e)
+        return llm
     except Exception as e:
         log.warning("cloud llm init failed: %s", e)
         return None

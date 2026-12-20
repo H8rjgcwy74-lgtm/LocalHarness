@@ -165,7 +165,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 Saving applies immediately and writes the `.env` next to the scripts (0600, gitignored; the agent cannot modify it):
 
 - Local model: `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout. Defaults to `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`; any OpenAI-compatible endpoint (Ollama, LM Studio, …) works.
-- Cloud model: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`, used only by `ask_cloud`; leave empty to disable. Query length is controlled by `HARNESS_CLOUD_QUERY_LIMIT` (default 20; editable in Settings).
+- Cloud model: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`, used only by `ask_cloud`; leave empty to disable. Requests always send `enable_search: true` (the cloud model performs the search itself; endpoints that reject the parameter automatically fall back to plain chat and log a `cloud.search_unavailable` audit event). Query length is controlled by `HARNESS_CLOUD_QUERY_LIMIT` (default 20; editable in Settings).
 - You can also copy `.env.example` to `.env` by hand; `--model` / `--base-url` override temporarily.
 - UI language: set `HARNESS_LANG` to `zh` or `en`.
 - Media, speech, task timeouts and advanced permissions are documented in Technical Details → Configuration reference.
@@ -386,7 +386,8 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 3. Cloud output is forced into JSON `{"answer","confidence","sources"}`; the code layer fails closed (non-conforming output is discarded)
 4. Random nonce wrapper: `[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"
 5. The audit log records only hashes and lengths, never content
-6. **No call-count limit**; identical queries use the cache to save tokens
+6. **No call-count limit**; identical queries use the cache to save tokens, but cache entries expire after 1 hour (live search results are time-sensitive; old permanent cache entries are no longer reused)
+7. **Web search is always on**: cloud requests always send `enable_search: true` and the cloud model performs the search itself; `sources` must be real pages/titles from the search results, never invented. If an endpoint rejects the parameter, the call falls back to plain chat and logs `cloud.search_unavailable`
 
 ## MCP tool interface (BETA, off by default)
 
