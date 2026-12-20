@@ -45,6 +45,15 @@ DEFAULTS = {
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
     "HARNESS_ALLOW_DSH_PLUGINS": "0", # 1 = 启用 DSH/Cordis 插件兼容层（实验性；按 plugins.json 加载，需 Node.js）
+    # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（实验性；总开关默认关，避免额外算力/模型调用）
+    "HARNESS_POISON_GUARD": "0",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
+    "HARNESS_POISON_REVIEWER": "auto",    # auto | off | local | dedicated | cloud
+    "HARNESS_POISON_REVIEW_TIMEOUT": "5", # 秒（1–30）
+    "HARNESS_POISON_ALLOW_CLOUD": "0",    # 1 = 允许把截断片段发给云端模型评审（默认禁止）
+    "HARNESS_POISON_REVIEW_BASE_URL": "", # 专用评审端点（OpenAI 兼容，可选）
+    "HARNESS_POISON_REVIEW_MODEL": "",    # 专用评审模型名（可选）
+    "HARNESS_POISON_REVIEW_API_KEY": "",  # 专用/云端评审 API key（按 secret 掩码，不记日志）
+    "HARNESS_POISON_CANARY": "1",         # 1 = 启用蜜罐诱饵文件（跟随总开关）
     "HARNESS_AUTO_APPROVE_READONLY": "0",  # 1 = 自动放行只读 bash（ls/cat/grep 等，仅 workspace）
     # 上下文压缩（发送侧折叠旧消息；会话记录与 self.history 永不改动）+ 历史回查（只读）
     "HARNESS_CONTEXT_WINDOW": "16384",  # 模型上下文窗口（token，按估算）
@@ -124,7 +133,8 @@ DEFAULTS = {
     "TTS_AUTO_READ": "0",               # 1 = 自动朗读新回复
     "TTS_MAX_CHARS": "1500",            # 单次朗读的最大字符数
 }
-SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY", "TTS_API_KEY"}
+SECRET_KEYS = {"LOCAL_API_KEY", "DASHSCOPE_API_KEY", "MEDIA_API_KEY", "TTS_API_KEY",
+               "HARNESS_POISON_REVIEW_API_KEY"}
 CLOUD_KEYS = ("DATA_BASE_URL", "DATA_MODEL", "DASHSCOPE_API_KEY")
 DEFAULT_CLOUD_QUERY_LIMIT = 20
 

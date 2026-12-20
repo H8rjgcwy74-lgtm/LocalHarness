@@ -65,6 +65,7 @@ HIDDEN_IMPORTS = [
     "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
     "backends", "backend_guide", "single_instance", "dsh_plugin_manager",
+    "poison_guard",
 ]
 
 

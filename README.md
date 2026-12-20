@@ -468,6 +468,16 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 
 **进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行，没有内核沙箱，也不受执行沙箱、工作区限制和禁止文件夹约束，也能读取其账户权限内可读的文件（包括 `.env`）；环境已按 `sanitize_env` 清洗，但只加载你信任的插件。** 兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
+## 疑似被投毒警告（BETA，实验性，默认关）
+
+总开关 `HARNESS_POISON_GUARD` 默认 `0`（在「设置」→「权限与关键词」里开启），避免平时多调用模型浪费算力。开启后，本会话读过不可信内容（网页、工作区文件/文档、MCP/DSH 描述与结果、历史回查、不可信技能）且即将执行受守卫动作（`run_bash`/`run_cmd`/`run_python`、`web_fetch`、`compare_file_with_url`、MCP/DSH 工具、`ask_cloud`、记忆/技能/后端操作）时，才会额外判断：
+
+- **独立观察员模型**：通过 OpenAI 兼容接口调用，给出 `low/medium/high` 与理由；`high` 时把确认条升级为红色「疑似受到不可信内容诱导（疑似投毒）」警告（复用现有红色确认样式，按钮仍是「仍然允许」），`medium` 只在日志追加 `[poison_notice]`，`low`/超时/失败静默回退原确认。普通读写工作区文件不会调用观察员。
+- **蜜罐诱饵**：在用户数据区 `canary/` 与工作区隐藏目录 `.lh-canary/` 放置只含假凭据的文件（列表/搜索对 agent 隐藏）；待执行参数中出现诱饵路径或 token（含 base64/URL 编码形式）时直接升级为红色警告，无需模型。
+- 后端：`HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud`（默认 `auto`：专用端点 → 当前本地模型 → 仅当显式允许时云端）；`HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` 可配专用评审端点；`HARNESS_POISON_REVIEW_TIMEOUT` 默认 5 秒（1–30）；`HARNESS_POISON_ALLOW_CLOUD` 默认 `0`（云端只发截断摘录，不发文件正文）；`HARNESS_POISON_CANARY` 默认 `1`（跟随总开关）；设置页可「重新生成诱饵」。
+- 审计：`poison.review` / `poison.warn` / `poison.override` / `poison.canary_access` / `poison.canary_rotate` / `poison.error`（只记摘要与元数据，不记原文/token）。用户拒绝即取消；放行记 `poison.override`。切换/清空会话会清空来源登记；来源登记默认内存态，重启后重新累积。
+- 限制：观察员是概率判断，可能误报、漏报，也可能被同一段不可信内容影响；**只作警示建议，不能替代人工确认或执行沙箱**。蜜罐只覆盖读取并外发诱饵的链路；不要把它当成“没弹警告就安全”。
+
 ## 配置参考（媒体 / 语音 / 权限 / 任务）
 
 以下字段对应设置页；默认值以 `.env` 为准。

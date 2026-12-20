@@ -686,6 +686,8 @@ _DANGER_CMD_RE = re.compile(
 
 def _is_high_risk(kind: str, detail: str) -> bool:
     """执行确认的风险分级：只用于 UI 区分，不改变是否允许执行。"""
+    if kind == "poison":
+        return True
     if kind not in ("bash", "cmd", "python"):
         return False
     return bool(_DANGER_CMD_RE.search(str(detail or "")))
@@ -3439,6 +3441,71 @@ class HarnessGUI:
         fullB(tk.Label(lower_perm, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
                        fg=MUTED, font=(UI_FONT, 9), justify="left",
                        wraplength=900), pady="hint_y")
+        # 疑似被投毒警告（BETA，默认关）：独立观察员 + 蜜罐诱饵
+        poison_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(poison_row, rB[0])
+        rB[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_POISON_GUARD", config_store.DEFAULTS["HARNESS_POISON_GUARD"]))
+        self.setting_vars["HARNESS_POISON_GUARD"] = var
+        ttk.Checkbutton(poison_row, style="Settings.TCheckbutton", text=t("perm.poison_guard"),
+                        variable=var, onvalue="1", offvalue="0").pack(side="left")
+        poison_opts = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(poison_opts, rB[0])
+        rB[0] += 1
+        ttk.Label(poison_opts, text=t("field.poison_reviewer"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        rev_var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_POISON_REVIEWER", config_store.DEFAULTS["HARNESS_POISON_REVIEWER"]))
+        self.setting_vars["HARNESS_POISON_REVIEWER"] = rev_var
+        ttk.Combobox(poison_opts, textvariable=rev_var, width=10, state="readonly",
+                     values=("auto", "off", "local", "dedicated", "cloud"),
+                     style="Media.TCombobox").pack(side="left", padx=(6, 16))
+        ttk.Label(poison_opts, text=t("field.poison_timeout"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        tmo_var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_POISON_REVIEW_TIMEOUT", config_store.DEFAULTS["HARNESS_POISON_REVIEW_TIMEOUT"]))
+        self.setting_vars["HARNESS_POISON_REVIEW_TIMEOUT"] = tmo_var
+        ttk.Entry(poison_opts, textvariable=tmo_var, width=5,
+                  style="Settings.TEntry").pack(side="left", padx=(6, 0))
+        # 复选框各自占一行，避免中文/英文长标签在右侧被裁切
+        cloud_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(cloud_row, rB[0])
+        rB[0] += 1
+        pv = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_POISON_ALLOW_CLOUD", config_store.DEFAULTS["HARNESS_POISON_ALLOW_CLOUD"]))
+        self.setting_vars["HARNESS_POISON_ALLOW_CLOUD"] = pv
+        ttk.Checkbutton(cloud_row, style="Settings.TCheckbutton",
+                        text=t("perm.poison_allow_cloud"), variable=pv,
+                        onvalue="1", offvalue="0").pack(side="left")
+        canary_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(canary_row, rB[0])
+        rB[0] += 1
+        pv = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_POISON_CANARY", config_store.DEFAULTS["HARNESS_POISON_CANARY"]))
+        self.setting_vars["HARNESS_POISON_CANARY"] = pv
+        ttk.Checkbutton(canary_row, style="Settings.TCheckbutton",
+                        text=t("perm.poison_canary"), variable=pv,
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(canary_row, t("poison.rotate"), self._rotate_poison_canaries,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        poison_adv = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(poison_adv, rB[0])
+        rB[0] += 1
+        for key, label, width in (
+                ("HARNESS_POISON_REVIEW_BASE_URL", t("field.poison_base_url"), 22),
+                ("HARNESS_POISON_REVIEW_MODEL", t("field.poison_model"), 14),
+                ("HARNESS_POISON_REVIEW_API_KEY", t("field.poison_api_key"), 12)):
+            ttk.Label(poison_adv, text=label, style="Settings.Field.TLabel").pack(side="left")
+            pv = tk.StringVar(value=self.setting_vars.get(key, config_store.DEFAULTS[key]))
+            self.setting_vars[key] = pv
+            ent = ttk.Entry(poison_adv, textvariable=pv, width=width, style="Settings.TEntry")
+            ent.pack(side="left", padx=(6, 14))
+            ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+            self.setting_entries[key] = ent
+        fullB(tk.Label(lower_perm, text=t("perm.poison_guard_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left",
+                       wraplength=900), pady="hint_y")
         # 只读命令自动放行（默认关）：减少确认噪音，但仍限 workspace、拒绝元字符
         auto_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(auto_row, rB[0])
@@ -4394,11 +4461,16 @@ class HarnessGUI:
         self._exec_confirm_result = False
         # kind 决定文案：bash / python / memory / mcp / history（以前只有 bash/python，其余全被显示成 Python）
         label = t(f"confirm.kind.{kind}") if kind in (
-            "bash", "cmd", "python", "memory", "mcp", "history") else kind
+            "bash", "cmd", "python", "memory", "mcp", "dsh_plugin", "poison") else kind
         high = _is_high_risk(kind, detail)
-        preview = str(detail).replace("\n", " ")[:(300 if high else 180)]
+        if kind == "poison":
+            preview = str(detail).replace("\n", " ")[:420]
+        else:
+            preview = str(detail).replace("\n", " ")[:(300 if high else 180)]
         # history 用自己的句式（"执行 翻查…"读起来别扭）
-        if kind == "history":
+        if kind == "poison":
+            tpl = "confirm.poison_warning"
+        elif kind == "history":
             tpl = "confirm.history"
         elif high:
             tpl = "confirm.exec_danger"
@@ -6689,10 +6761,36 @@ class HarnessGUI:
             if raw not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
                 cb.set("1" if config_store.close_to_background(vals) else "0")
 
+    def _rotate_poison_canaries(self):
+        g = getattr(self.agent, "poison_guard", None)
+        if g is None:
+            self._toast(t("poison.rotate_fail"), error=True)
+            return
+        try:
+            ok = g.rotate_canary()
+        except Exception as e:
+            error_log.swallow("harness_gui._rotate_poison_canaries", e)
+            ok = False
+        if ok:
+            self._toast(t("poison.rotated"))
+        else:
+            self._toast(t("poison.rotate_fail"), error=True)
+
     def _save_settings(self):
         if self._busy_guard():
             return
-        new = {k: self.setting_vars[k].get().strip() for k in config_store.DEFAULTS}
+        try:
+            current_vals = config_store.read_values(self.env_path)
+        except Exception:
+            current_vals = {}
+        # 界面未注册的键（如 .env 手填的沙箱选项）保留当前值，不覆盖成默认
+        new = {}
+        for k in config_store.DEFAULTS:
+            var = self.setting_vars.get(k)
+            if var is not None:
+                new[k] = var.get().strip()
+            else:
+                new[k] = str(current_vals.get(k, config_store.DEFAULTS[k]))
         if not new["LOCAL_BASE_URL"] or not new["LOCAL_MODEL"]:
             self._toast(t("toast.config_empty"), error=True)
             return
@@ -6717,6 +6815,11 @@ class HarnessGUI:
             self.agent.apply_context_settings(new)
             # 记忆写入门槛（always=确认 / pending=进队列）热更新
             self.agent.apply_memory_settings(new)
+            # 疑似投毒警告：重新登记 MCP/DSH 工具描述（新开启时也能作为证据）
+            try:
+                self.agent.refresh_poison_sources()
+            except Exception as e2:
+                error_log.swallow("harness_gui._save_settings.poison_sources", e2)
         except Exception as e:
             self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"), error=True)
             return
