@@ -1416,15 +1416,19 @@ class WindowsRestrictedTokenRuntimeTests(Base):
             import winreg  # noqa: F401  (Windows-only guard)
         except ImportError:
             self.skipTest("Windows only")
-        ws_dir = self.ws / "workspace"
-        # 先给 Users 组一条可继承写 ACE，模拟普通用户原本可写的工作区；
-        # 授权函数不能把它弄丢，否则非管理员 LUA 令牌会写失败。
+        # 在父目录给 Users 组一条可继承写 ACE，让 workspace 只通过“继承 ACE”获得
+        # 普通用户写权限（模拟私有临时目录布局）；授权函数不能把继承 ACE 弄丢，
+        # 否则非管理员 LUA 令牌会写失败。
+        ws_base = self.ws / "acl_case"
+        ws_base.mkdir()
+        ws_dir = ws_base / "workspace"
+        ws_dir.mkdir()
         grant = subprocess.run(
-            ["icacls", str(ws_dir), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"],
+            ["icacls", str(ws_base), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"],
             capture_output=True, text=True, errors="replace", timeout=30)
         self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
         plan = self.sandbox.windows_launch_plan(
-            [sys.executable, "-c", "pass"], self.ws)
+            [sys.executable, "-c", "pass"], ws_base)
         sid = self.sandbox.windows_restricted_sid(plan["profile_name"])
         self.sandbox._apply_windows_token_grants(plan, sid)
         libs = sandbox_win._load()
