@@ -874,9 +874,10 @@ class StrictSandboxPlanTests(unittest.TestCase):
                 ws, extra_entries=[{"path": str(extra), "read_only": False}])
             self.assertIn('(deny file-read* file-write* (subpath "/"))', prof)
             self.assertIn('(allow file-read* (literal "/"))', prof)
-            ws_allow = f'(allow file-read* file-write* (subpath "{ws / "workspace"}"))'
-            ex_allow = f'(allow file-read* file-write* (subpath "{extra}"))'
-            audit_deny = f'(deny file-read* file-write* (subpath "{ws / "audit"}"))'
+            q = sandbox._sbpl_quote
+            ws_allow = f'(allow file-read* file-write* (subpath "{q(str(ws / "workspace"))}"))'
+            ex_allow = f'(allow file-read* file-write* (subpath "{q(str(extra))}"))'
+            audit_deny = f'(deny file-read* file-write* (subpath "{q(str(ws / "audit"))}"))'
             self.assertIn(ws_allow, prof)
             self.assertIn(ex_allow, prof)
             self.assertIn(audit_deny, prof)
@@ -885,8 +886,8 @@ class StrictSandboxPlanTests(unittest.TestCase):
             self.assertLess(prof.index('(allow default)'), prof.index('(deny file-read* file-write* (subpath "/"))'))
             ro = sandbox.sbpl_profile_strict(
                 ws, extra_entries=[{"path": str(extra), "read_only": True}])
-            self.assertIn(f'(allow file-read* (subpath "{extra}"))', ro)
-            self.assertNotIn(f'(allow file-read* file-write* (subpath "{extra}"))', ro)
+            self.assertIn(f'(allow file-read* (subpath "{q(str(extra))}"))', ro)
+            self.assertNotIn(f'(allow file-read* file-write* (subpath "{q(str(extra))}"))', ro)
         finally:
             shutil.rmtree(extra, ignore_errors=True)
 
@@ -932,8 +933,11 @@ class StrictSandboxPlanTests(unittest.TestCase):
         (ws / "audit").mkdir()
         st = sandbox.SandboxStatus("strict", "strict", "seatbelt", "test")
         ov = sandbox.sandbox_env_overrides(st)
-        self.assertEqual(ov.get("TMPDIR"), str(self.ud.resolve() / "sandbox_tmp"))
-        self.assertEqual(ov.get("TEMP"), ov.get("TMPDIR"))
+        if os.name == "nt":
+            self.assertEqual(ov, {})
+        else:
+            self.assertEqual(ov.get("TMPDIR"), str(self.ud.resolve() / "sandbox_tmp"))
+            self.assertEqual(ov.get("TEMP"), ov.get("TMPDIR"))
         self.assertEqual(sandbox.exec_cwd(ws, st, "/home"), str(ws / "workspace"))
         self.assertEqual(sandbox.sandbox_env_overrides(
             sandbox.SandboxStatus("narrow", "narrow", "seatbelt", "t")), {})
@@ -1228,9 +1232,9 @@ class StrictSandboxTests(Base):
             aud = rb.invoke({"command": f"cat {ws}/audit/secret.txt"})
             self.assertFalse(aud.get("ok"), aud)
             self.assertNotIn("TOPSECRET_AUDIT", aud.get("output", ""))
-            # 家目录不可列举
-            home_ls = rb.invoke({"command": "ls .."})
-            self.assertFalse(home_ls.get("ok"), home_ls)
+            # 未授权目录不可列举
+            out_ls = rb.invoke({"command": f"ls {self.outside}"})
+            self.assertFalse(out_ls.get("ok"), out_ls)
             # Python 正常 + 工作区外/audit 读取被拒 + tempfile 用专用目录
             py = rp.invoke({"code": "print('PY_STRICT_OK')"})
             self.assertTrue(py.get("ok"), py)
