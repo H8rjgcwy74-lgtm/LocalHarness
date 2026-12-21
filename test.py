@@ -1516,6 +1516,16 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertEqual(secret_file.read_text(encoding="utf-8"), "WS_OK")
         self.assertFalse((blocked / "w.txt").exists())
 
+    def test_status_probe_falls_back_to_restricted(self):
+        """AppContainer 授权失败时，_win_probe 必须走受限令牌自检并选中 restricted。"""
+        with mock.patch.object(self.sandbox, "_apply_windows_acl",
+                               side_effect=RuntimeError("appcontainer forced fail")):
+            self.sandbox.clear_cache()
+            st = self.sandbox.status(self.ws, self._vals)
+        self.assertEqual(st.provider, "restricted", st.detail)
+        self.assertEqual(st.effective, "restricted")
+        self.assertIn("appcontainer forced fail", st.detail)
+
     def test_restricted_extra_folders_keep_readonly_boundary(self):
         """受限令牌降级下额外授权目录：可写项可读写，只读项只读不可写。"""
         extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_rstr_extra_"))
