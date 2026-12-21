@@ -1426,7 +1426,14 @@ def wrap_exec_argv(ws: Path, argv: list[str], values: dict | None = None):
             "ok": False, "blocked": True,
             "error": f"exec sandbox unavailable: {st.detail}",
         }
-    return sandbox.wrap_argv(argv, ws, st), st, None
+    try:
+        wrapped = sandbox.wrap_argv(argv, ws, st)
+    except sandbox.SandboxConfigError as e:
+        return list(argv), st, {
+            "ok": False, "blocked": True,
+            "error": f"exec sandbox config error: {e}",
+        }
+    return wrapped, st, None
 
 
 def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
@@ -3081,6 +3088,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
             wrapped, st, _serr = wrap_exec_argv(ws, base, vals)
             if _serr:
                 return _serr
+            env.update(sandbox.sandbox_env_overrides(st))
             if auto_argv is None and not _ask_confirm(kind, command):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
@@ -3148,6 +3156,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 ws, [sys.executable, "-c", code], vals)
             if _serr:
                 return _serr
+            env.update(sandbox.sandbox_env_overrides(st))
             if not _ask_confirm("python", code):
                 return {"ok": False, "cancelled": True, "error": "user declined or no confirmation"}
             tmo = _env_seconds("HARNESS_JOB_TIMEOUT", 600)
@@ -5139,6 +5148,7 @@ class Agent:
                 reason = "error"
                 err = _serr["error"]
             else:
+                env.update(sandbox.sandbox_env_overrides(st))
                 run_cwd = sandbox.exec_cwd(self.ws, st, str(Path.home()))
                 cmd_argv, _cleanup = sandbox.materialize_launch(wrapped, self.ws, st)
                 try:

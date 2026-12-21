@@ -1951,8 +1951,46 @@ class HarnessGUI:
                   radius=8, padx=12, pady=5).pack(side="right", padx=(0, 8))
         render()
 
+    def _sandbox_status_display(self, values=None):
+        vals = values if values is not None else config_store.read_values(self.env_path)
+        st = sandbox.status(self.ws, vals)
+        if st.effective == "off":
+            if st.requested == "off":
+                return t("sandbox.mode.off"), MUTED
+            return t("sandbox.mode.none", detail=st.detail or "-"), WARN_FG
+        if st.effective == "strict" and st.provider in ("seatbelt", "bwrap"):
+            return t("sandbox.mode.strict." + str(st.provider)), MUTED
+        return t("sandbox.mode." + str(st.provider), detail=st.detail or ""), MUTED
+
+    def _refresh_sandbox_status(self):
+        lbl = getattr(self, "_sandbox_status_lbl", None)
+        if lbl is None:
+            return
+        try:
+            mode, fg = self._sandbox_status_display()
+            lbl.configure(text=t("perm.sandbox_status", mode=mode), fg=fg)
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_sandbox_status", e)
+
+    def _update_sandbox_rows(self):
+        """Unix：strict 显示“允许访问文件夹”、隐藏“禁止访问文件夹”；narrow/off 相反。"""
+        if os.name == "nt":
+            return
+        mode_var = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
+        strict = str(mode_var.get()).strip().lower() == "strict" if mode_var is not None else False
+        for w in getattr(self, "_deny_dir_widgets", []) or []:
+            try:
+                w.grid_remove() if strict else w.grid()
+            except Exception as e:
+                error_log.swallow("harness_gui._update_sandbox_rows", e)
+        for w in getattr(self, "_extra_dir_widgets", []) or []:
+            try:
+                w.grid() if strict else w.grid_remove()
+            except Exception as e:
+                error_log.swallow("harness_gui._update_sandbox_rows", e)
+
     def _open_sandbox_extra_dirs(self):
-        """管理 Windows 沙箱额外授权文件夹：路径 + 是否只读。"""
+        """管理沙箱额外授权文件夹（允许访问）：路径 + 是否只读。"""
         var = self.setting_vars.get("HARNESS_SANDBOX_EXTRA_DIRS")
         if var is None:
             var = tk.StringVar(value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
@@ -1969,6 +2007,15 @@ class HarnessGUI:
                  font=(UI_FONT, 9), justify="left", wraplength=720).pack(anchor="w")
         tk.Label(top, text=t("sandbox_extra.warn"), bg=BG, fg=WARN_FG,
                  font=(UI_FONT, 9), justify="left", wraplength=720).pack(anchor="w", pady=(4, 0))
+        if os.name != "nt":
+            try:
+                n_deny = len(config_store.deny_dirs())
+            except Exception:
+                n_deny = 0
+            if n_deny > 0:
+                tk.Label(top, text=t("sandbox_extra.deny_note", n=n_deny), bg=BG,
+                         fg=WARN_FG, font=(UI_FONT, 9), justify="left",
+                         wraplength=720).pack(anchor="w", pady=(4, 0))
         body = tk.Frame(win, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=6)
         rows = tk.Frame(body, bg=BG)
@@ -2005,8 +2052,7 @@ class HarnessGUI:
                 return
             cand = list(entries) + [{"path": path, "read_only": False}]
             try:
-                errs = list(sandbox.windows_launch_plan(
-                    [], self.ws, extra_entries=cand).get("extra_errors") or [])
+                errs = list(sandbox.extra_dirs_errors(self.ws, cand, self.env_path) or [])
             except Exception as e:
                 errs = [f"{type(e).__name__}: {e}"]
             if errs:
@@ -2017,8 +2063,7 @@ class HarnessGUI:
 
         def save_close():
             try:
-                errs = list(sandbox.windows_launch_plan(
-                    [], self.ws, extra_entries=entries).get("extra_errors") or [])
+                errs = list(sandbox.extra_dirs_errors(self.ws, entries, self.env_path) or [])
             except Exception as e:
                 errs = [f"{type(e).__name__}: {e}"]
             if errs:
@@ -3632,22 +3677,33 @@ class HarnessGUI:
         fullB(tk.Label(lower_perm, text=t("perm.auto_readonly_hint"), bg=CARD,
                        fg=MUTED, font=(UI_FONT, 9), justify="left",
                        wraplength=900), pady="hint_y")
-        # 当前实际生效的执行沙箱（写入执行审计的同一模式；Windows 显示 AppContainer/受限令牌）
+        # 当前实际生效的执行沙箱 + Unix 模式选择
+        self._deny_dir_widgets = []
+        self._extra_dir_widgets = []
+        if os.name != "nt":
+            mode_var = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
+            if mode_var is None:
+                mode_var = tk.StringVar(value=config_store.DEFAULTS["HARNESS_EXEC_SANDBOX"])
+                self.setting_vars["HARNESS_EXEC_SANDBOX"] = mode_var
+            mode_row = tk.Frame(lower_perm, bg=CARD)
+            _grid_reg(mode_row, rB[0])
+            rB[0] += 1
+            ttk.Label(mode_row, text=t("perm.sandbox_mode"),
+                      style="Settings.Field.TLabel").pack(side="left")
+            for _val, _key in (("narrow", "sandbox.opt.narrow"),
+                               ("strict", "sandbox.opt.strict"),
+                               ("off", "sandbox.opt.off")):
+                tk.Radiobutton(mode_row, text=t(_key), variable=mode_var, value=_val,
+                               command=self._update_sandbox_rows, bg=CARD, fg=TEXT,
+                               selectcolor=CARD, activebackground=CARD,
+                               activeforeground=TEXT, highlightthickness=0, bd=0,
+                               font=(UI_FONT, 10)).pack(side="left", padx=(12, 0))
         try:
-            _st = sandbox.status(self.ws, config_store.read_values())
-            if _st.effective == "off":
-                if _st.requested == "off":
-                    _mode = t("sandbox.mode.off")
-                    _sfg = MUTED
-                else:
-                    _mode = t("sandbox.mode.none", detail=_st.detail or "-")
-                    _sfg = WARN_FG
-            else:
-                _mode = t("sandbox.mode." + str(_st.provider), detail=_st.detail or "")
-                _sfg = MUTED
-            fullB(tk.Label(lower_perm, text=t("perm.sandbox_status", mode=_mode),
-                           bg=CARD, fg=_sfg, font=(UI_FONT, 9), justify="left",
-                           wraplength=900), pady="hint_y")
+            _mode, _sfg = self._sandbox_status_display()
+            self._sandbox_status_lbl = tk.Label(
+                lower_perm, text=t("perm.sandbox_status", mode=_mode),
+                bg=CARD, fg=_sfg, font=(UI_FONT, 9), justify="left", wraplength=900)
+            fullB(self._sandbox_status_lbl, pady="hint_y")
             fullB(tk.Label(lower_perm, text=t("perm.sandbox_hint"), bg=CARD, fg=MUTED,
                            font=(UI_FONT, 9), justify="left", wraplength=900),
                   pady="hint_y")
@@ -3673,6 +3729,9 @@ class HarnessGUI:
         if "HARNESS_DENY_DIRS" not in self.setting_vars:
             self.setting_vars["HARNESS_DENY_DIRS"] = tk.StringVar(
                 value=config_store.DEFAULTS["HARNESS_DENY_DIRS"])
+        if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
+            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
+                value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
         deny_row = tk.Frame(lower_perm, bg=CARD)
         _grid_reg(deny_row, rB[0])
         rB[0] += 1
@@ -3680,23 +3739,22 @@ class HarnessGUI:
                   style="Settings.Field.TLabel").pack(side="left")
         self._btn(deny_row, t("deny.manage"), self._open_deny_dirs, parent_bg=CARD,
                   radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        fullB(tk.Label(lower_perm, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
-                       font=(UI_FONT, 9), wraplength=900, justify="left"),
-              pady="hint_y")
-        if os.name == "nt":
-            if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
-                self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
-                    value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
-            extra_row = tk.Frame(lower_perm, bg=CARD)
-            _grid_reg(extra_row, rB[0])
-            rB[0] += 1
-            ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
-                      style="Settings.Field.TLabel").pack(side="left")
-            self._btn(extra_row, t("deny.manage"), self._open_sandbox_extra_dirs,
-                      parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-            fullB(tk.Label(lower_perm, text=t("perm.sandbox_extra_dirs_hint"), bg=CARD, fg=MUTED,
-                           font=(UI_FONT, 9), wraplength=900, justify="left"),
-                  pady="hint_y")
+        deny_hint = tk.Label(lower_perm, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
+                             font=(UI_FONT, 9), wraplength=900, justify="left")
+        fullB(deny_hint, pady="hint_y")
+        self._deny_dir_widgets = [deny_row, deny_hint]
+        extra_row = tk.Frame(lower_perm, bg=CARD)
+        _grid_reg(extra_row, rB[0])
+        rB[0] += 1
+        ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        self._btn(extra_row, t("deny.manage"), self._open_sandbox_extra_dirs,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        extra_hint = tk.Label(lower_perm, text=t("perm.sandbox_extra_dirs_hint"), bg=CARD,
+                              fg=MUTED, font=(UI_FONT, 9), wraplength=900, justify="left")
+        fullB(extra_hint, pady="hint_y")
+        self._extra_dir_widgets = [extra_row, extra_hint]
+        self._update_sandbox_rows()
         fullB(tk.Label(lower_perm, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="warn_y")
@@ -7154,6 +7212,14 @@ class HarnessGUI:
             raw = str(vals.get("CLOSE_TO_BACKGROUND", "")).strip().lower()
             if raw not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
                 cb.set("1" if config_store.close_to_background(vals) else "0")
+        sbx = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
+        if sbx is not None and str(sbx.get()).strip().lower() not in ("off", "narrow", "strict"):
+            sbx.set("narrow")
+        try:
+            self._update_sandbox_rows()
+            self._refresh_sandbox_status()
+        except Exception as e:
+            error_log.swallow("harness_gui._load_settings", e)
 
     def _rotate_poison_canaries(self):
         g = getattr(self.agent, "poison_guard", None)
@@ -7220,6 +7286,11 @@ class HarnessGUI:
         self._update_model_status()
         self._update_ctx_status()
         self._render_audit()
+        try:
+            self._refresh_sandbox_status()
+            self._update_sandbox_rows()
+        except Exception as e:
+            error_log.swallow("harness_gui._save_settings.sandbox_status", e)
         self._toast(t("toast.config_ok", p=path))
 
     # ---------------- MCP 管理（默认关） ----------------

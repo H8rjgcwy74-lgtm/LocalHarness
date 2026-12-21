@@ -38,13 +38,17 @@ import config_store
 import error_log
 import audit_integrity
 
-REQUESTED_MODES = ("off", "narrow")
+REQUESTED_MODES = ("off", "narrow", "strict")
+
+
+class SandboxConfigError(RuntimeError):
+    """沙箱配置无法安全生效（如额外授权目录与受保护路径重叠）：fail-closed。"""
 
 
 @dataclass
 class SandboxStatus:
     requested: str              # 配置值
-    effective: str              # off | narrow | appcontainer | restricted
+    effective: str              # off | narrow | strict | appcontainer | restricted
     provider: str               # seatbelt | bwrap | appcontainer | restricted | none
     detail: str = ""
     bwrap_path: str | None = None
@@ -299,8 +303,8 @@ def _windows_status(ws: Path, requested: str) -> SandboxStatus:
 
 
 def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
-    """执行类子进程的工作目录：AppContainer 用 workspace（容器只能访问授权目录）。"""
-    if st.provider == "appcontainer":
+    """执行类子进程的工作目录：strict / AppContainer 用 workspace（其余目录默认不可访问）。"""
+    if st.provider == "appcontainer" or st.effective == "strict":
         w = _real(ws) / "workspace"
         try:
             w.mkdir(parents=True, exist_ok=True)
@@ -309,6 +313,166 @@ def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
         if w.is_dir():
             return str(w)
     return str(fallback)
+
+
+def _runtime_roots() -> list[Path]:
+    """需要只读+执行权限的运行时目录（Python 解释器/标准库/venv/冻结 _MEIPASS）。"""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add(cand) -> None:
+        if not cand:
+            return
+        rp = _real(cand)
+        k = str(rp)
+        if k in seen:
+            return
+        seen.add(k)
+        if rp.is_dir():
+            roots.append(rp)
+
+    for cand in (getattr(sys, "base_prefix", ""), getattr(sys, "prefix", ""),
+                 os.path.dirname(sys.executable or "")):
+        add(cand)
+    try:
+        exe_real = Path(sys.executable).resolve() if sys.executable else None
+        if exe_real is not None:
+            add(exe_real.parent)
+    except OSError as e:
+        error_log.swallow("sandbox._runtime_roots", e)
+    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
+        add(sys._MEIPASS)
+    return roots
+
+
+def _strict_temp_dir(create: bool = True) -> Path:
+    p = _real(app_paths.user_dir()) / "sandbox_tmp"
+    if create:
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            error_log.swallow("sandbox._strict_temp_dir", e)
+    return p
+
+
+def _plan_extra_grants(ws_r: Path, entries: list[dict] | None, paths: dict,
+                       deny_paths: set[str], skip_roots: list[Path]) -> tuple[list[dict], list[str]]:
+    """校验 HARNESS_SANDBOX_EXTRA_DIRS 并生成额外授权项（Windows/Unix strict 共用）。"""
+    extra_errors: list[str] = []
+    grants: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    guard_paths: list[Path] = []
+    for gp in list(paths["read_deny"]) + list(paths["write_deny"]):
+        gpr = _real(gp)
+        if str(gpr) in deny_paths:
+            continue
+        if gpr not in guard_paths:
+            guard_paths.append(gpr)
+    prog_roots = [r for r in _program_roots() if r.exists()]
+    skip = [_real(s) for s in skip_roots if s]
+    try:
+        if entries is None:
+            entries = config_store.sandbox_extra_dirs()
+    except Exception as e:
+        entries = []
+        extra_errors.append(f"invalid HARNESS_SANDBOX_EXTRA_DIRS: {e}")
+    for ent in entries or []:
+        if isinstance(ent, str):
+            ent = {"path": ent, "read_only": False}
+        if not isinstance(ent, dict):
+            continue
+        raw_path = str(ent.get("path") or "")
+        if not raw_path:
+            continue
+        p = _real(raw_path)
+        if any(p == sr or _under(p, sr) for sr in skip):
+            continue  # 已由 workspace / 专用临时目录授权覆盖
+        if not p.is_dir():
+            extra_errors.append(f"folder not found: {raw_path}")
+            continue
+        if any(p == Path(dp) or _under(p, Path(dp)) for dp in deny_paths):
+            extra_errors.append(f"refusing to grant blocked folder: {p}")
+            continue
+        clash = None
+        for gp in guard_paths:
+            if _under(gp, p) or _under(p, gp):
+                clash = gp
+                break
+        if clash is not None:
+            extra_errors.append(
+                f"refusing to grant {p}: overlaps protected path {clash}")
+            continue
+        if any(_under(p, root) or _under(root, p) for root in prog_roots):
+            extra_errors.append(f"refusing to grant program source folder: {p}")
+            continue
+        read_only = bool(ent.get("read_only", False))
+        rights = "RX" if read_only else "M"
+        why = "extra_ro" if read_only else "extra"
+        k = (str(p), rights)
+        if k in seen:
+            continue
+        seen.add(k)
+        grants.append({"path": str(p), "rights": rights, "why": why})
+    return grants, extra_errors
+
+
+def extra_dirs_errors(ws: Path, entries: list[dict] | None = None,
+                      env_path: str | Path | None = None) -> list[str]:
+    """供设置页即时校验额外授权目录；返回错误列表（空表示可用）。"""
+    ws_r = _real(ws)
+    workspace = ws_r / "workspace"
+    temp = _strict_temp_dir(create=False)
+    paths = protected_paths(ws_r, env_path)
+    try:
+        deny_entries = config_store.deny_dirs()
+    except Exception as e:
+        deny_entries = []
+        error_log.swallow("sandbox.extra_dirs_errors", e)
+    deny_paths = {str(_real(Path(e["path"]).expanduser())) for e in deny_entries}
+    _, errors = _plan_extra_grants(ws_r, entries, paths, deny_paths, [workspace, temp])
+    return errors
+
+
+def strict_sandbox_plan(ws: Path, env_path: str | Path | None = None,
+                        extra_entries: list[dict] | None = None) -> dict:
+    """Unix strict 模式（仅工作区 + 专用临时目录 + 额外授权文件夹）的纯逻辑计划。"""
+    ws_r = _real(ws)
+    workspace = ws_r / "workspace"
+    temp = _strict_temp_dir()
+    paths = protected_paths(ws_r, env_path)
+    try:
+        deny_entries = config_store.deny_dirs()
+    except Exception as e:
+        deny_entries = []
+        error_log.swallow("sandbox.strict_sandbox_plan", e)
+    deny_paths = {str(_real(Path(e["path"]).expanduser())) for e in deny_entries}
+    extra_grants, errors = _plan_extra_grants(
+        ws_r, extra_entries, paths, deny_paths, [workspace, temp])
+    grants = [
+        {"path": str(workspace), "rights": "M", "why": "workspace"},
+        {"path": str(temp), "rights": "M", "why": "temp"},
+    ] + extra_grants
+    deny_list: list[str] = []
+    for p in list(paths["read_deny"]) + list(paths["write_deny"]):
+        rp = str(_real(p))
+        if rp not in deny_list:
+            deny_list.append(rp)
+    return {
+        "workspace": str(workspace),
+        "temp": str(temp),
+        "grants": grants,
+        "deny_paths": deny_list,
+        "runtime_roots": [str(r) for r in _runtime_roots()],
+        "errors": errors,
+    }
+
+
+def sandbox_env_overrides(st: SandboxStatus) -> dict[str, str]:
+    """strict 模式子进程环境覆盖：Unix 下把临时目录指向专用 sandbox_tmp。"""
+    if st.effective == "strict" and os.name != "nt":
+        t = str(_strict_temp_dir())
+        return {"TMPDIR": t, "TMP": t, "TEMP": t}
+    return {}
 
 
 def windows_launch_plan(argv: list[str], ws: Path,
@@ -353,61 +517,13 @@ def windows_launch_plan(argv: list[str], ws: Path,
         deny_entries = []
         error_log.swallow("sandbox.windows_launch_plan", e)
     deny_paths = {str(_real(Path(e["path"]).expanduser())) for e in deny_entries}
-    # 受保护路径（不含用户禁止文件夹：后者由下面的撤销 allow ACE 机制处理，可被额外授权包住）
-    guard_paths = []
-    for gp in list(paths["read_deny"]) + list(paths["write_deny"]):
-        gpr = _real(gp)
-        if str(gpr) in deny_paths:
-            continue
-        if gpr not in guard_paths:
-            guard_paths.append(gpr)
-    prog_roots = [r for r in _program_roots() if r.exists()]
-    try:
-        if extra_entries is None:
-            extra_entries = config_store.sandbox_extra_dirs()
-    except Exception as e:
-        extra_entries = []
-        extra_errors.append(f"invalid HARNESS_SANDBOX_EXTRA_DIRS: {e}")
-    for ent in extra_entries or []:
-        if not isinstance(ent, dict):
-            continue
-        raw_path = str(ent.get("path") or "")
-        if not raw_path:
-            continue
-        p = _real(raw_path)
-        if p == workspace or p == temp or _under(p, workspace) or _under(p, temp):
-            continue  # 已由 workspace / 专用临时目录授权覆盖
-        if not p.is_dir():
-            extra_errors.append(f"folder not found: {raw_path}")
-            continue
-        if any(p == Path(dp) or _under(p, Path(dp)) for dp in deny_paths):
-            extra_errors.append(f"refusing to grant blocked folder: {p}")
-            continue
-        clash = None
-        for gp in guard_paths:
-            if _under(gp, p) or _under(p, gp):
-                clash = gp
-                break
-        if clash is not None:
-            extra_errors.append(
-                f"refusing to grant {p}: overlaps protected path {clash}")
-            continue
-        if any(_under(p, root) or _under(root, p) for root in prog_roots):
-            extra_errors.append(f"refusing to grant program source folder: {p}")
-            continue
-        read_only = bool(ent.get("read_only", False))
-        add_grant(p, "RX" if read_only else "M", "extra_ro" if read_only else "extra")
+    extra_grants, extra_errors = _plan_extra_grants(
+        ws_r, extra_entries, paths, deny_paths, [workspace, temp])
+    for eg in extra_grants:
+        add_grant(Path(eg["path"]), eg["rights"], eg["why"])
 
-    runtime_roots: list[Path] = []
-    for cand in (getattr(sys, "base_prefix", ""), getattr(sys, "prefix", ""),
-                 os.path.dirname(sys.executable or "")):
-        if cand:
-            runtime_roots.append(_real(cand))
-    if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None):
-        runtime_roots.append(_real(sys._MEIPASS))
-    for r in runtime_roots:
-        if r.is_dir():
-            add_grant(r, "RX", "runtime")
+    for r in _runtime_roots():
+        add_grant(r, "RX", "runtime")
 
     grant_roots = [Path(g["path"]) for g in grants]
     denies: list[dict] = []
@@ -603,7 +719,8 @@ def status(ws: Path, values: dict | None = None) -> SandboxStatus:
     if sys.platform == "darwin":
         exe = "/usr/bin/sandbox-exec"
         if os.path.isfile(exe) and os.access(exe, os.X_OK):
-            return SandboxStatus(requested, "narrow", "seatbelt", "macOS seatbelt")
+            detail = "macOS seatbelt" + (" (strict allowlist)" if requested == "strict" else "")
+            return SandboxStatus(requested, requested, "seatbelt", detail)
         return SandboxStatus(requested, "off", "none", "sandbox-exec not found")
 
     if sys.platform.startswith("linux"):
@@ -611,7 +728,8 @@ def status(ws: Path, values: dict | None = None) -> SandboxStatus:
         path = override or shutil.which("bwrap") or ""
         if path and os.path.isfile(path) and os.access(path, os.X_OK):
             if _bwrap_works(path):
-                return SandboxStatus(requested, "narrow", "bwrap", "bubblewrap", path)
+                detail = "bubblewrap" + (" (strict allowlist)" if requested == "strict" else "")
+                return SandboxStatus(requested, requested, "bwrap", detail, path)
             return SandboxStatus(requested, "off", "none",
                                  "bubblewrap present but unusable (unprivileged userns?)")
         return SandboxStatus(requested, "off", "none",
@@ -654,6 +772,58 @@ def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
         lines.append(f'(deny file-write* (subpath "{q}"))')
     # 注：macOS 没有 /proc，environ 遮蔽只在 Linux bwrap 分支实现（见 _bwrap_argv）；
     # seatbelt 不写无效的 /proc 规则，避免造成“已遮蔽”的假象。
+    return "\n".join(lines) + "\n"
+
+
+def _mac_strict_ro_roots() -> list[str]:
+    """strict 模式下只读放行的系统路径（核心工具/动态库/系统配置）。"""
+    cands = ["/System", "/usr", "/bin", "/sbin", "/private/etc", "/etc",
+             "/private/var/db/dyld", "/Library", "/Applications",
+             "/opt/homebrew", "/usr/local"]
+    out: list[str] = []
+    for p in cands:
+        try:
+            if os.path.exists(p) and p not in out:
+                out.append(p)
+        except OSError as e:
+            error_log.swallow("sandbox._mac_strict_ro_roots", e)
+    return out
+
+
+def sbpl_profile_strict(ws: Path, env_path: str | Path | None = None,
+                        extra_entries: list[dict] | None = None) -> str:
+    """strict 模式 seatbelt profile：默认拒绝所有文件读写，仅放行工作区/临时目录/运行时/额外授权。"""
+    plan = strict_sandbox_plan(ws, env_path, extra_entries)
+    if plan["errors"]:
+        raise SandboxConfigError("; ".join(plan["errors"]))
+    q = _sbpl_quote
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        f'(deny file-read* file-write* (subpath "{q("/")}"))',
+        # 根目录本身需要可读（否则 dyld/路径解析会直接 abort）
+        f'(allow file-read* (literal "/"))',
+        # 只放行元数据（stat 等）以兼容路径解析；内容读取仍被拒绝
+        f'(allow file-read-metadata (subpath "{q("/")}"))',
+    ]
+    for r in _mac_strict_ro_roots():
+        lines.append(f'(allow file-read* (subpath "{q(r)}"))')
+    for d in ("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty"):
+        try:
+            if os.path.exists(d):
+                lines.append(f'(allow file-read* file-write* (literal "{q(d)}"))')
+        except OSError as e:
+            error_log.swallow("sandbox.sbpl_profile_strict", e)
+    for r in plan["runtime_roots"]:
+        lines.append(f'(allow file-read* (subpath "{q(r)}"))')
+    for g in plan["grants"]:
+        if g["rights"] == "M":
+            lines.append(f'(allow file-read* file-write* (subpath "{q(g["path"])}"))')
+        else:
+            lines.append(f'(allow file-read* (subpath "{q(g["path"])}"))')
+    # 受保护路径/递归禁止文件夹放在最后 → 覆盖上面的 allow
+    for p in plan["deny_paths"]:
+        lines.append(f'(deny file-read* file-write* (subpath "{q(p)}"))')
     return "\n".join(lines) + "\n"
 
 
@@ -725,10 +895,50 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
     return args
 
 
+def _bwrap_strict_argv(argv: list[str], ws: Path, st: SandboxStatus,
+                       env_path: str | Path | None = None,
+                       extra_entries: list[dict] | None = None) -> list[str]:
+    """strict 模式 bwrap：空根 + 只读系统目录 + 工作区/临时目录/额外授权 + /tmp tmpfs。"""
+    assert st.bwrap_path
+    plan = strict_sandbox_plan(ws, env_path, extra_entries)
+    if plan["errors"]:
+        raise SandboxConfigError("; ".join(plan["errors"]))
+    args = [st.bwrap_path]
+    for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc"):
+        try:
+            if os.path.islink(d):
+                target = os.readlink(d)
+                args += ["--symlink", target, d]
+            elif os.path.isdir(d):
+                args += ["--ro-bind", d, d]
+        except OSError as e:
+            error_log.swallow("sandbox._bwrap_strict_argv", e)
+    args += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for r in plan["runtime_roots"]:
+        args += ["--ro-bind", r, r]
+    for g in plan["grants"]:
+        flag = "--bind" if g["rights"] == "M" else "--ro-bind"
+        args += [flag, g["path"], g["path"]]
+    grant_roots = [Path(g["path"]) for g in plan["grants"]]
+    for p in plan["deny_paths"]:
+        pp = Path(p)
+        if not any(_under(pp, root) for root in grant_roots):
+            continue
+        if not pp.exists():
+            continue
+        if pp.is_dir():
+            args += ["--tmpfs", str(pp)]
+        else:
+            args += ["--ro-bind", "/dev/null", str(pp)]
+    args += ["--"] + list(argv)
+    return args
+
+
 def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
               env_path: str | Path | None = None) -> list[str]:
     """按 status.effective 包装 argv；不可用/关闭时原样返回。
 
+    严格模式（strict，Unix）：按 allowlist 构造 seatbelt/bwrap 参数；
     Windows 的 AppContainer / 受限令牌无法靠 argv 包装，由 materialize_launch
     交给 sandbox_win.py 启动器，这里原样返回。
     """
@@ -736,9 +946,14 @@ def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
     if st.effective == "off" or not argv:
         return argv
     if st.provider == "seatbelt":
-        profile = sbpl_profile(ws, env_path)
+        if st.effective == "strict":
+            profile = sbpl_profile_strict(ws, env_path)
+        else:
+            profile = sbpl_profile(ws, env_path)
         return ["/usr/bin/sandbox-exec", "-p", profile] + argv
     if st.provider == "bwrap":
+        if st.effective == "strict":
+            return _bwrap_strict_argv(argv, ws, st, env_path)
         return _bwrap_argv(argv, ws, st, env_path)
     if st.provider in ("appcontainer", "restricted"):
         return argv

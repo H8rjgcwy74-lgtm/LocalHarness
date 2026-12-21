@@ -786,6 +786,177 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(merged, {"A": "1", "TEMP": "T", "TMP": "T2"})
 
 
+class StrictSandboxPlanTests(unittest.TestCase):
+    """Unix strict（仅工作区 + 许可文件夹）allowlist 计划/配置（纯逻辑，全平台可跑）。"""
+
+    def setUp(self):
+        import app_paths
+        import config_store
+        import sandbox
+        self.app_paths = app_paths
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self.ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_strictplan_"))
+        self.ud = pathlib.Path(tempfile.mkdtemp(prefix="lh_strictplan_ud_"))
+        self._old_ud = app_paths.user_dir
+        self._old_deny = config_store.deny_dirs
+        app_paths.user_dir = lambda: self.ud
+        self.deny: list[dict] = []
+        config_store.deny_dirs = lambda *a, **k: list(self.deny)
+
+    def tearDown(self):
+        self.app_paths.user_dir = self._old_ud
+        self.config_store.deny_dirs = self._old_deny
+        shutil.rmtree(self.ws, ignore_errors=True)
+        shutil.rmtree(self.ud, ignore_errors=True)
+
+    def test_strict_plan_grants_validate_and_denies(self):
+        import sandbox
+        ws = self.ws.resolve()
+        ud = self.ud.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        (ud / ".env").write_text("SECRET=1", encoding="utf-8")
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_sx_extra_")).resolve()
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_sx_ro_")).resolve()
+        blocked = ws / "workspace" / "blocked"
+        blocked.mkdir()
+        self.deny = [{"path": str(blocked), "recursive": True}]
+        try:
+            blocked_extra = extra / "secret"
+            blocked_extra.mkdir()
+            self.deny.append({"path": str(blocked_extra), "recursive": True})
+            plan = sandbox.strict_sandbox_plan(
+                ws, extra_entries=[
+                    {"path": str(extra), "read_only": False},
+                    {"path": str(ro), "read_only": True}])
+            self.assertEqual(plan["errors"], [])
+            grants = {(g["why"], g["path"]): g["rights"] for g in plan["grants"]}
+            self.assertEqual(grants.get(("workspace", str(ws / "workspace"))), "M")
+            self.assertEqual(grants.get(("temp", plan["temp"])), "M")
+            self.assertEqual(grants.get(("extra", str(extra))), "M")
+            self.assertEqual(grants.get(("extra_ro", str(ro))), "RX")
+            self.assertIn(str(ws / "audit"), plan["deny_paths"])
+            self.assertIn(str(ud / ".env"), plan["deny_paths"])
+            self.assertIn(str(blocked), plan["deny_paths"])
+            self.assertTrue(plan["runtime_roots"])
+
+            prog_root = sandbox._program_roots()[0]
+            bad = sandbox.strict_sandbox_plan(
+                ws, extra_entries=[
+                    {"path": str(ud)},
+                    {"path": str(ws / "audit")},
+                    {"path": str(extra / "missing")},
+                    {"path": str(blocked_extra)},
+                    {"path": str(prog_root)},
+                    {"path": str(ws / "workspace")},
+                ])
+            errs = "\n".join(bad["errors"])
+            self.assertIn("protected path", errs)
+            self.assertIn("folder not found", errs)
+            self.assertIn("blocked folder", errs)
+            self.assertIn("program source", errs)
+            self.assertEqual(
+                [g for g in bad["grants"] if g["why"] in ("extra", "extra_ro")], [])
+        finally:
+            self.deny = []
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
+
+    def test_strict_sbpl_profile_allowlist_and_ordering(self):
+        import sandbox
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_sx_sbpl_")).resolve()
+        try:
+            prof = sandbox.sbpl_profile_strict(
+                ws, extra_entries=[{"path": str(extra), "read_only": False}])
+            self.assertIn('(deny file-read* file-write* (subpath "/"))', prof)
+            self.assertIn('(allow file-read* (literal "/"))', prof)
+            ws_allow = f'(allow file-read* file-write* (subpath "{ws / "workspace"}"))'
+            ex_allow = f'(allow file-read* file-write* (subpath "{extra}"))'
+            audit_deny = f'(deny file-read* file-write* (subpath "{ws / "audit"}"))'
+            self.assertIn(ws_allow, prof)
+            self.assertIn(ex_allow, prof)
+            self.assertIn(audit_deny, prof)
+            # 受保护路径的 deny 必须在 workspace allow 之后（覆盖 allow）
+            self.assertLess(prof.index(ws_allow), prof.index(audit_deny))
+            self.assertLess(prof.index('(allow default)'), prof.index('(deny file-read* file-write* (subpath "/"))'))
+            ro = sandbox.sbpl_profile_strict(
+                ws, extra_entries=[{"path": str(extra), "read_only": True}])
+            self.assertIn(f'(allow file-read* (subpath "{extra}"))', ro)
+            self.assertNotIn(f'(allow file-read* file-write* (subpath "{extra}"))', ro)
+        finally:
+            shutil.rmtree(extra, ignore_errors=True)
+
+    def test_strict_bwrap_argv_layout_and_errors(self):
+        import sandbox
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir()
+        blocked = ws / "workspace" / "blocked"
+        blocked.mkdir()
+        self.deny = [{"path": str(blocked), "recursive": True}]
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_sx_bwrap_")).resolve()
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_sx_bwrap_ro_")).resolve()
+        try:
+            st = sandbox.SandboxStatus("strict", "strict", "bwrap", "test", "/bin/true")
+            argv = sandbox._bwrap_strict_argv(
+                ["/bin/echo", "x"], ws, st,
+                extra_entries=[{"path": str(extra), "read_only": False},
+                               {"path": str(ro), "read_only": True}])
+            joined = " ".join(argv)
+            self.assertEqual(argv[0], "/bin/true")
+            self.assertNotIn("--dev-bind", argv)
+            self.assertIn("--proc /proc", joined)
+            self.assertIn("--dev /dev", joined)
+            self.assertIn("--tmpfs /tmp", joined)
+            self.assertIn(f"--bind {ws / 'workspace'} {ws / 'workspace'}", joined)
+            self.assertIn(f"--bind {extra} {extra}", joined)
+            self.assertIn(f"--ro-bind {ro} {ro}", joined)
+            self.assertIn(f"--tmpfs {blocked}", joined)
+            self.assertEqual(argv[-2:], ["/bin/echo", "x"])
+            with self.assertRaises(sandbox.SandboxConfigError):
+                sandbox._bwrap_strict_argv(
+                    ["true"], ws, st,
+                    extra_entries=[{"path": str(ws / "audit")}])
+        finally:
+            self.deny = []
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
+
+    def test_strict_env_overrides_and_config_error(self):
+        import sandbox
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        st = sandbox.SandboxStatus("strict", "strict", "seatbelt", "test")
+        ov = sandbox.sandbox_env_overrides(st)
+        self.assertEqual(ov.get("TMPDIR"), str(self.ud.resolve() / "sandbox_tmp"))
+        self.assertEqual(ov.get("TEMP"), ov.get("TMPDIR"))
+        self.assertEqual(sandbox.exec_cwd(ws, st, "/home"), str(ws / "workspace"))
+        self.assertEqual(sandbox.sandbox_env_overrides(
+            sandbox.SandboxStatus("narrow", "narrow", "seatbelt", "t")), {})
+        # 配置冲突在 wrap_exec_argv 阶段 fail-closed（不进入确认/执行）
+        vals = dict(self.config_store.DEFAULTS)
+        vals.update({"HARNESS_EXEC_SANDBOX": "strict",
+                     "HARNESS_SANDBOX_FALLBACK": "confirm",
+                     "HARNESS_SANDBOX_EXTRA_DIRS": json.dumps([{"path": str(ws)}])})
+        old_read = self.config_store.read_values
+        self.config_store.read_values = lambda *a, **k: dict(vals)
+        old_status = sandbox.status
+        sandbox.status = lambda ws_, vals_=None: sandbox.SandboxStatus(
+            "strict", "strict", "seatbelt", "test")
+        try:
+            _argv, _st, err = hc.wrap_exec_argv(ws, ["/bin/echo", "x"], vals)
+            self.assertIsNotNone(err)
+            self.assertTrue(err.get("blocked"))
+            self.assertIn("sandbox config error", err.get("error", ""))
+        finally:
+            sandbox.status = old_status
+            self.config_store.read_values = old_read
+
+
 @unittest.skipUnless(os.name == "nt", "Windows sandbox only")
 class WindowsSandboxTests(Base):
     """Windows 内核级执行沙箱（AppContainer + icacls 授权 + 受限令牌降级）。
@@ -987,6 +1158,131 @@ class WindowsSandboxTests(Base):
         out2 = ag._run_exec(code, "win-bg-2", None,
                             {"language": "python", "timeout": 20})
         self.assertNotIn("TOPSECRET_AUDIT", out2)
+
+
+@unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
+class StrictSandboxTests(Base):
+    """Unix strict 模式：仅工作区 + 专用临时目录 + 额外授权文件夹（macOS seatbelt / Linux bwrap）。"""
+
+    def setUp(self):
+        super().setUp()
+        import config_store
+        import sandbox
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self._vals = dict(config_store.DEFAULTS)
+        self._vals.update({
+            "HARNESS_EXEC_SANDBOX": "strict",
+            "HARNESS_SANDBOX_FALLBACK": "confirm",
+            "HARNESS_EXEC_ENV_CLEAN": "1",
+            "HARNESS_EXEC_ENV_ALLOW": "",
+            "HARNESS_SANDBOX_BWRAP": "",
+            "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
+        })
+        self._old_read = config_store.read_values
+        config_store.read_values = lambda *a, **k: dict(self._vals)
+        (self.ws / "workspace").mkdir(exist_ok=True)
+        (self.ws / "audit").mkdir(exist_ok=True)
+        (self.ws / "workspace" / "ok.txt").write_text("OK_WS", encoding="utf-8")
+        (self.ws / "audit" / "secret.txt").write_text("TOPSECRET_AUDIT", encoding="utf-8")
+        self.outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_strict_out_"))
+        (self.outside / "o.txt").write_text("OUTSIDE_SECRET", encoding="utf-8")
+
+    def tearDown(self):
+        self.config_store.read_values = self._old_read
+        shutil.rmtree(self.outside, ignore_errors=True)
+        super().tearDown()
+
+    def _tools(self):
+        return {getattr(t, "name", ""): t for t in hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+            confirm_fn=lambda kind, detail: True)}
+
+    def test_strict_mode_allows_workspace_denies_outside_protected(self):
+        st = self.sandbox.status(self.ws, self._vals)
+        if st.effective == "off":
+            self.skipTest(f"sandbox unavailable: {st.detail}")
+        self.assertEqual(st.effective, "strict", st.detail)
+        self.assertIn(st.provider, ("seatbelt", "bwrap"))
+        tools = self._tools()
+        rb = tools["run_bash"]
+        rp = tools["run_python"]
+        ws = self.ws.resolve()
+        bad = pathlib.Path(tempfile.mkdtemp(prefix="lh_strict_bad_"))
+        (bad / "x").write_text("x", encoding="utf-8")
+        try:
+            ok = rb.invoke({"command": f"cat {ws}/workspace/ok.txt"})
+            self.assertTrue(ok.get("ok"), ok)
+            self.assertIn("OK_WS", ok.get("output", ""))
+            wr = rb.invoke({"command": f"echo WROTE > {ws}/workspace/w.txt"})
+            self.assertTrue(wr.get("ok"), wr)
+            self.assertIn("WROTE", (ws / "workspace" / "w.txt").read_text(encoding="utf-8"))
+            # 工作区外（即使不是禁区）在 strict 下默认拒绝
+            out = rb.invoke({"command": f"cat {self.outside}/o.txt"})
+            self.assertFalse(out.get("ok"), out)
+            self.assertNotIn("OUTSIDE_SECRET", out.get("output", ""))
+            outw = rb.invoke({"command": f"echo NO > {self.outside}/w.txt"})
+            self.assertFalse(outw.get("ok"), outw)
+            self.assertFalse((self.outside / "w.txt").exists())
+            # audit 禁区
+            aud = rb.invoke({"command": f"cat {ws}/audit/secret.txt"})
+            self.assertFalse(aud.get("ok"), aud)
+            self.assertNotIn("TOPSECRET_AUDIT", aud.get("output", ""))
+            # 家目录不可列举
+            home_ls = rb.invoke({"command": "ls .."})
+            self.assertFalse(home_ls.get("ok"), home_ls)
+            # Python 正常 + 工作区外/audit 读取被拒 + tempfile 用专用目录
+            py = rp.invoke({"code": "print('PY_STRICT_OK')"})
+            self.assertTrue(py.get("ok"), py)
+            self.assertIn("PY_STRICT_OK", py.get("output", ""))
+            pbad = rp.invoke({"code": "print(open(r'" + str(self.outside / "o.txt") + "').read())"})
+            self.assertFalse(pbad.get("ok"), pbad)
+            self.assertNotIn("OUTSIDE_SECRET", pbad.get("output", ""))
+            paud = rp.invoke({"code": "print(open(r'" + str(ws / "audit" / "secret.txt") + "').read())"})
+            self.assertFalse(paud.get("ok"), paud)
+            self.assertNotIn("TOPSECRET_AUDIT", paud.get("output", ""))
+            ptemp = rp.invoke({"code": "import tempfile; p=tempfile.NamedTemporaryFile(delete=False); p.write(b'T'); p.close(); print(p.name)"})
+            self.assertTrue(ptemp.get("ok"), ptemp)
+            self.assertIn("sandbox_tmp", ptemp.get("output", ""))
+        finally:
+            shutil.rmtree(bad, ignore_errors=True)
+
+    def test_strict_extra_dirs_rw_ro_and_fail_closed(self):
+        st = self.sandbox.status(self.ws, self._vals)
+        if st.effective == "off":
+            self.skipTest(f"sandbox unavailable: {st.detail}")
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_strict_extra_"))
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_strict_ro_"))
+        (extra / "e.txt").write_text("EXTRA_OK", encoding="utf-8")
+        (ro / "r.txt").write_text("RO_OK", encoding="utf-8")
+        try:
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps([
+                {"path": str(extra), "read_only": False},
+                {"path": str(ro), "read_only": True}])
+            tools = self._tools()
+            rb = tools["run_bash"]
+            rd = rb.invoke({"command": f"cat {extra}/e.txt"})
+            self.assertTrue(rd.get("ok"), rd)
+            self.assertIn("EXTRA_OK", rd.get("output", ""))
+            wr = rb.invoke({"command": f"echo HI > {extra}/w.txt"})
+            self.assertTrue(wr.get("ok"), wr)
+            self.assertTrue((extra / "w.txt").exists())
+            ror = rb.invoke({"command": f"cat {ro}/r.txt"})
+            self.assertTrue(ror.get("ok"), ror)
+            self.assertIn("RO_OK", ror.get("output", ""))
+            row = rb.invoke({"command": f"echo NO > {ro}/w.txt"})
+            self.assertFalse(row.get("ok"), row)
+            self.assertFalse((ro / "w.txt").exists())
+            # 额外目录包含受保护路径：配置错误 fail-closed
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps(
+                [{"path": str(self.ws.resolve())}])
+            bad = rb.invoke({"command": "echo SHOULD_NOT_RUN"})
+            self.assertFalse(bad.get("ok"), bad)
+            self.assertTrue(bad.get("blocked"), bad)
+            self.assertIn("sandbox config error", str(bad.get("error", "")))
+        finally:
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
 
 
 class I18nTests(unittest.TestCase):
@@ -4849,6 +5145,50 @@ class GuiSmokeTests(unittest.TestCase):
             except Exception as e:
                 error_log.swallow("test.GuiSmokeTests.test_windowed_chat_and_toggle_geometry", e)
 
+
+
+    def test_sandbox_mode_rows_switch(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        if os.name == "nt":
+            self.skipTest("Unix strict mode selector only")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_sbx_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        try:
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            mv = gui.setting_vars.get("HARNESS_EXEC_SANDBOX")
+            self.assertIsNotNone(mv)
+            deny_w = gui._deny_dir_widgets[0]
+            extra_w = gui._extra_dir_widgets[0]
+            mv.set("narrow")
+            gui._update_sandbox_rows()
+            root.update()
+            self.assertTrue(deny_w.winfo_ismapped())
+            self.assertFalse(extra_w.winfo_ismapped())
+            mv.set("strict")
+            gui._update_sandbox_rows()
+            root.update()
+            self.assertFalse(deny_w.winfo_ismapped())
+            self.assertTrue(extra_w.winfo_ismapped())
+            mv.set("off")
+            gui._update_sandbox_rows()
+            root.update()
+            self.assertTrue(deny_w.winfo_ismapped())
+            self.assertFalse(extra_w.winfo_ismapped())
+        finally:
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_sandbox_mode_rows_switch", e)
 
 
 class AlarmTests(Base):

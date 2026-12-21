@@ -80,8 +80,9 @@ DEFAULTS = {
     # Windows AppContainer 额外授权文件夹：JSON 列表
     # [{"path": "D:\\work", "read_only": false}]
     "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
-    # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径
-    # （macOS seatbelt / Linux bwrap / Windows AppContainer，不可用时 Windows 降级受限令牌+低完整性）
+    # 执行沙箱：off = 关闭；narrow = 默认放行、只拒绝读/写关键路径；
+    # strict = 仅允许工作区、专用临时目录与额外授权文件夹（macOS seatbelt / Linux bwrap 可选；
+    # Windows AppContainer 始终为允许列表模式，narrow/strict 等效）
     # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
     "HARNESS_EXEC_SANDBOX": "narrow",
     "HARNESS_SANDBOX_FALLBACK": "confirm",
