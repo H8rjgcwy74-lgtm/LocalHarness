@@ -660,6 +660,77 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(plan["extra_env"]["TMP"], str(ud / "sandbox_tmp"))
         self.assertEqual(plan["config"]["argv"], ["cmd.exe", "/c", "echo", "hi"])
 
+    def test_sandbox_extra_dirs_config_parsing(self):
+        import config_store
+        vals = {"HARNESS_SANDBOX_EXTRA_DIRS": json.dumps([
+            "/a", {"path": "/b", "read_only": True}, {"path": "/a"},
+            {"path": ""}, 5])}
+        got = config_store.sandbox_extra_dirs(vals)
+        self.assertEqual([(e["path"], e["read_only"]) for e in got],
+                         [("/a", False), ("/b", True)])
+        self.assertEqual(
+            config_store.sandbox_extra_dirs({"HARNESS_SANDBOX_EXTRA_DIRS": "not json"}),
+            [])
+        j = config_store.sandbox_extra_dirs_json(got)
+        self.assertEqual(
+            config_store.sandbox_extra_dirs({"HARNESS_SANDBOX_EXTRA_DIRS": j}), got)
+
+    def test_extra_dirs_are_granted_and_protected_ones_rejected(self):
+        import sandbox
+        ws = self.ws.resolve()
+        ud = self.ud.resolve()
+        (ws / "workspace").mkdir(exist_ok=True)
+        (ws / "audit").mkdir(exist_ok=True)
+        (ud / ".env").write_text("SECRET=1", encoding="utf-8")
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_extra_")).resolve()
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_extra_ro_")).resolve()
+        try:
+            plan = sandbox.windows_launch_plan(
+                ["x"], ws, extra_entries=[
+                    {"path": str(extra), "read_only": False},
+                    {"path": str(ro), "read_only": True}])
+            self.assertEqual(plan["extra_errors"], [])
+            rights = {(g["why"], g["path"]): g["rights"] for g in plan["grants"]}
+            self.assertEqual(rights.get(("extra", str(extra))), "M")
+            self.assertEqual(rights.get(("extra_ro", str(ro))), "RX")
+            self.assertIn(str(extra), plan["low_integrity"])
+            self.assertNotIn(str(ro), plan["low_integrity"])
+
+            blocked = extra / "secret"
+            blocked.mkdir()
+            self.deny = [{"path": str(blocked), "recursive": True}]
+            plan2 = sandbox.windows_launch_plan(
+                ["x"], ws, extra_entries=[{"path": str(extra), "read_only": False}])
+            self.assertEqual(plan2["extra_errors"], [])
+            self.assertTrue(any(d["path"] == str(blocked) for d in plan2["denies"]))
+
+            prog_root = sandbox._program_roots()[0]
+            bad = sandbox.windows_launch_plan(
+                ["x"], ws, extra_entries=[
+                    {"path": str(ud)},                 # contains .env
+                    {"path": str(ws / "audit")},       # protected dir itself
+                    {"path": str(extra / "missing")},  # does not exist
+                    {"path": str(blocked)},            # blocked folder
+                    {"path": str(prog_root)},          # program source
+                    {"path": str(ws / "workspace")},   # already granted, ignored
+                ])
+            errs = "\n".join(bad["extra_errors"])
+            self.assertIn("protected path", errs)
+            self.assertIn("folder not found", errs)
+            self.assertIn("blocked folder", errs)
+            self.assertIn("program source", errs)
+            self.assertEqual(
+                [g for g in bad["grants"] if g["why"] in ("extra", "extra_ro")], [])
+            # 字符串形式也可解析（read_only 默认 False）
+            plan3 = sandbox.windows_launch_plan(
+                ["x"], ws, extra_entries=[{"path": str(ro)}])
+            rights3 = {(g["why"], g["path"]): g["rights"] for g in plan3["grants"]}
+            self.assertEqual(rights3.get(("extra", str(ro))), "M")
+        finally:
+            self.deny = []
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
+
     def test_wrap_passthrough_and_exec_cwd_for_windows_providers(self):
         import sandbox
         ws = self.ws.resolve()
@@ -855,6 +926,39 @@ class WindowsSandboxTests(Base):
         ok = py.invoke({"code": "print('STILL_OK')"})
         self.assertTrue(ok.get("ok"), ok)
         self.assertIn("STILL_OK", ok.get("output", ""))
+
+    def test_extra_folders_are_granted_and_read_only_respected(self):
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_extra_"))
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_extra_ro_"))
+        try:
+            (ro / "r.txt").write_text("RO_DATA", encoding="utf-8")
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps([
+                {"path": str(extra), "read_only": False},
+                {"path": str(ro), "read_only": True}])
+            self.sandbox.clear_cache()
+            py = self._tools()["run_python"]
+            ef = extra / "out.txt"
+            wr = py.invoke({"code": "open(r'" + str(ef) + "', 'w').write('EXTRA_OK')"})
+            self.assertTrue(wr.get("ok"), wr)
+            self.assertEqual(ef.read_text(encoding="utf-8"), "EXTRA_OK")
+            rd = py.invoke(
+                {"code": "print(open(r'" + str(ro / "r.txt") + "').read())"})
+            self.assertTrue(rd.get("ok"), rd)
+            self.assertIn("RO_DATA", rd.get("output", ""))
+            bad = py.invoke(
+                {"code": "open(r'" + str(ro / "w.txt") + "', 'w').write('x')"})
+            self.assertFalse(bad.get("ok"), bad)
+            self.assertFalse((ro / "w.txt").exists())
+            # 试图授权包含 .env 的上级目录：执行直接报错（fail-closed）
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps(
+                [{"path": str(self._ud), "read_only": False}])
+            self.sandbox.clear_cache()
+            bad2 = py.invoke({"code": "print('X')"})
+            self.assertFalse(bad2.get("ok"), bad2)
+            self.assertIn("extra folders", str(bad2.get("error", "")))
+        finally:
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
 
     def test_timeout_kills_sandboxed_process(self):
         old_tmo = os.environ.get("HARNESS_JOB_TIMEOUT")

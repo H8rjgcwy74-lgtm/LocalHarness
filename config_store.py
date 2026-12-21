@@ -77,6 +77,9 @@ DEFAULTS = {
     # 用户自定义的“禁止 agent 访问”文件夹：JSON 列表
     # [{"path": "/abs/path", "recursive": true}]
     "HARNESS_DENY_DIRS": "[]",
+    # Windows AppContainer 额外授权文件夹：JSON 列表
+    # [{"path": "D:\\work", "read_only": false}]
+    "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
     # 执行沙箱：off = 关闭；narrow = 只拒绝读/写关键路径
     # （macOS seatbelt / Linux bwrap / Windows AppContainer，不可用时 Windows 降级受限令牌+低完整性）
     # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
@@ -184,6 +187,52 @@ def deny_dirs(values: dict[str, str] | None = None) -> list[dict]:
 
 def deny_dirs_json(entries: list[dict]) -> str:
     return json.dumps(entries, ensure_ascii=False)
+
+
+def sandbox_extra_dirs(values: dict[str, str] | None = None) -> list[dict]:
+    """解析 Windows 沙箱额外授权文件夹（HARNESS_SANDBOX_EXTRA_DIRS）。
+
+    支持字符串路径或 {"path": ..., "read_only": bool}；默认可读写。
+    非 Windows 平台该配置被解析但不生效（macOS/Linux 沙箱本身已是路径黑名单）。
+    """
+    vals = values if values is not None else read_values()
+    raw = str(vals.get("HARNESS_SANDBOX_EXTRA_DIRS", "[]") or "[]").strip()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in data:
+        if isinstance(item, str):
+            path, read_only = item, False
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            read_only = bool(item.get("read_only", False))
+        else:
+            continue
+        if not path:
+            continue
+        path = os.path.expanduser(path)
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append({"path": path, "read_only": read_only})
+    return out
+
+
+def sandbox_extra_dirs_json(entries: list[dict]) -> str:
+    out = []
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        p = str(e.get("path") or "").strip()
+        if not p:
+            continue
+        out.append({"path": p, "read_only": bool(e.get("read_only", False))})
+    return json.dumps(out, ensure_ascii=False)
 
 
 def close_to_background(values: dict[str, str], platform: str | None = None) -> bool:

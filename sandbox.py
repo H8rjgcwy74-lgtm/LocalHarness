@@ -312,15 +312,19 @@ def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
 
 
 def windows_launch_plan(argv: list[str], ws: Path,
-                        env_path: str | Path | None = None) -> dict:
+                        env_path: str | Path | None = None,
+                        extra_entries: list[dict] | None = None) -> dict:
     """生成 Windows 沙箱启动计划（纯函数，不触碰系统；供测试与 materialize_launch 使用）。
 
     授权口径：
       * workspace 与专用临时目录：Modify（可读写执行）；
       * Python 运行时目录（sys.prefix / base_prefix / 解释器目录 / _MEIPASS）：Read+Execute；
+      * 用户在 HARNESS_SANDBOX_EXTRA_DIRS 中显式添加的额外文件夹：Modify（read_only 时 Read+Execute）；
+        不能包含受保护路径（.env / audit / sessions / logs / 会话库 / 审计状态目录 / memory /
+        skills / references）或程序源码目录，否则额外授权校验报错（fail-closed）；
       * .env / mcp.json / audit / sessions / logs / 会话库：**不授予**任何权限
         （AppContainer 默认拒绝）；若受保护路径或用户禁止文件夹落在授权目录内部，
-        追加显式 deny 规则。
+        追加撤销 allow ACE 的规则（Windows 不认 AppContainer SID 的显式 deny ACE）。
     """
     ws_r = _real(ws)
     ud = _real(app_paths.user_dir())
@@ -341,6 +345,59 @@ def windows_launch_plan(argv: list[str], ws: Path,
 
     add_grant(workspace, "M", "workspace")
     add_grant(temp, "M", "temp")
+
+    extra_errors: list[str] = []
+    try:
+        deny_entries = config_store.deny_dirs()
+    except Exception as e:
+        deny_entries = []
+        error_log.swallow("sandbox.windows_launch_plan", e)
+    deny_paths = {str(_real(Path(e["path"]).expanduser())) for e in deny_entries}
+    # 受保护路径（不含用户禁止文件夹：后者由下面的撤销 allow ACE 机制处理，可被额外授权包住）
+    guard_paths = []
+    for gp in list(paths["read_deny"]) + list(paths["write_deny"]):
+        gpr = _real(gp)
+        if str(gpr) in deny_paths:
+            continue
+        if gpr not in guard_paths:
+            guard_paths.append(gpr)
+    prog_roots = [r for r in _program_roots() if r.exists()]
+    try:
+        if extra_entries is None:
+            extra_entries = config_store.sandbox_extra_dirs()
+    except Exception as e:
+        extra_entries = []
+        extra_errors.append(f"invalid HARNESS_SANDBOX_EXTRA_DIRS: {e}")
+    for ent in extra_entries or []:
+        if not isinstance(ent, dict):
+            continue
+        raw_path = str(ent.get("path") or "")
+        if not raw_path:
+            continue
+        p = _real(raw_path)
+        if p == workspace or p == temp or _under(p, workspace) or _under(p, temp):
+            continue  # 已由 workspace / 专用临时目录授权覆盖
+        if not p.is_dir():
+            extra_errors.append(f"folder not found: {raw_path}")
+            continue
+        if any(p == Path(dp) or _under(p, Path(dp)) for dp in deny_paths):
+            extra_errors.append(f"refusing to grant blocked folder: {p}")
+            continue
+        clash = None
+        for gp in guard_paths:
+            if _under(gp, p) or _under(p, gp):
+                clash = gp
+                break
+        if clash is not None:
+            extra_errors.append(
+                f"refusing to grant {p}: overlaps protected path {clash}")
+            continue
+        if any(_under(p, root) or _under(root, p) for root in prog_roots):
+            extra_errors.append(f"refusing to grant program source folder: {p}")
+            continue
+        read_only = bool(ent.get("read_only", False))
+        add_grant(p, "RX" if read_only else "M", "extra_ro" if read_only else "extra")
+
     runtime_roots: list[Path] = []
     for cand in (getattr(sys, "base_prefix", ""), getattr(sys, "prefix", ""),
                  os.path.dirname(sys.executable or "")):
@@ -372,7 +429,7 @@ def windows_launch_plan(argv: list[str], ws: Path,
     for p in paths["read_deny"]:
         add_deny(p, True)
     try:
-        for entry in config_store.deny_dirs():
+        for entry in deny_entries:
             p = Path(entry["path"]).expanduser()
             add_deny(p, bool(entry.get("recursive", True)))
     except Exception as e:
@@ -381,11 +438,17 @@ def windows_launch_plan(argv: list[str], ws: Path,
     argv_s = [str(a) for a in argv]
     cwd = str(workspace)
     extra_env = {"TEMP": str(temp), "TMP": str(temp)}
+    low_integrity = [str(workspace), str(temp)]
+    for g in grants:
+        if g.get("why") == "extra" and g.get("rights") == "M":
+            if g["path"] not in low_integrity:
+                low_integrity.append(g["path"])
     return {
         "profile_name": windows_profile_name(ws_r),
         "grants": grants,
         "denies": denies,
-        "low_integrity": [str(workspace), str(temp)],
+        "low_integrity": low_integrity,
+        "extra_errors": extra_errors,
         "cwd": cwd,
         "temp": str(temp),
         "extra_env": extra_env,
@@ -496,6 +559,9 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     if os.name != "nt" or st.provider not in ("appcontainer", "restricted"):
         return list(argv), None
     plan = windows_launch_plan(argv, ws, env_path)
+    if plan.get("extra_errors"):
+        raise RuntimeError("Windows sandbox extra folders: "
+                           + "; ".join(plan["extra_errors"]))
     temp = Path(plan["temp"])
     temp.mkdir(parents=True, exist_ok=True)
     Path(plan["cwd"]).mkdir(parents=True, exist_ok=True)

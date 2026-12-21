@@ -1951,6 +1951,93 @@ class HarnessGUI:
                   radius=8, padx=12, pady=5).pack(side="right", padx=(0, 8))
         render()
 
+    def _open_sandbox_extra_dirs(self):
+        """管理 Windows 沙箱额外授权文件夹：路径 + 是否只读。"""
+        var = self.setting_vars.get("HARNESS_SANDBOX_EXTRA_DIRS")
+        if var is None:
+            var = tk.StringVar(value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
+            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = var
+        entries = config_store.sandbox_extra_dirs(
+            {"HARNESS_SANDBOX_EXTRA_DIRS": var.get()})
+        win = tk.Toplevel(self.root)
+        win.title(t("sandbox_extra.title"))
+        win.geometry("760x460")
+        win.transient(self.root)
+        top = tk.Frame(win, bg=BG)
+        top.pack(fill="x", padx=16, pady=(12, 4))
+        tk.Label(top, text=t("perm.sandbox_extra_dirs_hint"), bg=BG, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", wraplength=720).pack(anchor="w")
+        tk.Label(top, text=t("sandbox_extra.warn"), bg=BG, fg=WARN_FG,
+                 font=(UI_FONT, 9), justify="left", wraplength=720).pack(anchor="w", pady=(4, 0))
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=6)
+        rows = tk.Frame(body, bg=BG)
+        rows.pack(fill="both", expand=True)
+
+        def render():
+            for w in list(rows.winfo_children()):
+                w.destroy()
+            if not entries:
+                tk.Label(rows, text=t("sandbox_extra.empty"), bg=BG, fg=MUTED,
+                         font=(UI_FONT, 10)).pack(anchor="w", pady=8)
+                return
+            for idx, ent in enumerate(entries):
+                row = tk.Frame(rows, bg=CARD)
+                row.pack(fill="x", pady=3)
+                tk.Label(row, text=ent["path"], bg=CARD, fg=TEXT,
+                         font=(UI_FONT, 10), anchor="w", justify="left",
+                         wraplength=470).pack(side="left", padx=8, pady=6)
+                rv = tk.BooleanVar(value=bool(ent.get("read_only", False)))
+                def _toggle(i=idx, v=rv):
+                    entries[i]["read_only"] = bool(v.get())
+                ttk.Checkbutton(row, text=t("sandbox_extra.read_only"), variable=rv,
+                                command=_toggle,
+                                style="Settings.TCheckbutton").pack(side="left", padx=6)
+                def _remove(i=idx):
+                    entries.pop(i)
+                    render()
+                self._btn(row, t("sandbox_extra.remove"), _remove, parent_bg=CARD,
+                          radius=8, padx=9, pady=3).pack(side="right", padx=8)
+
+        def add_dir():
+            path = filedialog.askdirectory(parent=win)
+            if not path:
+                return
+            cand = list(entries) + [{"path": path, "read_only": False}]
+            try:
+                errs = list(sandbox.windows_launch_plan(
+                    [], self.ws, extra_entries=cand).get("extra_errors") or [])
+            except Exception as e:
+                errs = [f"{type(e).__name__}: {e}"]
+            if errs:
+                self._toast(t("sandbox_extra.invalid", e=errs[0][:160]), error=True)
+                return
+            entries.append({"path": path, "read_only": False})
+            render()
+
+        def save_close():
+            try:
+                errs = list(sandbox.windows_launch_plan(
+                    [], self.ws, extra_entries=entries).get("extra_errors") or [])
+            except Exception as e:
+                errs = [f"{type(e).__name__}: {e}"]
+            if errs:
+                self._toast(t("sandbox_extra.invalid", e=errs[0][:160]), error=True)
+                return
+            var.set(config_store.sandbox_extra_dirs_json(entries))
+            self._toast(t("sandbox_extra.updated"))
+            win.destroy()
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=(0, 12))
+        self._btn(bar, t("sandbox_extra.add"), add_dir, parent_bg=BG, radius=8,
+                  padx=12, pady=5).pack(side="left")
+        self._btn(bar, t("save.apply"), save_close, kind="accent", parent_bg=BG,
+                  radius=8, padx=12, pady=5).pack(side="right")
+        self._btn(bar, t("cancel"), win.destroy, parent_bg=BG,
+                  radius=8, padx=12, pady=5).pack(side="right", padx=(0, 8))
+        render()
+
     def _open_memory(self):
         """长期记忆面板：多文件 / 条目增删改 / pending 批量批准 / Markdown 原文编辑。"""
         store = self.agent.memory
@@ -3596,6 +3683,20 @@ class HarnessGUI:
         fullB(tk.Label(lower_perm, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
+        if os.name == "nt":
+            if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
+                self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
+                    value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
+            extra_row = tk.Frame(lower_perm, bg=CARD)
+            _grid_reg(extra_row, rB[0])
+            rB[0] += 1
+            ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
+                      style="Settings.Field.TLabel").pack(side="left")
+            self._btn(extra_row, t("deny.manage"), self._open_sandbox_extra_dirs,
+                      parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+            fullB(tk.Label(lower_perm, text=t("perm.sandbox_extra_dirs_hint"), bg=CARD, fg=MUTED,
+                           font=(UI_FONT, 9), wraplength=900, justify="left"),
+                  pady="hint_y")
         fullB(tk.Label(lower_perm, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="warn_y")
