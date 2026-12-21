@@ -10,9 +10,12 @@ L1（按平台）：
     allow-list，做不了“只拒子路径”），没有 bwrap 时不启用，由调用方回退确认流。
   * Windows：默认用 AppContainer（内核级低权限容器，默认拒绝，只给 workspace、
     专用临时目录和 Python 运行时授权；icacls 授权见 _apply_windows_acl）；
-    AppContainer 不可用时降级为写受限令牌（WRITE_RESTRICTED + 限制 SID，只对已用
-    icacls 授予该 SID 的 workspace/临时目录/可写额外目录放行写入；不隔离读，
-    README 写明边界）。实际启动由 sandbox_win.py 完成。
+    AppContainer 不可用时降级为受限令牌（DISABLE_MAX_PRIVILEGE | SANDBOX_INERT
+    + 限制 SID 列表）：读写都要同时通过当前用户与限制 SID 检查，只对 workspace、
+    专用临时目录、额外授权目录和 Python 运行时授予合成限制 SID；系统目录仅靠
+    ALL APPLICATION / ALL RESTRICTED APPLICATION PACKAGES 只读放行；`.env`、
+    审计目录、程序源码和用户禁止文件夹不授予任何限制 SID（位于授权目录内部时
+    还会移除继承/显式 ACE 并保护 DACL）。实际启动由 sandbox_win.py 完成。
 
 设计约束：
   * 只作用于执行类子进程（run_bash / run_cmd / run_python / spawn_job），
@@ -252,11 +255,11 @@ def windows_profile_name(ws: Path) -> str:
 
 
 def windows_restricted_sid(profile_name: str) -> str:
-    """派生写受限令牌使用的稳定限制 SID（合成 SID，不对应任何真实账户）。
+    """派生受限令牌降级模式使用的稳定限制 SID（合成 SID，不对应任何真实账户）。
 
     格式类似本地账户 SID（S-1-5-21-...）但不映射到账户；同一 workspace/用户数据
-    目录得到同一 SID。只通过 Win32 ACL API 把 workspace/临时目录/可写额外目录
-    授予它（icacls 不认未知 SID），不会扩大其它用户的权限。
+    目录得到同一 SID。只通过 Win32 ACL API 把 workspace/临时目录/额外授权目录/
+    运行时授予它（icacls 不认未知 SID），不会扩大其它用户的权限。
     """
     digest = hashlib.sha256(("restricted-write|" + profile_name).encode("utf-8")).digest()
     parts = [str(int.from_bytes(digest[i:i + 4], "little")) for i in range(0, 16, 4)]
@@ -265,6 +268,9 @@ def windows_restricted_sid(profile_name: str) -> str:
 
 def _win_probe(ws: Path) -> tuple[str, str, str]:
     """实际拉起 sandbox_win.py 自检：先试 AppContainer，失败再试受限令牌。
+
+    受限令牌自检前同样先套用授权计划（与 materialize_launch 相同的 token ACL），
+    否则全量受限令牌（读写都受限）在未授权的 workspace 里启动 cmd 会被误判失败。
 
     AppContainer 自检必须和真实执行一样先套用授权计划（workspace / 临时目录 /
     运行时只读 + 保护路径拒绝）并在 workspace 里启动命令；否则在没有 icacls
@@ -303,14 +309,19 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
     except Exception as e:
         app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
     try:
+        try:
+            _apply_windows_token_grants(plan, rsid)
+        except Exception as e:
+            return ("off", "none",
+                    f"{app_err}; restricted grants failed: {type(e).__name__}: {str(e)[:160]}")
         r = subprocess.run(
             [exe, str(script), "--probe", "restricted", "--sid", rsid,
              "--workspace", probe_cwd if os.path.isdir(probe_cwd) else str(ws_r)],
             capture_output=True, timeout=25, env=env)
         if r.returncode == 0:
             return ("restricted", "restricted",
-                    "Windows write-restricted token (partial: blocks writes outside "
-                    "workspace/temp/extra folders, does not isolate reads); " + app_err)
+                    "Windows restricted-token sandbox (read/write allowlist: workspace/"
+                    "temp/extra/runtime only; protected paths and source blocked); " + app_err)
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
         msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:160]
         return ("off", "none",
@@ -685,12 +696,19 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
 
 
 def _apply_windows_token_grants(plan: dict, sid: str) -> None:
-    """用 Win32 ACL API 给合成限制 SID 添加可继承 allow ACE（icacls 不接受未知 SID）。
+    """用 Win32 ACL API 配置受限令牌降级模式的 DACL（icacls 不接受未知合成 SID）。
 
-    直接复制原 DACL 里的每一条 ACE（保留继承标志），仅移除旧的合成 SID ACE 再追加
-    新 ACE；对可写（M）授权还确保当前用户 SID 有一条可继承写 ACE：写受限令牌
-    的 pass-1 需要用户自身权限（某些临时目录只有 SYSTEM/Administrators/OWNER
-    RIGHTS，缺少用户 SID ACE 时 pass-1 会失败），pass-2 仍只由合成 SID 控制。
+    1) 对每个授权根目录（workspace / 专用临时目录 / 额外目录 / 运行时）：
+       复制原 DACL 的全部 ACE（保留继承标志），移除旧的合成 SID ACE，再追加合成
+       SID 的可继承 allow ACE（M 或 RX）。对可写（M）授权还确保当前用户 SID 有一条
+       完整写 ACE：受限令牌 pass-1 需要用户自身权限（某些临时目录只有
+       SYSTEM/Administrators/OWNER RIGHTS，缺少用户 SID ACE 时 pass-1 会失败）。
+    2) 对启动计划里的 denies（`.env`、审计/会话/日志、禁止文件夹等）：
+       保护该路径的 DACL（PROTECTED_DACL，复制现有 ACE 为显式并清除继承标志），
+       移除其中合成 SID 以及限制列表里的 ALL APPLICATION PACKAGES /
+       ALL RESTRICTED APPLICATION PACKAGES 的 allow ACE。这样即使受保护路径
+       位于已授权目录（或本身带通用读权限），降级子进程的 pass-2 也拿不到任何
+       限制 SID，读写都被内核拒绝；普通用户/GUI 的 ACE 保持不变。
     """
     import ctypes
     from ctypes import wintypes
@@ -760,97 +778,163 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     finally:
         k32.CloseHandle(htok)
 
+    def _sid_bytes(text: str) -> bytes:
+        psid = LPVOID()
+        if not adv.ConvertStringSidToSidW(text, ctypes.byref(psid)):
+            raise RuntimeError(f"invalid restricted SID {text}: "
+                               f"winerror {ctypes.get_last_error()}")
+        try:
+            return ctypes.string_at(psid.value, int(adv.GetLengthSid(psid)))
+        finally:
+            k32.LocalFree(psid)
+
+    sid_bytes = _sid_bytes(sid)
+    # 与 sandbox_win.py 限制列表一致的系统可读 SID：受保护路径不允许它们放行
+    restricted_system_sids = {
+        _sid_bytes("S-1-15-2-1"),   # ALL APPLICATION PACKAGES
+        _sid_bytes("S-1-15-2-2"),   # ALL RESTRICTED APPLICATION PACKAGES
+    }
+    deny_sids = {sid_bytes} | restricted_system_sids
+
+    deny_sig = []
+    for d in plan.get("denies") or []:
+        try:
+            ctime = os.stat(d["path"]).st_ctime_ns
+        except OSError:
+            ctime = 0
+        deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
     grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
-    key = ("wr-acl", sid, user_sid_bytes, grant_sig)
+    key = ("rstr-acl", sid, user_sid_bytes, grant_sig, tuple(deny_sig))
     if key in _WIN_ACL_CACHE:
         return
 
-    def _make_ace(sid_b: bytes, mask: int) -> bytes:
-        n = 8 + len(sid_b)
+    def _make_ace(sb: bytes, mask: int) -> bytes:
+        n = 8 + len(sb)
         b = bytearray(n)
         b[0] = 0                    # ACCESS_ALLOWED_ACE_TYPE
         b[1] = 3                    # OI | CI
         b[2:4] = n.to_bytes(2, "little")
         b[4:8] = mask.to_bytes(4, "little")
-        b[8:] = sid_b
+        b[8:] = sb
         return bytes(b)
 
-    psid = LPVOID()
-    if not adv.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
-        raise RuntimeError(f"invalid restricted SID {sid}: "
-                           f"winerror {ctypes.get_last_error()}")
-    try:
-        sid_len = int(adv.GetLengthSid(psid))
-        sid_bytes = ctypes.string_at(psid.value, sid_len)
-        for g in plan["grants"]:
-            p = g["path"]
-            try:
-                Path(p).mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
-            if not os.path.isdir(p):
-                raise RuntimeError(f"sandbox grant path is not a directory: {p}")
-            p_dacl = LPVOID()
-            p_sd = LPVOID()
-            rc = adv.GetNamedSecurityInfoW(
-                p, 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
-            if rc != 0:
-                raise RuntimeError(f"GetNamedSecurityInfoW failed for {p}: winerror {rc}")
-            try:
-                if not p_dacl.value:
-                    raise RuntimeError(f"null DACL for {p}")
-                hdr = ACL_HEADER.from_address(p_dacl.value)
-                keep: list[bytes] = []
-                user_has_write = False
-                mask = 0x1301BF if g.get("rights") == "M" else 0x1200A9
-                for idx in range(int(hdr.AceCount)):
-                    pa = LPVOID()
-                    if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
-                        raise RuntimeError(f"GetAce failed for {p}[{idx}]")
-                    hb = (ctypes.c_ubyte * 4).from_address(pa.value)
-                    ace_type = int(hb[0])
-                    ace_size = int(hb[2]) | (int(hb[3]) << 8)
-                    if ace_size < 4:
-                        raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
-                    raw = ctypes.string_at(pa.value, ace_size)
-                    # ACCESS_ALLOWED_ACE(0) / ACCESS_DENIED_ACE(1): SID at offset 8
-                    if ace_size >= 8 and ace_type in (0, 1):
-                        ace_sid = raw[8:]
-                        if ace_sid == sid_bytes:
-                            continue
-                        if (g.get("rights") == "M" and ace_type == 0
-                                and ace_sid == user_sid_bytes):
-                            amask = int.from_bytes(raw[4:8], "little")
-                            if (amask & 0x1301BF) == 0x1301BF:
-                                user_has_write = True
-                    keep.append(raw)
-                new_aces = [_make_ace(sid_bytes, mask)]
-                if g.get("rights") == "M" and not user_has_write:
-                    new_aces.append(_make_ace(user_sid_bytes, mask))
-                all_bytes = keep + new_aces
-                total = 8 + sum(len(a) for a in all_bytes)
-                acl_buf = ctypes.create_string_buffer(total)
-                acl_addr = ctypes.c_void_p(ctypes.addressof(acl_buf))
-                if not adv.InitializeAcl(acl_addr, total, 2):
-                    raise RuntimeError(f"InitializeAcl failed for {p}: "
-                                       f"winerror {ctypes.get_last_error()}")
-                for raw in all_bytes:
-                    rb = ctypes.create_string_buffer(raw, len(raw))
-                    if not adv.AddAce(acl_addr, 2, 0xFFFFFFFF,
-                                      ctypes.c_void_p(ctypes.addressof(rb)), len(raw)):
-                        raise RuntimeError(f"AddAce failed for {p}: "
-                                           f"winerror {ctypes.get_last_error()}")
-                rc3 = adv.SetNamedSecurityInfoW(p, 1, 4, None, None, acl_addr, None)
-            finally:
-                if p_sd.value:
-                    k32.LocalFree(p_sd)
-            if rc3 != 0:
-                raise RuntimeError(f"SetNamedSecurityInfoW failed for {p}: winerror {rc3}")
-        _WIN_ACL_CACHE.add(key)
-    finally:
-        if psid.value:
-            k32.LocalFree(psid)
+    def _read_dacl(path: str) -> tuple[LPVOID, LPVOID, bytes | None]:
+        """返回 (p_dacl, p_sd, error_msg)；调用方必须 LocalFree p_sd。"""
+        p_dacl = LPVOID()
+        p_sd = LPVOID()
+        rc = adv.GetNamedSecurityInfoW(
+            path, 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
+        if rc != 0:
+            return LPVOID(), LPVOID(), f"GetNamedSecurityInfoW failed for {path}: winerror {rc}"
+        if not p_dacl.value:
+            if p_sd.value:
+                k32.LocalFree(p_sd)
+            return LPVOID(), LPVOID(), f"null DACL for {path}"
+        return p_dacl, p_sd, None
 
+    def _write_dacl(path: str, aces: list[bytes], protected: bool) -> None:
+        all_bytes = list(aces)
+        total = 8 + sum(len(a) for a in all_bytes)
+        acl_buf = ctypes.create_string_buffer(max(total, 8))
+        acl_addr = ctypes.c_void_p(ctypes.addressof(acl_buf))
+        if not adv.InitializeAcl(acl_addr, total, 2):
+            raise RuntimeError(f"InitializeAcl failed for {path}: "
+                               f"winerror {ctypes.get_last_error()}")
+        for raw in all_bytes:
+            rb = ctypes.create_string_buffer(raw, len(raw))
+            if not adv.AddAce(acl_addr, 2, 0xFFFFFFFF,
+                              ctypes.c_void_p(ctypes.addressof(rb)), len(raw)):
+                raise RuntimeError(f"AddAce failed for {path}: "
+                                   f"winerror {ctypes.get_last_error()}")
+        info = 4 | (0x80000000 if protected else 0)   # DACL | PROTECTED_DACL
+        rc = adv.SetNamedSecurityInfoW(path, 1, info, None, None, acl_addr, None)
+        if rc != 0:
+            raise RuntimeError(f"SetNamedSecurityInfoW failed for {path}: winerror {rc}")
+
+    # 1) 授权目录：合成 SID allow ACE + 可写目录的用户写 ACE
+    for g in plan["grants"]:
+        p = g["path"]
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
+        if not os.path.isdir(p):
+            raise RuntimeError(f"sandbox grant path is not a directory: {p}")
+        p_dacl, p_sd, err = _read_dacl(p)
+        if err:
+            raise RuntimeError(err)
+        try:
+            hdr = ACL_HEADER.from_address(p_dacl.value)
+            keep: list[bytes] = []
+            user_has_write = False
+            mask = 0x1301BF if g.get("rights") == "M" else 0x1200A9
+            for idx in range(int(hdr.AceCount)):
+                pa = LPVOID()
+                if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                    raise RuntimeError(f"GetAce failed for {p}[{idx}]")
+                hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+                ace_type = int(hb[0])
+                ace_size = int(hb[2]) | (int(hb[3]) << 8)
+                if ace_size < 4:
+                    raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
+                raw = ctypes.string_at(pa.value, ace_size)
+                # ACCESS_ALLOWED_ACE(0) / ACCESS_DENIED_ACE(1): SID at offset 8
+                if ace_size >= 8 and ace_type in (0, 1):
+                    ace_sid = raw[8:]
+                    if ace_sid == sid_bytes:
+                        continue
+                    if (g.get("rights") == "M" and ace_type == 0
+                            and ace_sid == user_sid_bytes):
+                        amask = int.from_bytes(raw[4:8], "little")
+                        if (amask & 0x1301BF) == 0x1301BF:
+                            user_has_write = True
+                keep.append(raw)
+            keep.append(_make_ace(sid_bytes, mask))
+            if g.get("rights") == "M" and not user_has_write:
+                keep.append(_make_ace(user_sid_bytes, mask))
+            _write_dacl(p, keep, protected=False)
+        finally:
+            if p_sd.value:
+                k32.LocalFree(p_sd)
+
+    # 2) 受保护路径 / 用户禁止文件夹：保护 DACL 并移除全部限制 SID allow ACE
+    missing_deny = False
+    for d in plan.get("denies") or []:
+        p = d["path"]
+        if not os.path.exists(p):
+            missing_deny = True
+            continue
+        p_dacl, p_sd, err = _read_dacl(p)
+        if err:
+            raise RuntimeError(err)
+        try:
+            hdr = ACL_HEADER.from_address(p_dacl.value)
+            keep = []
+            for idx in range(int(hdr.AceCount)):
+                pa = LPVOID()
+                if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                    raise RuntimeError(f"GetAce failed for {p}[{idx}]")
+                hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+                ace_type = int(hb[0])
+                ace_size = int(hb[2]) | (int(hb[3]) << 8)
+                if ace_size < 4:
+                    raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
+                raw = ctypes.string_at(pa.value, ace_size)
+                if ace_size >= 8 and ace_type in (0, 1):
+                    if raw[8:] in deny_sids:
+                        continue
+                # 关闭继承时把 ACE 转为显式，避免继承标志残留导致保护失效
+                b = bytearray(raw)
+                b[1] = int(b[1]) & ~0x10          # clear INHERITED_ACE
+                keep.append(bytes(b))
+            _write_dacl(p, keep, protected=True)
+        finally:
+            if p_sd.value:
+                k32.LocalFree(p_sd)
+
+    # 有 denies 路径尚不存在时不写缓存：等它出现后下次执行会重新套用保护
+    if not missing_deny:
+        _WIN_ACL_CACHE.add(key)
 
 def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
                        env_path: str | Path | None = None):
@@ -863,7 +947,7 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     """
     if os.name != "nt" or st.provider not in ("appcontainer", "restricted"):
         return list(argv), None
-    # 运行时只读授权对 AppContainer 与写受限令牌都必需：解释器/venv 需要读取
+    # 运行时只读授权对 AppContainer 与受限令牌都必需：解释器/venv 需要读取
     # 自己的运行时目录（pyvenv.cfg、stdlib、DLL）；写权限仍只给 workspace/temp。
     plan = windows_launch_plan(argv, ws, env_path)
     if plan.get("extra_errors"):

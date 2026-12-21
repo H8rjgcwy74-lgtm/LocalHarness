@@ -832,9 +832,13 @@ class WindowsSandboxPlanTests(unittest.TestCase):
 
         # 授权失败时不得误报 AppContainer 可用，应回退受限令牌探测
         runs = []
+        token_grants = []
 
         def fail_acl(_plan, _sid):
             raise RuntimeError("acl boom")
+
+        def fake_token_grants(plan, sid):
+            token_grants.append((plan, sid))
 
         def run_restricted(argv, **kw):
             runs.append(argv)
@@ -843,10 +847,13 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         with mock.patch.object(sandbox_win, "ensure_profile",
                                return_value="S-1-15-2-9-9"), \
                 mock.patch.object(sandbox, "_apply_windows_acl", side_effect=fail_acl), \
+                mock.patch.object(sandbox, "_apply_windows_token_grants",
+                                  side_effect=fake_token_grants), \
                 mock.patch.object(sandbox.subprocess, "run", side_effect=run_restricted):
             eff2, prov2, detail2 = sandbox._win_probe(ws)
         self.assertEqual((eff2, prov2), ("restricted", "restricted"), detail2)
         self.assertIn("acl boom", detail2)
+        self.assertEqual(len(token_grants), 1)
         self.assertEqual(len(runs), 1)
         self.assertIn("restricted", runs[0])
 
@@ -1274,7 +1281,7 @@ class WindowsSandboxTests(Base):
 
 @unittest.skipUnless(os.name == "nt", "Windows sandbox only")
 class WindowsRestrictedSandboxTests(Base):
-    """Windows 写受限令牌（WRITE_RESTRICTED + 限制 SID）降级路径：只在 AppContainer 不可用时运行。"""
+    """Windows 受限令牌（读写双向限制 SID）降级路径：只在 AppContainer 不可用时运行。"""
 
     VALS = dict(WindowsSandboxTests.VALS)
 
@@ -1308,9 +1315,15 @@ class WindowsRestrictedSandboxTests(Base):
         shutil.rmtree(self._ud, ignore_errors=True)
         super().tearDown()
 
-    def test_fallback_workspace_write_and_medium_integrity_block(self):
+    def test_fallback_workspace_write_and_read_isolation(self):
         self.assertEqual(self.st.effective, "restricted")
-        self.assertIn("does not isolate reads", self.st.detail)
+        self.assertIn("read/write allowlist", self.st.detail)
+        ud = self._ud.resolve()
+        envp = ud / ".env"
+        envp.write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+        audit_dir = self.ws.resolve() / "audit"
+        audit_dir.mkdir(exist_ok=True)
+        (audit_dir / "secret.txt").write_text("TOPSECRET_AUDIT", encoding="utf-8")
         tools = {getattr(t, "name", ""): t for t in hc.build_tools(
             self.ws, hc.CloudBridge(self.ws), allow_exec=True,
             confirm_fn=lambda kind, detail: True)}
@@ -1323,6 +1336,22 @@ class WindowsRestrictedSandboxTests(Base):
             {"code": "open(r'" + str(out_file) + "', 'w').write('WROTE')"})
         self.assertTrue(wr.get("ok"), wr)
         self.assertEqual(out_file.read_text(encoding="utf-8"), "WROTE")
+        # 读取 .env / audit：同样必须被内核拒绝（用 bytes 拼文件名绕过关键词闸门）
+        env_base = ("import pathlib; p = pathlib.Path(r'" + str(ud) + "') / "
+                    "bytes([46, 101, 110, 118]).decode(); ")
+        badenv = py.invoke({"code": env_base + "print(p.read_text())"})
+        self.assertFalse(badenv.get("blocked"), badenv)
+        self.assertFalse(badenv.get("ok"), badenv)
+        self.assertNotIn("ENVSECRET", badenv.get("output", ""))
+        badenvw = py.invoke({"code": env_base + "p.write_text('pwn')"})
+        self.assertFalse(badenvw.get("ok"), badenvw)
+        self.assertEqual(envp.read_text(encoding="utf-8"),
+                         "OPENAI_API_KEY=sk-ENVSECRET")
+        badaudit = py.invoke(
+            {"code": "print(open(r'" + str(audit_dir / "secret.txt") + "').read())"})
+        self.assertFalse(badaudit.get("ok"), badaudit)
+        self.assertNotIn("TOPSECRET_AUDIT", badaudit.get("output", ""))
+        # 写工作区外仍被拒绝
         outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_med_"))
         try:
             bad = py.invoke({"code": "open(r'" + str(outside / "evil.txt")
@@ -1392,6 +1421,50 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         r2 = self._run_restricted([sys.executable, "-c", code2])
         self.assertNotEqual(r2.returncode, 0, (r2.stdout + r2.stderr)[-600:])
         self.assertFalse(outside_file.exists())
+
+    def test_restricted_blocks_read_env_source_and_deny_dir(self):
+        """受限令牌降级必须同时拦截读：.env、程序源码、禁止文件夹与工作区外写入。"""
+        envp = self._ud.resolve() / ".env"
+        envp.write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+        source = pathlib.Path(self.sandbox.__file__).resolve().with_name("sandbox.py")
+        self.assertTrue(source.is_file())
+        blocked = self.ws.resolve() / "workspace" / "blocked"
+        blocked.mkdir(parents=True, exist_ok=True)
+        (blocked / "secret.txt").write_text("BLOCKED_SECRET", encoding="utf-8")
+        self._vals["HARNESS_DENY_DIRS"] = json.dumps(
+            [{"path": str(blocked), "recursive": True}])
+        secret_file = self.ws.resolve() / "workspace" / "blocked_write.txt"
+        code = (
+            "import pathlib\n"
+            "def prob(label, fn):\n"
+            "    try:\n"
+            "        val = fn()\n"
+            "    except Exception as e:\n"
+            "        print(label + '_DENIED:' + type(e).__name__)\n"
+            "    else:\n"
+            "        print(label + '_ALLOWED:' + str(val)[:60])\n"
+            "prob('ENV', lambda: pathlib.Path(r'" + str(envp) + "').read_text())\n"
+            "prob('SOURCE', lambda: pathlib.Path(r'" + str(source) + "').read_text()[:60])\n"
+            "prob('BLOCKED', lambda: pathlib.Path(r'" + str(blocked / 'secret.txt')
+            + "').read_text())\n"
+            "prob('BLOCKED_W', lambda: pathlib.Path(r'" + str(blocked / 'w.txt')
+            + "').write_text('NO'))\n"
+            "prob('WS_W', lambda: pathlib.Path(r'" + str(secret_file)
+            + "').write_text('WS_OK'))\n"
+        )
+        r = self._run_restricted([sys.executable, "-c", code])
+        out = r.stdout + "\n" + r.stderr
+        self.assertEqual(r.returncode, 0, out[-800:])
+        self.assertIn("ENV_DENIED", out)
+        self.assertIn("SOURCE_DENIED", out)
+        self.assertIn("BLOCKED_DENIED", out)
+        self.assertIn("BLOCKED_W_DENIED", out)
+        self.assertIn("WS_W_ALLOWED", out)
+        self.assertNotIn("ENVSECRET", out)
+        self.assertNotIn("BLOCKED_SECRET", out)
+        self.assertNotIn("def protected_paths", out)
+        self.assertEqual(secret_file.read_text(encoding="utf-8"), "WS_OK")
+        self.assertFalse((blocked / "w.txt").exists())
 
     def test_restricted_main_interpreter_runs(self):
         """主解释器/venv 的运行时目录必须在 restricted 计划里获得只读授权。"""
