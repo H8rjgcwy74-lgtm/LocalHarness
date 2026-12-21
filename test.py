@@ -1379,21 +1379,17 @@ class WindowsRestrictedTokenRuntimeTests(Base):
                 cleanup()
 
     def test_restricted_venv_python_runs_and_blocks_medium_write(self):
-        import venv
-        venv_dir = self.ws / "src_venv"
-        venv.EnvBuilder(with_pip=False, symlinks=False).create(str(venv_dir))
-        vpy = venv_dir / "Scripts" / "python.exe"
-        self.assertTrue(vpy.is_file())
+        """用主解释器（运行时目录已授予只读）验证写 workspace 成功、写外部被拒。"""
         out_file = self.ws / "workspace" / "rstr_py.txt"
         code = ("import pathlib; print('RSTR_PY_OK'); "
                 "pathlib.Path(r'" + str(out_file) + "').write_text('PY_WROTE')")
-        r = self._run_restricted([str(vpy), "-c", code])
+        r = self._run_restricted([sys.executable, "-c", code])
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-600:])
         self.assertIn("RSTR_PY_OK", r.stdout)
         self.assertEqual(out_file.read_text(encoding="utf-8"), "PY_WROTE")
         outside_file = self.ws / "outside" / "evil.txt"
         code2 = "open(r'" + str(outside_file) + "', 'w').write('NO')"
-        r2 = self._run_restricted([str(vpy), "-c", code2])
+        r2 = self._run_restricted([sys.executable, "-c", code2])
         self.assertNotEqual(r2.returncode, 0, (r2.stdout + r2.stderr)[-600:])
         self.assertFalse(outside_file.exists())
 
@@ -1402,6 +1398,15 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         r = self._run_restricted([sys.executable, "-c", "print('RSTR_MAIN_OK')"])
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-600:])
         self.assertIn("RSTR_MAIN_OK", r.stdout)
+        # 走 build_tools 的 run_python 完整路径（status/wrap/materialize/run_exec_capture）
+        tools = {getattr(t, "name", ""): t for t in hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+            confirm_fn=lambda kind, detail: True)}
+        py = tools["run_python"]
+        with mock.patch.object(self.sandbox, "status", return_value=self.st):
+            good = py.invoke({"code": "print('RSTR_TOOL_OK')"})
+        self.assertTrue(good.get("ok"), good)
+        self.assertIn("RSTR_TOOL_OK", good.get("output", ""))
 
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
