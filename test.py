@@ -1417,6 +1417,12 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         except ImportError:
             self.skipTest("Windows only")
         ws_dir = self.ws / "workspace"
+        # 先给 Users 组一条可继承写 ACE，模拟普通用户原本可写的工作区；
+        # 授权函数不能把它弄丢，否则非管理员 LUA 令牌会写失败。
+        grant = subprocess.run(
+            ["icacls", str(ws_dir), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"],
+            capture_output=True, text=True, errors="replace", timeout=30)
+        self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
         plan = self.sandbox.windows_launch_plan(
             [sys.executable, "-c", "pass"], self.ws)
         sid = self.sandbox.windows_restricted_sid(plan["profile_name"])
