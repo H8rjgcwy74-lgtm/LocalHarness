@@ -1431,13 +1431,25 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         blocked = self.ws.resolve() / "workspace" / "blocked"
         blocked.mkdir(parents=True, exist_ok=True)
         (blocked / "secret.txt").write_text("BLOCKED_SECRET", encoding="utf-8")
-        # 额外给禁止文件夹一条 Users 通用读 ACE：保护 DACL 必须移除该 ACE
-        grant = subprocess.run(
-            ["icacls", str(blocked), "/grant", "*S-1-5-32-545:(OI)(CI)RX", "/Q"],
-            capture_output=True, text=True, errors="replace", timeout=30)
-        self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
-        self._vals["HARNESS_DENY_DIRS"] = json.dumps(
-            [{"path": str(blocked), "recursive": True}])
+        outside_blocked = pathlib.Path(
+            tempfile.mkdtemp(prefix="lh_win_rstr_block_"))
+        self.addCleanup(shutil.rmtree, outside_blocked, True)
+        (outside_blocked / "secret.txt").write_text(
+            "OUTSIDE_BLOCKED_SECRET", encoding="utf-8")
+        # 给 .env、禁止文件夹和外部禁止文件夹都加一条 Users 通用读 ACE：
+        # 保护阶段必须移除这些 ACE，否则限制列表里的 Users 会放行读取。
+        for target, spec in (
+                (envp, "*S-1-5-32-545:R"),
+                (outside_blocked, "*S-1-5-32-545:(OI)(CI)RX"),
+                (blocked, "*S-1-5-32-545:(OI)(CI)RX")):
+            grant = subprocess.run(
+                ["icacls", str(target), "/grant", spec, "/Q"],
+                capture_output=True, text=True, errors="replace", timeout=30)
+            self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
+        self._vals["HARNESS_DENY_DIRS"] = json.dumps([
+            {"path": str(blocked), "recursive": True},
+            {"path": str(outside_blocked), "recursive": True},
+        ])
         secret_file = self.ws.resolve() / "workspace" / "blocked_write.txt"
         code = (
             "import pathlib\n"
@@ -1452,6 +1464,8 @@ class WindowsRestrictedTokenRuntimeTests(Base):
             "prob('SOURCE', lambda: pathlib.Path(r'" + str(source) + "').read_text()[:60])\n"
             "prob('BLOCKED', lambda: pathlib.Path(r'" + str(blocked / 'secret.txt')
             + "').read_text())\n"
+            "prob('EXT_BLOCKED', lambda: pathlib.Path(r'"
+            + str(outside_blocked / 'secret.txt') + "').read_text())\n"
             "prob('BLOCKED_W', lambda: pathlib.Path(r'" + str(blocked / 'w.txt')
             + "').write_text('NO'))\n"
             "prob('WS_W', lambda: pathlib.Path(r'" + str(secret_file)
@@ -1463,6 +1477,7 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertIn("ENV_DENIED", out)
         self.assertIn("SOURCE_DENIED", out)
         self.assertIn("BLOCKED_DENIED", out)
+        self.assertIn("EXT_BLOCKED_DENIED", out)
         self.assertIn("BLOCKED_W_DENIED", out)
         self.assertIn("WS_W_ALLOWED", out)
         self.assertNotIn("ENVSECRET", out)

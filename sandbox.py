@@ -534,6 +534,9 @@ def windows_launch_plan(argv: list[str], ws: Path,
       * .env / mcp.json / audit / sessions / logs / 会话库：**不授予**任何权限
         （AppContainer 默认拒绝）；若受保护路径或用户禁止文件夹落在授权目录内部，
         追加撤销 allow ACE 的规则（Windows 不认 AppContainer SID 的显式 deny ACE）。
+      * token_denies：受限令牌降级额外需要保护的路径（全部受保护路径、用户禁止
+        文件夹、程序源码，排除 workspace/额外授权/运行时），用于移除 DACL 里
+        Users/合成限制 SID 的 allow ACE。
     """
     ws_r = _real(ws)
     ud = _real(app_paths.user_dir())
@@ -597,6 +600,46 @@ def windows_launch_plan(argv: list[str], ws: Path,
     except Exception as e:
         error_log.swallow("sandbox.windows_launch_plan", e)
 
+    # 受限令牌降级没有 AppContainer 的默认拒绝：还要在令牌 ACL 阶段保护所有
+    # 受保护路径、用户禁止文件夹与程序源码（即使它们不在授权目录内、或其 ACL
+    # 带有通用 Users 读权限）。AppContainer 的 denies 保持不变，避免影响纯计划测试。
+    token_deny_map: dict[str, dict] = {}
+
+    def add_token_deny(p: Path, recursive: bool, must_exist: bool = False) -> None:
+        rp = _real(p)
+        key = str(rp)
+        if key in token_deny_map:
+            if recursive:
+                token_deny_map[key]["recursive"] = True
+            if must_exist:
+                token_deny_map[key]["must_exist"] = True
+            return
+        token_deny_map[key] = {"path": key, "recursive": bool(recursive),
+                               "must_exist": bool(must_exist)}
+
+    for d in denies:
+        add_token_deny(Path(d["path"]), bool(d.get("recursive", True)),
+                       must_exist=True)
+    for p in paths["read_deny"]:
+        add_token_deny(p, True)
+    try:
+        for entry in deny_entries:
+            add_token_deny(Path(entry["path"]).expanduser(),
+                           bool(entry.get("recursive", True)), must_exist=True)
+    except Exception as e:
+        error_log.swallow("sandbox.windows_launch_plan", e)
+    runtime_r = [_real(r) for r in _runtime_roots()]
+    for p in paths["program_write_deny"]:
+        rp = _real(p)
+        # 不覆盖 workspace/额外授权根（源码模式 workspace 可能就在程序目录内）
+        if any(_under(rp, Path(g["path"])) for g in grants):
+            continue
+        # 不覆盖 Python 运行时目录（冻结包的 _MEIPASS / 同目录 .venv 等）
+        if any(_under(rp, rr) for rr in runtime_r):
+            continue
+        add_token_deny(rp, True)
+    token_denies = list(token_deny_map.values())
+
     argv_s = [str(a) for a in argv]
     cwd = str(workspace)
     extra_env = {"TEMP": str(temp), "TMP": str(temp)}
@@ -604,6 +647,7 @@ def windows_launch_plan(argv: list[str], ws: Path,
         "profile_name": windows_profile_name(ws_r),
         "grants": grants,
         "denies": denies,
+        "token_denies": token_denies,
         "extra_errors": extra_errors,
         "cwd": cwd,
         "temp": str(temp),
@@ -794,14 +838,23 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     }
     deny_sids = {sid_bytes} | restricted_system_sids
 
+    deny_items: list[dict] = []
+    seen_deny: set[str] = set()
+    for d in list(plan.get("denies") or []) + list(plan.get("token_denies") or []):
+        key_p = str(d.get("path") or "")
+        if not key_p or key_p in seen_deny:
+            continue
+        seen_deny.add(key_p)
+        deny_items.append(d)
     deny_sig = []
-    for d in plan.get("denies") or []:
+    for d in deny_items:
         try:
             ctime = os.stat(d["path"]).st_ctime_ns
         except OSError:
             ctime = 0
         deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
     grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
+    grant_roots_r = [_real(g["path"]) for g in plan["grants"]]
     key = ("rstr-acl", sid, user_sid_bytes, grant_sig, tuple(deny_sig))
     if key in _WIN_ACL_CACHE:
         return
@@ -895,12 +948,16 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
             if p_sd.value:
                 k32.LocalFree(p_sd)
 
-    # 2) 受保护路径 / 用户禁止文件夹：保护 DACL 并移除全部限制 SID allow ACE
+    # 2) 受保护路径 / 用户禁止文件夹 / 程序源码：移除全部限制 SID allow ACE。
+    #    未命中任何限制 SID 的路径保持原 DACL 不动（不改 .env / 源码的继承设置）；
+    #    位于授权根内且暂不存在的路径不写缓存，等出现后下次执行重新套用保护。
     missing_deny = False
-    for d in plan.get("denies") or []:
+    for d in deny_items:
         p = d["path"]
         if not os.path.exists(p):
-            missing_deny = True
+            if d.get("must_exist") or any(_under(_real(p), gr)
+                                          for gr in grant_roots_r):
+                missing_deny = True
             continue
         p_dacl, p_sd, err = _read_dacl(p)
         if err:
@@ -908,6 +965,7 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         try:
             hdr = ACL_HEADER.from_address(p_dacl.value)
             keep = []
+            changed = False
             for idx in range(int(hdr.AceCount)):
                 pa = LPVOID()
                 if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
@@ -920,17 +978,18 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                 raw = ctypes.string_at(pa.value, ace_size)
                 if ace_size >= 8 and ace_type in (0, 1):
                     if raw[8:] in deny_sids:
+                        changed = True
                         continue
                 # 关闭继承时把 ACE 转为显式，避免继承标志残留导致保护失效
                 b = bytearray(raw)
                 b[1] = int(b[1]) & ~0x10          # clear INHERITED_ACE
                 keep.append(bytes(b))
-            _write_dacl(p, keep, protected=True)
+            if changed:
+                _write_dacl(p, keep, protected=True)
         finally:
             if p_sd.value:
                 k32.LocalFree(p_sd)
 
-    # 有 denies 路径尚不存在时不写缓存：等它出现后下次执行会重新套用保护
     if not missing_deny:
         _WIN_ACL_CACHE.add(key)
 
