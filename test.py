@@ -1453,6 +1453,50 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertEqual((ws_dir / "lua_write.txt").read_text(
             encoding="utf-8", errors="replace").strip(), "LUA_WROTE")
 
+    def test_token_grants_add_user_write_when_missing(self):
+        """workspace 原本没有用户 SID ACE 时，授权应补一条用户写 ACE 让 pass-1 通过。"""
+        import ctypes
+        import sandbox_win
+        try:
+            import winreg  # noqa: F401  (Windows-only guard)
+        except ImportError:
+            self.skipTest("Windows only")
+        ws_base = self.ws / "acl_case2"
+        ws_dir = ws_base / "workspace"
+        ws_dir.mkdir(parents=True)
+        # 模拟报告中的临时目录布局：去掉继承与用户/Users ACE，只留 SYSTEM/Administrators
+        lock = subprocess.run(
+            ["icacls", str(ws_dir), "/inheritance:r",
+             "/grant:r", "*S-1-5-18:(OI)(CI)F",
+             "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/Q"],
+            capture_output=True, text=True, errors="replace", timeout=30)
+        self.assertEqual(lock.returncode, 0, lock.stdout + lock.stderr)
+        plan = self.sandbox.windows_launch_plan(
+            [sys.executable, "-c", "pass"], ws_base)
+        sid = self.sandbox.windows_restricted_sid(plan["profile_name"])
+        self.sandbox._apply_windows_token_grants(plan, sid)
+        libs = sandbox_win._load()
+        k32, adv = libs["k32"], libs["adv"]
+        htok = sandbox_win.HANDLE()
+        self.assertTrue(adv.OpenProcessToken(
+            k32.GetCurrentProcess(), sandbox_win.TOKEN_ALL_ACCESS,
+            ctypes.byref(htok)), ctypes.get_last_error())
+        hres = sandbox_win.HANDLE()
+        try:
+            if not adv.CreateRestrictedToken(
+                    htok, 0x4, 0, None, 0, None, 0, None, ctypes.byref(hres)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            k32.CloseHandle(htok)
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "cmd.exe")
+        rc = sandbox_win._spawn_and_wait(
+            [cmd, "/c", "echo USER_ACE_OK> user_ace.txt"], str(ws_dir),
+            dict(os.environ), token=int(hres.value))
+        self.assertEqual(rc, 0)
+        self.assertEqual((ws_dir / "user_ace.txt").read_text(
+            encoding="utf-8", errors="replace").strip(), "USER_ACE_OK")
+
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
 class StrictSandboxTests(Base):
