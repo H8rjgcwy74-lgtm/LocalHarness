@@ -850,12 +850,14 @@ class StrictSandboxPlanTests(unittest.TestCase):
                     {"path": str(blocked_extra)},
                     {"path": str(prog_root)},
                     {"path": str(ws / "workspace")},
+                    {"path": str(extra) + "\nbad"},
                 ])
             errs = "\n".join(bad["errors"])
             self.assertIn("protected path", errs)
             self.assertIn("folder not found", errs)
             self.assertIn("blocked folder", errs)
             self.assertIn("program source", errs)
+            self.assertIn("invalid path (control characters)", errs)
             self.assertEqual(
                 [g for g in bad["grants"] if g["why"] in ("extra", "extra_ro")], [])
         finally:
@@ -909,6 +911,9 @@ class StrictSandboxPlanTests(unittest.TestCase):
             joined = " ".join(argv)
             self.assertEqual(argv[0], "/bin/true")
             self.assertNotIn("--dev-bind", argv)
+            self.assertIn("--unshare-pid", argv)
+            self.assertIn("--die-with-parent", argv)
+            self.assertNotIn("--unshare-net", argv)
             self.assertIn("--proc /proc", joined)
             self.assertIn("--dev /dev", joined)
             self.assertIn("--tmpfs /tmp", joined)
@@ -1124,6 +1129,18 @@ class WindowsSandboxTests(Base):
                 {"code": "open(r'" + str(ro / "w.txt") + "', 'w').write('x')"})
             self.assertFalse(bad.get("ok"), bad)
             self.assertFalse((ro / "w.txt").exists())
+            # 可写改只读：/grant:r 必须替换旧 M ACE，否则仍可写（权限扩大）
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps([
+                {"path": str(extra), "read_only": True},
+                {"path": str(ro), "read_only": True}])
+            self.sandbox.clear_cache()
+            wr2 = py.invoke(
+                {"code": "open(r'" + str(extra / "w2.txt") + "', 'w').write('NO')"})
+            self.assertFalse(wr2.get("ok"), wr2)
+            self.assertFalse((extra / "w2.txt").exists())
+            rd2 = py.invoke({"code": "print(open(r'" + str(ef) + "').read())"})
+            self.assertTrue(rd2.get("ok"), rd2)
+            self.assertIn("EXTRA_OK", rd2.get("output", ""))
             # 试图授权包含 .env 的上级目录：执行直接报错（fail-closed）
             self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps(
                 [{"path": str(self._ud), "read_only": False}])
@@ -1134,6 +1151,24 @@ class WindowsSandboxTests(Base):
         finally:
             shutil.rmtree(extra, ignore_errors=True)
             shutil.rmtree(ro, ignore_errors=True)
+
+    def test_deny_folder_created_by_sandbox_is_blocked(self):
+        ws = self.ws.resolve()
+        base = ws / "workspace"
+        sub = base / "made_by_sandbox"
+        py = self._tools()["run_python"]
+        mk = ("import pathlib; d=pathlib.Path(r'" + str(base) + "')/'made_by_sandbox'; "
+              "d.mkdir(exist_ok=True); (d/'f.txt').write_text('MADE_DATA'); print('MADE_OK')")
+        r = py.invoke({"code": mk})
+        self.assertTrue(r.get("ok"), r)
+        self.assertIn("MADE_OK", r.get("output", ""))
+        self._vals["HARNESS_DENY_DIRS"] = json.dumps(
+            [{"path": str(sub), "recursive": True}])
+        self.sandbox.clear_cache()
+        rd = py.invoke({"code": "import pathlib; print((pathlib.Path(r'" + str(base)
+                        + "')/'made_by_sandbox'/'f.txt').read_text())"})
+        self.assertFalse(rd.get("ok"), rd)
+        self.assertNotIn("MADE_DATA", rd.get("output", ""))
 
     def test_timeout_kills_sandboxed_process(self):
         old_tmo = os.environ.get("HARNESS_JOB_TIMEOUT")
@@ -1248,6 +1283,16 @@ class StrictSandboxTests(Base):
             ptemp = rp.invoke({"code": "import tempfile; p=tempfile.NamedTemporaryFile(delete=False); p.write(b'T'); p.close(); print(p.name)"})
             self.assertTrue(ptemp.get("ok"), ptemp)
             self.assertIn("sandbox_tmp", ptemp.get("output", ""))
+            if sys.platform.startswith("linux"):
+                # strict bwrap 必须在独立 PID namespace：宿主 PID / environ 不可见
+                host_pid = os.getpid()
+                probe = rp.invoke({"code": (
+                    f"import os; p='/proc/{host_pid}'; "
+                    "print('HIDDEN' if not os.path.exists(p) else 'VISIBLE'); "
+                    "print(open('/proc/self/status').read()[:5])")})
+                self.assertTrue(probe.get("ok"), probe)
+                self.assertIn("HIDDEN", probe.get("output", ""))
+                self.assertNotIn("VISIBLE", probe.get("output", ""))
         finally:
             shutil.rmtree(bad, ignore_errors=True)
 

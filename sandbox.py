@@ -384,6 +384,9 @@ def _plan_extra_grants(ws_r: Path, entries: list[dict] | None, paths: dict,
         raw_path = str(ent.get("path") or "")
         if not raw_path:
             continue
+        if any(ord(ch) < 32 for ch in raw_path):
+            extra_errors.append(f"invalid path (control characters): {raw_path!r}")
+            continue
         p = _real(raw_path)
         if any(p == sr or _under(p, sr) for sr in skip):
             continue  # 已由 workspace / 专用临时目录授权覆盖
@@ -589,8 +592,15 @@ def _icacls(args: list[str]) -> tuple[bool, str]:
 
 
 def _apply_windows_acl(plan: dict, sid: str) -> None:
+    deny_sig = []
+    for d in plan["denies"]:
+        try:
+            ctime = os.stat(d["path"]).st_ctime_ns
+        except OSError:
+            ctime = 0
+        deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
     key = (sid, tuple((g["path"], g["rights"]) for g in plan["grants"]),
-           tuple((d["path"], bool(d.get("recursive", True))) for d in plan["denies"]))
+           tuple(deny_sig))
     if key in _WIN_ACL_CACHE:
         return
     for g in plan["grants"]:
@@ -609,7 +619,11 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         # 只给根目录加可继承 ACE（不加 /T）：Windows 会把可继承 ACE 传播到
         # 已有子项（同时避免遍历大目录慢）。子项只拿到“继承”allow ACE，
         # 后面的显式 deny 才不会被 icacls 误当成显式 grant 直接改写成 (N)。
-        args = [p, "/grant", spec, "/C", "/Q"]
+        # 用 /grant:r（替换该 SID 的显式权限），否则从可写(M)改为只读(RX)
+        # 时旧 M ACE 会残留（ACE 取并集，只读保护失效）。
+        # 不用 /C：icacls 在 /T /C 下部分文件失败仍可能返回 0（fail-open），
+        # 去掉 /C 后遇到失败会返回非零，由下面抛错且不写缓存。
+        args = [p, "/grant:r", spec, "/Q"]
         ok, msg = _icacls(args)
         if not ok:
             raise RuntimeError(f"icacls grant failed for {p}: {msg}")
@@ -629,14 +643,14 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         args = [p, "/inheritance:d"]
         if recursive:
             args.append("/T")
-        args += ["/C", "/Q"]
+        args.append("/Q")
         ok, msg = _icacls(args)
         if not ok:
             raise RuntimeError(f"icacls inheritance:d failed for {p}: {msg}")
         args = [p, "/remove:g", f"*{sid}"]
         if recursive:
             args.append("/T")
-        args += ["/C", "/Q"]
+        args.append("/Q")
         ok, msg = _icacls(args)
         if not ok:
             raise RuntimeError(f"icacls remove:g failed for {p}: {msg}")
@@ -657,7 +671,7 @@ def _apply_windows_low_integrity(plan: dict) -> None:
     for p in paths:
         if not os.path.exists(p):
             continue
-        ok, msg = _icacls([p, "/setintegritylevel", "(OI)(CI)Low", "/T", "/C", "/Q"])
+        ok, msg = _icacls([p, "/setintegritylevel", "(OI)(CI)Low", "/T", "/Q"])
         if not ok:
             raise RuntimeError(f"icacls setintegritylevel failed for {p}: {msg}")
     _WIN_INTEGRITY_CACHE.add(key)
@@ -743,7 +757,8 @@ def status(ws: Path, values: dict | None = None) -> SandboxStatus:
 
 # ---------------------------------------------------------------- L1 wrap
 def _sbpl_quote(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    return (s.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "\\r"))
 
 
 def sbpl_profile(ws: Path, env_path: str | Path | None = None) -> str:
@@ -903,7 +918,7 @@ def _bwrap_strict_argv(argv: list[str], ws: Path, st: SandboxStatus,
     plan = strict_sandbox_plan(ws, env_path, extra_entries)
     if plan["errors"]:
         raise SandboxConfigError("; ".join(plan["errors"]))
-    args = [st.bwrap_path]
+    args = [st.bwrap_path, "--die-with-parent", "--unshare-pid"]
     for d in ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc"):
         try:
             if os.path.islink(d):

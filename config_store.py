@@ -77,7 +77,7 @@ DEFAULTS = {
     # 用户自定义的“禁止 agent 访问”文件夹：JSON 列表
     # [{"path": "/abs/path", "recursive": true}]
     "HARNESS_DENY_DIRS": "[]",
-    # Windows AppContainer 额外授权文件夹：JSON 列表
+    # 沙箱额外授权文件夹：JSON 列表（Windows 始终生效；macOS/Linux 仅 strict 模式）
     # [{"path": "D:\\work", "read_only": false}]
     "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
     # 执行沙箱：off = 关闭；narrow = 默认放行、只拒绝读/写关键路径；
@@ -191,10 +191,11 @@ def deny_dirs_json(entries: list[dict]) -> str:
 
 
 def sandbox_extra_dirs(values: dict[str, str] | None = None) -> list[dict]:
-    """解析 Windows 沙箱额外授权文件夹（HARNESS_SANDBOX_EXTRA_DIRS）。
+    """解析沙箱额外授权文件夹（HARNESS_SANDBOX_EXTRA_DIRS）。
 
     支持字符串路径或 {"path": ..., "read_only": bool}；默认可读写。
-    非 Windows 平台该配置被解析但不生效（macOS/Linux 沙箱本身已是路径黑名单）。
+    Windows AppContainer 始终使用该列表；macOS/Linux 仅在 HARNESS_EXEC_SANDBOX=strict
+    时使用（narrow 模式默认放行家目录，不使用此列表）。
     """
     vals = values if values is not None else read_values()
     raw = str(vals.get("HARNESS_SANDBOX_EXTRA_DIRS", "[]") or "[]").strip()
