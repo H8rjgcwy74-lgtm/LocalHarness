@@ -685,7 +685,12 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
 
 
 def _apply_windows_token_grants(plan: dict, sid: str) -> None:
-    """用 Win32 ACL API 给合成限制 SID 添加可继承 allow ACE（icacls 不接受未知 SID）。"""
+    """用 Win32 ACL API 给合成限制 SID 添加可继承 allow ACE（icacls 不接受未知 SID）。
+
+    直接复制原 DACL 里的每一条 ACE（保留继承标志），仅移除旧的合成 SID ACE 再追加
+    新 ACE；不用 SetEntriesInAcl 重建，避免在某些 ACL 布局下丢掉原用户/继承 ACE
+    导致写受限令牌的 pass-1（用户自身权限）失败。
+    """
     grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
     key = ("wr-acl", sid, grant_sig)
     if key in _WIN_ACL_CACHE:
@@ -696,18 +701,10 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     LPVOID = ctypes.c_void_p
 
-    class TRUSTEE_W(ctypes.Structure):
-        _fields_ = [("pMultipleTrustee", LPVOID),
-                    ("MultipleTrusteeOperation", wintypes.DWORD),
-                    ("TrusteeForm", wintypes.DWORD),
-                    ("TrusteeType", wintypes.DWORD),
-                    ("ptstrName", LPVOID)]
-
-    class EXPLICIT_ACCESS_W(ctypes.Structure):
-        _fields_ = [("grfAccessPermissions", wintypes.DWORD),
-                    ("grfAccessMode", wintypes.DWORD),
-                    ("grfInheritance", wintypes.DWORD),
-                    ("Trustee", TRUSTEE_W)]
+    class ACL_HEADER(ctypes.Structure):
+        _fields_ = [("AclRevision", ctypes.c_ubyte), ("Sbz1", ctypes.c_ubyte),
+                    ("AclSize", ctypes.c_ushort), ("AceCount", ctypes.c_ushort),
+                    ("Sbz2", ctypes.c_ushort)]
 
     adv.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(LPVOID)]
     adv.ConvertStringSidToSidW.restype = wintypes.BOOL
@@ -717,14 +714,20 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID),
         ctypes.POINTER(LPVOID)]
     adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
-    adv.SetEntriesInAclW.argtypes = [
-        wintypes.ULONG, ctypes.POINTER(EXPLICIT_ACCESS_W), LPVOID,
-        ctypes.POINTER(LPVOID)]
-    adv.SetEntriesInAclW.restype = wintypes.DWORD
     adv.SetNamedSecurityInfoW.argtypes = [
         wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
         LPVOID, LPVOID, LPVOID, LPVOID]
     adv.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    adv.GetLengthSid.argtypes = [LPVOID]
+    adv.GetLengthSid.restype = wintypes.DWORD
+    adv.GetAce.argtypes = [LPVOID, wintypes.DWORD, ctypes.POINTER(LPVOID)]
+    adv.GetAce.restype = wintypes.BOOL
+    adv.InitializeAcl.argtypes = [LPVOID, wintypes.DWORD, wintypes.DWORD]
+    adv.InitializeAcl.restype = wintypes.BOOL
+    adv.AddAce.argtypes = [LPVOID, wintypes.DWORD, wintypes.DWORD, LPVOID, wintypes.DWORD]
+    adv.AddAce.restype = wintypes.BOOL
+    adv.EqualSid.argtypes = [LPVOID, LPVOID]
+    adv.EqualSid.restype = wintypes.BOOL
     k32.LocalFree.argtypes = [LPVOID]
     k32.LocalFree.restype = LPVOID
 
@@ -733,6 +736,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         raise RuntimeError(f"invalid restricted SID {sid}: "
                            f"winerror {ctypes.get_last_error()}")
     try:
+        sid_len = int(adv.GetLengthSid(psid))
+        sid_bytes = ctypes.string_at(psid.value, sid_len)
         for g in plan["grants"]:
             p = g["path"]
             try:
@@ -747,24 +752,53 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                 p, 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
             if rc != 0:
                 raise RuntimeError(f"GetNamedSecurityInfoW failed for {p}: winerror {rc}")
-            ea = EXPLICIT_ACCESS_W()
-            ea.grfAccessPermissions = 0x1301BF if g.get("rights") == "M" else 0x1200A9
-            ea.grfAccessMode = 2          # SET_ACCESS: replace ACEs for this trustee
-            ea.grfInheritance = 3         # SUB_CONTAINERS_AND_OBJECTS_INHERIT
-            ea.Trustee.pMultipleTrustee = None
-            ea.Trustee.MultipleTrusteeOperation = 0
-            ea.Trustee.TrusteeForm = 0    # TRUSTEE_IS_SID
-            ea.Trustee.TrusteeType = 0    # TRUSTEE_IS_UNKNOWN
-            ea.Trustee.ptstrName = psid.value
-            new_dacl = LPVOID()
-            rc2 = adv.SetEntriesInAclW(1, ctypes.byref(ea), p_dacl, ctypes.byref(new_dacl))
             try:
-                if rc2 != 0:
-                    raise RuntimeError(f"SetEntriesInAclW failed for {p}: winerror {rc2}")
-                rc3 = adv.SetNamedSecurityInfoW(p, 1, 4, None, None, new_dacl, None)
+                if not p_dacl.value:
+                    raise RuntimeError(f"null DACL for {p}")
+                hdr = ACL_HEADER.from_address(p_dacl.value)
+                keep: list[bytes] = []
+                for idx in range(int(hdr.AceCount)):
+                    pa = LPVOID()
+                    if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                        raise RuntimeError(f"GetAce failed for {p}[{idx}]")
+                    hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+                    ace_type = int(hb[0])
+                    ace_size = int(hb[2]) | (int(hb[3]) << 8)
+                    if ace_size < 4:
+                        raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
+                    raw = ctypes.string_at(pa.value, ace_size)
+                    # ACCESS_ALLOWED_ACE(0) / ACCESS_DENIED_ACE(1): SID at offset 8
+                    if (ace_type in (0, 1) and ace_size >= 8
+                            and adv.EqualSid(LPVOID(pa.value + 8), psid)):
+                        continue
+                    keep.append(raw)
+                mask = 0x1301BF if g.get("rights") == "M" else 0x1200A9
+                ace_size = 8 + sid_len
+                new_ace = bytearray(ace_size)
+                new_ace[0] = 0                    # ACCESS_ALLOWED_ACE_TYPE
+                new_ace[1] = 3                    # OI | CI
+                new_ace[2:4] = ace_size.to_bytes(2, "little")
+                new_ace[4:8] = mask.to_bytes(4, "little")
+                new_ace[8:] = sid_bytes
+                total = 8 + sum(len(a) for a in keep) + ace_size
+                acl_buf = ctypes.create_string_buffer(total)
+                acl_addr = ctypes.c_void_p(ctypes.addressof(acl_buf))
+                if not adv.InitializeAcl(acl_addr, total, 2):
+                    raise RuntimeError(f"InitializeAcl failed for {p}: "
+                                       f"winerror {ctypes.get_last_error()}")
+                for raw in keep:
+                    rb = ctypes.create_string_buffer(raw, len(raw))
+                    if not adv.AddAce(acl_addr, 2, 0xFFFFFFFF,
+                                      ctypes.c_void_p(ctypes.addressof(rb)), len(raw)):
+                        raise RuntimeError(f"AddAce(copy) failed for {p}: "
+                                           f"winerror {ctypes.get_last_error()}")
+                rb = ctypes.create_string_buffer(bytes(new_ace), ace_size)
+                if not adv.AddAce(acl_addr, 2, 0xFFFFFFFF,
+                                  ctypes.c_void_p(ctypes.addressof(rb)), ace_size):
+                    raise RuntimeError(f"AddAce(grant) failed for {p}: "
+                                       f"winerror {ctypes.get_last_error()}")
+                rc3 = adv.SetNamedSecurityInfoW(p, 1, 4, None, None, acl_addr, None)
             finally:
-                if new_dacl.value:
-                    k32.LocalFree(new_dacl)
                 if p_sd.value:
                     k32.LocalFree(p_sd)
             if rc3 != 0:

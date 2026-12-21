@@ -1408,6 +1408,41 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertTrue(good.get("ok"), good)
         self.assertIn("RSTR_TOOL_OK", good.get("output", ""))
 
+    def test_token_grants_preserve_normal_user_write(self):
+        """ACL 授权后非管理员（LUA 过滤）令牌仍应能写 workspace（pass-1 用户 ACE 未丢）。"""
+        import ctypes
+        import sandbox_win
+        try:
+            import winreg  # noqa: F401  (Windows-only guard)
+        except ImportError:
+            self.skipTest("Windows only")
+        ws_dir = self.ws / "workspace"
+        plan = self.sandbox.windows_launch_plan(
+            [sys.executable, "-c", "pass"], self.ws)
+        sid = self.sandbox.windows_restricted_sid(plan["profile_name"])
+        self.sandbox._apply_windows_token_grants(plan, sid)
+        libs = sandbox_win._load()
+        k32, adv = libs["k32"], libs["adv"]
+        htok = sandbox_win.HANDLE()
+        self.assertTrue(adv.OpenProcessToken(
+            k32.GetCurrentProcess(), sandbox_win.TOKEN_ALL_ACCESS,
+            ctypes.byref(htok)), ctypes.get_last_error())
+        hres = sandbox_win.HANDLE()
+        try:
+            if not adv.CreateRestrictedToken(
+                    htok, 0x4, 0, None, 0, None, 0, None, ctypes.byref(hres)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            k32.CloseHandle(htok)
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "cmd.exe")
+        rc = sandbox_win._spawn_and_wait(
+            [cmd, "/c", "echo LUA_WROTE> lua_write.txt"], str(ws_dir),
+            dict(os.environ), token=int(hres.value))
+        self.assertEqual(rc, 0)
+        self.assertEqual((ws_dir / "lua_write.txt").read_text(
+            encoding="utf-8", errors="replace").strip(), "LUA_WROTE")
+
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
 class StrictSandboxTests(Base):
