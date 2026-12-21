@@ -13,9 +13,9 @@ L1（按平台）：
     AppContainer 不可用时降级为受限令牌（DISABLE_MAX_PRIVILEGE | SANDBOX_INERT
     + 限制 SID 列表）：读写都要同时通过当前用户与限制 SID 检查，只对 workspace、
     专用临时目录、额外授权目录和 Python 运行时授予合成限制 SID；系统目录仅靠
-    ALL APPLICATION / ALL RESTRICTED APPLICATION PACKAGES 只读放行；`.env`、
-    审计目录、程序源码和用户禁止文件夹不授予任何限制 SID（位于授权目录内部时
-    还会移除继承/显式 ACE 并保护 DACL）。实际启动由 sandbox_win.py 完成。
+    BUILTIN\\Users 的只读/执行 ACE 放行；`.env`、审计目录、程序源码和用户禁止
+    文件夹不授予任何限制 SID（位于授权目录内部时还会保护 DACL 并移除 Users/
+    合成 SID ACE）。实际启动由 sandbox_win.py 完成。
 
 设计约束：
   * 只作用于执行类子进程（run_bash / run_cmd / run_python / spawn_job），
@@ -705,10 +705,9 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
        SYSTEM/Administrators/OWNER RIGHTS，缺少用户 SID ACE 时 pass-1 会失败）。
     2) 对启动计划里的 denies（`.env`、审计/会话/日志、禁止文件夹等）：
        保护该路径的 DACL（PROTECTED_DACL，复制现有 ACE 为显式并清除继承标志），
-       移除其中合成 SID 以及限制列表里的 ALL APPLICATION PACKAGES /
-       ALL RESTRICTED APPLICATION PACKAGES 的 allow ACE。这样即使受保护路径
-       位于已授权目录（或本身带通用读权限），降级子进程的 pass-2 也拿不到任何
-       限制 SID，读写都被内核拒绝；普通用户/GUI 的 ACE 保持不变。
+       移除其中合成 SID 以及限制列表里的 BUILTIN\\Users 的 allow ACE。这样即使
+       受保护路径位于已授权目录（或本身带通用读权限），降级子进程的 pass-2 也
+       拿不到任何限制 SID，读写都被内核拒绝；普通用户/GUI 的 ACE 保持不变。
     """
     import ctypes
     from ctypes import wintypes
@@ -789,10 +788,9 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
             k32.LocalFree(psid)
 
     sid_bytes = _sid_bytes(sid)
-    # 与 sandbox_win.py 限制列表一致的系统可读 SID：受保护路径不允许它们放行
+    # 与 sandbox_win.py 限制列表一致的系统可读 SID：受保护路径不允许它放行
     restricted_system_sids = {
-        _sid_bytes("S-1-15-2-1"),   # ALL APPLICATION PACKAGES
-        _sid_bytes("S-1-15-2-2"),   # ALL RESTRICTED APPLICATION PACKAGES
+        _sid_bytes("S-1-5-32-545"),   # BUILTIN\Users
     }
     deny_sids = {sid_bytes} | restricted_system_sids
 

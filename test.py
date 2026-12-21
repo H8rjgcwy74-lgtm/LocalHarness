@@ -1431,6 +1431,11 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         blocked = self.ws.resolve() / "workspace" / "blocked"
         blocked.mkdir(parents=True, exist_ok=True)
         (blocked / "secret.txt").write_text("BLOCKED_SECRET", encoding="utf-8")
+        # 额外给禁止文件夹一条 Users 通用读 ACE：保护 DACL 必须移除该 ACE
+        grant = subprocess.run(
+            ["icacls", str(blocked), "/grant", "*S-1-5-32-545:(OI)(CI)RX", "/Q"],
+            capture_output=True, text=True, errors="replace", timeout=30)
+        self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
         self._vals["HARNESS_DENY_DIRS"] = json.dumps(
             [{"path": str(blocked), "recursive": True}])
         secret_file = self.ws.resolve() / "workspace" / "blocked_write.txt"
@@ -1465,6 +1470,49 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertNotIn("def protected_paths", out)
         self.assertEqual(secret_file.read_text(encoding="utf-8"), "WS_OK")
         self.assertFalse((blocked / "w.txt").exists())
+
+    def test_restricted_extra_folders_keep_readonly_boundary(self):
+        """受限令牌降级下额外授权目录：可写项可读写，只读项只读不可写。"""
+        extra = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_rstr_extra_"))
+        ro = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_rstr_ro_"))
+        try:
+            (ro / "r.txt").write_text("RO_DATA", encoding="utf-8")
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps([
+                {"path": str(extra), "read_only": False},
+                {"path": str(ro), "read_only": True}])
+            ef = extra / "out.txt"
+            code = (
+                "import pathlib\n"
+                "print('RO_READ=' + pathlib.Path(r'" + str(ro / 'r.txt')
+                + "').read_text())\n"
+                "pathlib.Path(r'" + str(ef) + "').write_text('EXTRA_OK')\n"
+                "print('EXTRA_READ=' + pathlib.Path(r'" + str(ef) + "').read_text())\n"
+            )
+            r = self._run_restricted([sys.executable, "-c", code])
+            self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+            self.assertIn("RO_READ=RO_DATA", r.stdout)
+            self.assertIn("EXTRA_READ=EXTRA_OK", r.stdout)
+            self.assertEqual(ef.read_text(encoding="utf-8"), "EXTRA_OK")
+            code_ro = ("open(r'" + str(ro / "w.txt") + "', 'w').write('NO')")
+            r2 = self._run_restricted([sys.executable, "-c", code_ro])
+            self.assertNotEqual(r2.returncode, 0, (r2.stdout + r2.stderr)[-600:])
+            self.assertFalse((ro / "w.txt").exists())
+            # 可写改只读后必须收回写权限（旧合成 SID ACE 必须被替换而非叠加）
+            self._vals["HARNESS_SANDBOX_EXTRA_DIRS"] = json.dumps([
+                {"path": str(extra), "read_only": True},
+                {"path": str(ro), "read_only": True}])
+            r3 = self._run_restricted(
+                [sys.executable, "-c", "open(r'" + str(extra / "w2.txt")
+                 + "', 'w').write('NO')"])
+            self.assertNotEqual(r3.returncode, 0, (r3.stdout + r3.stderr)[-600:])
+            self.assertFalse((extra / "w2.txt").exists())
+            r4 = self._run_restricted(
+                [sys.executable, "-c", "print(open(r'" + str(ef) + "').read())"])
+            self.assertEqual(r4.returncode, 0, (r4.stdout + r4.stderr)[-600:])
+            self.assertIn("EXTRA_OK", r4.stdout)
+        finally:
+            shutil.rmtree(extra, ignore_errors=True)
+            shutil.rmtree(ro, ignore_errors=True)
 
     def test_restricted_main_interpreter_runs(self):
         """主解释器/venv 的运行时目录必须在 restricted 计划里获得只读授权。"""

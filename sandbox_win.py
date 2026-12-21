@@ -12,11 +12,11 @@
     internetClient / privateNetworkClientServer 能力）启动低权限容器；文件授权
     由 sandbox.py 用 icacls 授予 workspace / 专用临时目录 / Python 运行时；
   * 受限令牌：CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT)
-    并附带限制 SID 列表（登录 SID、ALL APPLICATION PACKAGES、ALL RESTRICTED
-    APPLICATION PACKAGES、合成工作区 SID）。读和写都要同时通过 pass-1（当前用户）
-    与 pass-2（限制 SID）检查：该合成 SID 只被授予 workspace / 临时目录 / 额外
-    目录 / Python 运行时，系统目录靠 ALL APPLICATION PACKAGES 只读放行；`.env`、
-    审计目录、程序源码和用户禁止文件夹不授予任何限制 SID，因此读写都由内核拒绝；
+    并附带限制 SID 列表（登录 SID、BUILTIN\\Users、合成工作区 SID）。读和写都要
+    同时通过 pass-1（当前用户）与 pass-2（限制 SID）检查：该合成 SID 只被授予
+    workspace / 临时目录 / 额外目录 / Python 运行时，系统目录靠 BUILTIN\\Users
+    的只读/执行 ACE 放行；`.env`、审计目录、程序源码和用户禁止文件夹不授予任何
+    限制 SID（位于授权目录内时保护 DACL 并移除 Users/合成 SID ACE），读写都由内核拒绝；
   * Job Object：KILL_ON_JOB_CLOSE，做进程树可靠管理与强杀。
 
 本文件也可在非 Windows 上 import（仅纯函数部分，供单元测试）。
@@ -49,8 +49,7 @@ INFINITE = 0xFFFFFFFF
 TOKEN_ALL_ACCESS = 0x000F01FF
 DISABLE_MAX_PRIVILEGE = 0x00000001
 SANDBOX_INERT = 0x00000002
-ALL_APPLICATION_PACKAGES_SID = "S-1-15-2-1"
-ALL_RESTRICTED_APPLICATION_PACKAGES_SID = "S-1-15-2-2"
+USERS_SID = "S-1-5-32-545"
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 STD_ERROR_HANDLE = -12
@@ -446,18 +445,18 @@ def _token_logon_sid(htok, libs, holders: list) -> int:
 def _make_restricted_token(sid_str: str) -> int:
     """当前进程令牌的受限版本：删除特权 + 读写双向限制 SID 列表。
 
-    限制列表包含 [登录 SID, ALL APPLICATION PACKAGES, ALL RESTRICTED APPLICATION
-    PACKAGES, 合成工作区 SID]：
+    限制列表包含 [登录 SID, BUILTIN\\Users, 合成工作区 SID]：
       * 登录 SID 用于访问会话窗口站/桌面与早期 DLL 初始化保活；
-      * ALL APPLICATION / ALL RESTRICTED APPLICATION PACKAGES 只命中 Windows 系统
-        目录（C:\\Windows、Program Files 等）的只读/执行 ACE，让系统 DLL、cmd.exe
-        在不授予普通用户/Everyone SID 的情况下仍可加载；
+      * BUILTIN\\Users 只命中 Windows 系统目录（C:\\Windows、Program Files 等）
+        的只读/执行 ACE，让系统 DLL、cmd.exe 在不使用 Everyone / 普通用户 SID
+        的情况下仍可加载；
       * 合成 SID 只由 sandbox.py 用 Win32 ACL API 授予 workspace、专用临时目录、
         额外授权目录与 Python 运行时；`.env`、审计目录、程序源码、用户禁止文件夹
-        不授予它，因此读写都被 pass-2 拒绝。
-    故意不包含 Everyone / Users / 当前用户 / Authenticated Users：否则带通用读权限
-    的 `.env`、程序源码或禁止文件夹会绕过读隔离。也不叠加 LUA_TOKEN（会触发旧的
-    访问检查兼容问题）。
+        不授予它，位于授权目录内时 sandbox.py 还会保护 DACL 并移除 Users/合成 SID
+        ACE，因此读写都被 pass-2 拒绝。
+    不包含 Everyone / Authenticated Users / 当前用户：减少通用读权限面；也不叠加
+    LUA_TOKEN（会触发旧的访问检查兼容问题）。Capability SID（S-1-15-2-*）不能作为
+    限制 SID（CreateRestrictedToken 会返回 ERROR_INVALID_PARAMETER 87）。
     """
     if not sid_str:
         raise ValueError("missing restricted SID")
@@ -474,12 +473,10 @@ def _make_restricted_token(sid_str: str) -> int:
     try:
         rsid = _sid_from_string(sid_str)
         owned_sids.append(rsid)
-        aap = _sid_from_string(ALL_APPLICATION_PACKAGES_SID)
-        owned_sids.append(aap)
-        arap = _sid_from_string(ALL_RESTRICTED_APPLICATION_PACKAGES_SID)
-        owned_sids.append(arap)
+        users = _sid_from_string(USERS_SID)
+        owned_sids.append(users)
         logon = _token_logon_sid(htok, libs, holders)
-        sid_ptrs = [p for p in (logon, aap, arap, rsid) if p]
+        sid_ptrs = [p for p in (logon, users, rsid) if p]
         arr = (SID_AND_ATTRIBUTES * len(sid_ptrs))()
         for i, p in enumerate(sid_ptrs):
             arr[i].Sid = p
