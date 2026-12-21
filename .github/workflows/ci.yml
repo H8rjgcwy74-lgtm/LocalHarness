@@ -88,7 +88,7 @@ jobs:
       - name: Run Windows sandbox tests (AppContainer)
         env:
           HARNESS_SKIP_GUI: "1"
-        run: python -m unittest -v test.WindowsSandboxPlanTests test.WindowsSandboxTests
+        run: python -m unittest -v test.WindowsSandboxPlanTests test.WindowsSandboxTests test.WindowsRestrictedSandboxTests
 
   gui-smoke:
     name: Tk smoke (macOS)

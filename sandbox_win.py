@@ -579,22 +579,23 @@ def _opt(args: list[str], name: str, default: str = "") -> str:
     return default
 
 
-def _probe(provider: str, profile: str = "") -> int:
+def _probe(provider: str, profile: str = "", workspace: str = "") -> int:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     sysdir = os.path.join(sysroot, "System32")
     cmd = os.path.join(sysdir, "cmd.exe")
     if not os.path.isfile(cmd):
         raise OSError(f"cmd.exe not found at {cmd}")
+    cwd = workspace if workspace and os.path.isdir(workspace) else sysdir
     env = dict(os.environ)
     argv = [cmd, "/c", "exit", "0"]
     if provider == "appcontainer":
         if not profile:
             raise ValueError("--profile is required for the appcontainer probe")
         sid = ensure_profile(profile)
-        rc = _spawn_and_wait(argv, sysdir, env, sid_str=sid)
+        rc = _spawn_and_wait(argv, cwd, env, sid_str=sid)
     elif provider == "restricted":
         token = _make_restricted_low_token()
-        rc = _spawn_and_wait(argv, sysdir, env, token=token)
+        rc = _spawn_and_wait(argv, cwd, env, token=token)
     else:
         raise ValueError(f"unknown provider: {provider}")
     if rc != 0:
@@ -611,7 +612,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args[0] == "--probe":
             provider = args[1] if len(args) > 1 else "appcontainer"
-            return _probe(provider, _opt(args, "--profile", ""))
+            return _probe(provider, _opt(args, "--profile", ""),
+                          _opt(args, "--workspace", ""))
         if args[0] == "--config" and len(args) >= 2:
             path = args[1]
             with open(path, "r", encoding="utf-8") as f:

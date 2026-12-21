@@ -785,6 +785,57 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         merged = sandbox_win.merge_launch_env({"A": "1"}, {"TEMP": "T", "TMP": "T2"})
         self.assertEqual(merged, {"A": "1", "TEMP": "T", "TMP": "T2"})
 
+    def test_probe_applies_acl_and_uses_workspace(self):
+        """AppContainer 自检必须先套用真实授权计划，并在 workspace 内启动命令。"""
+        import sandbox
+        import sandbox_win
+        ws = self.ws.resolve()
+        calls = {}
+        fake_ok = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        def fake_acl(plan, sid):
+            calls["plan"] = plan
+            calls["sid"] = sid
+
+        def fake_run(argv, **kw):
+            calls["argv"] = argv
+            calls["kw"] = kw
+            return fake_ok
+
+        with mock.patch.object(sandbox_win, "ensure_profile",
+                               return_value="S-1-15-2-9-9"), \
+                mock.patch.object(sandbox, "_apply_windows_acl", side_effect=fake_acl), \
+                mock.patch.object(sandbox.subprocess, "run", side_effect=fake_run):
+            eff, prov, detail = sandbox._win_probe(ws)
+        self.assertEqual((eff, prov), ("appcontainer", "appcontainer"), detail)
+        self.assertEqual(calls["sid"], "S-1-15-2-9-9")
+        plan = calls["plan"]
+        self.assertIn(ws / "workspace", [pathlib.Path(g["path"]) for g in plan["grants"]])
+        argv = calls["argv"]
+        self.assertIn("--workspace", argv)
+        self.assertEqual(argv[argv.index("--workspace") + 1], plan["cwd"])
+        self.assertEqual(calls["kw"]["env"].get("TEMP"), plan["temp"])
+
+        # 授权失败时不得误报 AppContainer 可用，应回退受限令牌探测
+        runs = []
+
+        def fail_acl(_plan, _sid):
+            raise RuntimeError("acl boom")
+
+        def run_restricted(argv, **kw):
+            runs.append(argv)
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(sandbox_win, "ensure_profile",
+                               return_value="S-1-15-2-9-9"), \
+                mock.patch.object(sandbox, "_apply_windows_acl", side_effect=fail_acl), \
+                mock.patch.object(sandbox.subprocess, "run", side_effect=run_restricted):
+            eff2, prov2, detail2 = sandbox._win_probe(ws)
+        self.assertEqual((eff2, prov2), ("restricted", "restricted"), detail2)
+        self.assertIn("acl boom", detail2)
+        self.assertEqual(len(runs), 1)
+        self.assertIn("restricted", runs[0])
+
 
 class StrictSandboxPlanTests(unittest.TestCase):
     """Unix strict（仅工作区 + 许可文件夹）allowlist 计划/配置（纯逻辑，全平台可跑）。"""
@@ -1003,6 +1054,14 @@ class WindowsSandboxTests(Base):
         (self.ws / "audit").mkdir(exist_ok=True)
         (self.ws / "audit" / "secret.txt").write_text("TOPSECRET_AUDIT", encoding="utf-8")
         (self._ud / ".env").write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+        st = self.sandbox.status(self.ws, self._vals)
+        if st.provider != "appcontainer":
+            # 本机不支持 AppContainer 时会降级为受限令牌（不隔离读），
+            # 下面这些按默认拒绝编写的断言不适用；降级路径由
+            # WindowsRestrictedSandboxTests 单独验证。
+            detail = st.detail
+            self.tearDown()          # setUp 里 skip 时 unittest 不会再调 tearDown
+            self.skipTest(f"AppContainer unavailable on this machine: {detail}")
 
     def tearDown(self):
         self.sandbox.clear_cache()
@@ -1197,6 +1256,67 @@ class WindowsSandboxTests(Base):
         out2 = ag._run_exec(code, "win-bg-2", None,
                             {"language": "python", "timeout": 20})
         self.assertNotIn("TOPSECRET_AUDIT", out2)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows sandbox only")
+class WindowsRestrictedSandboxTests(Base):
+    """Windows 受限令牌 + 低完整性降级路径：只在 AppContainer 不可用时运行。"""
+
+    VALS = dict(WindowsSandboxTests.VALS)
+
+    def setUp(self):
+        super().setUp()
+        import app_paths
+        import config_store
+        import sandbox
+        self.app_paths = app_paths
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self._ud = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_rst_ud_"))
+        self._old_ud = app_paths.user_dir
+        self._old_read = config_store.read_values
+        app_paths.user_dir = lambda: self._ud
+        self._vals = dict(config_store.DEFAULTS)
+        self._vals.update(self.VALS)
+        config_store.read_values = lambda *a, **k: dict(self._vals)
+        sandbox.clear_cache()
+        (self.ws / "workspace").mkdir(exist_ok=True)
+        self.st = self.sandbox.status(self.ws, self._vals)
+        if self.st.provider != "restricted":
+            provider = self.st.provider
+            self.tearDown()          # setUp 里 skip 时 unittest 不会再调 tearDown
+            self.skipTest(f"restricted-token fallback not active (provider={provider})")
+
+    def tearDown(self):
+        self.sandbox.clear_cache()
+        self.app_paths.user_dir = self._old_ud
+        self.config_store.read_values = self._old_read
+        shutil.rmtree(self._ud, ignore_errors=True)
+        super().tearDown()
+
+    def test_fallback_workspace_write_and_medium_integrity_block(self):
+        self.assertEqual(self.st.effective, "restricted")
+        self.assertIn("does not isolate reads", self.st.detail)
+        tools = {getattr(t, "name", ""): t for t in hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_exec=True,
+            confirm_fn=lambda kind, detail: True)}
+        py = tools["run_python"]
+        good = py.invoke({"code": "print('RESTRICTED_OK')"})
+        self.assertTrue(good.get("ok"), good)
+        self.assertIn("RESTRICTED_OK", good.get("output", ""))
+        out_file = self.ws.resolve() / "workspace" / "out.txt"
+        wr = py.invoke(
+            {"code": "open(r'" + str(out_file) + "', 'w').write('WROTE')"})
+        self.assertTrue(wr.get("ok"), wr)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "WROTE")
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_med_"))
+        try:
+            bad = py.invoke({"code": "open(r'" + str(outside / "evil.txt")
+                            + "', 'w').write('x')"})
+            self.assertFalse(bad.get("ok"), bad)
+            self.assertFalse((outside / "evil.txt").exists())
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
 
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
@@ -1508,6 +1628,32 @@ class DenyDirTests(Base):
                 hc.safe_resolve(self.ws, "secret")
         finally:
             config_store.deny_dirs = old
+
+    def test_safe_resolve_blocks_link_escape(self):
+        """目录链接逃逸必须被 resolve 拦下；Windows 用无需管理员权限的 junction。"""
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_outside_link_"))
+        (outside / "secret.txt").write_text("LINK_SECRET", encoding="utf-8")
+        link = self.ws / "escape_dir"
+        try:
+            if os.name == "nt":
+                r = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                    capture_output=True, text=True, errors="replace")
+                if r.returncode != 0 or not link.exists():
+                    self.skipTest(f"junction unavailable: {(r.stderr or r.stdout)[:160]}")
+            else:
+                os.symlink(outside, link)
+            with self.assertRaises(PermissionError):
+                hc.safe_resolve(self.ws, "escape_dir/secret.txt")
+            with self.assertRaises(PermissionError):
+                hc.safe_resolve(self.ws, "escape_dir/nonexistent.txt")
+        finally:
+            try:
+                if link.exists() or link.is_symlink():
+                    os.rmdir(link) if os.name == "nt" else link.unlink()
+            except OSError as e:
+                error_log.swallow("test.safe_resolve_link_cleanup", e)
+            shutil.rmtree(outside, ignore_errors=True)
 
     def test_exec_gate_blocks_command_paths(self):
         if os.name == "nt":
@@ -3787,9 +3933,14 @@ class SingleInstanceTests(unittest.TestCase):
             except Exception:
                 holder.kill()
         # 持锁进程退出后锁自动释放；请求文件仍在，新实例可消费
+        # Windows 上 msvcrt 文件锁在子进程退出后可能短暂尚未释放，做有限重试
         a = InstanceLock(d)
+        deadline = time.time() + 2.0
+        while not a.held and time.time() < deadline:
+            if not a.acquire():
+                time.sleep(0.02)
         try:
-            self.assertTrue(a.acquire())
+            self.assertTrue(a.held)
             self.assertTrue(a.consume_show_request())
             self.assertFalse(a.consume_show_request())
         finally:

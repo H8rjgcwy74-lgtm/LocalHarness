@@ -253,7 +253,12 @@ def windows_profile_name(ws: Path) -> str:
 
 
 def _win_probe(ws: Path) -> tuple[str, str, str]:
-    """实际拉起 sandbox_win.py 自检：先试 AppContainer，失败再试受限令牌。"""
+    """实际拉起 sandbox_win.py 自检：先试 AppContainer，失败再试受限令牌。
+
+    AppContainer 自检必须和真实执行一样先套用授权计划（workspace / 临时目录 /
+    运行时只读 + 保护路径拒绝）并在 workspace 里启动命令；否则在没有 icacls
+    授权的情况下探测 cmd.exe，会把“缺授权”误判成“机器不支持 AppContainer”。
+    """
     script = Path(__file__).with_name("sandbox_win.py")
     exe = sys.executable
     if not script.is_file() or not exe:
@@ -261,11 +266,22 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
     env, _removed = sanitize_env(os.environ, [])
     ws_r = _real(ws)
     profile = windows_profile_name(ws_r)
+    probe_cwd = str(ws_r / "workspace")
     try:
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "cmd.exe")
+        plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r, extra_entries=[])
+        import sandbox_win
+        sid = sandbox_win.ensure_profile(plan["profile_name"])
+        _apply_windows_acl(plan, sid)
+        profile = plan["profile_name"]
+        probe_cwd = str(plan["cwd"])
+        probe_env = dict(env)
+        probe_env.update(plan.get("extra_env") or {})
         r = subprocess.run(
             [exe, str(script), "--probe", "appcontainer",
-             "--profile", profile, "--workspace", str(ws_r)],
-            capture_output=True, timeout=25, env=env)
+             "--profile", profile, "--workspace", probe_cwd],
+            capture_output=True, timeout=25, env=probe_env)
         if r.returncode == 0:
             return ("appcontainer", "appcontainer", "Windows AppContainer")
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
@@ -275,7 +291,8 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
     try:
         r = subprocess.run(
-            [exe, str(script), "--probe", "restricted", "--workspace", str(ws_r)],
+            [exe, str(script), "--probe", "restricted",
+             "--workspace", probe_cwd if os.path.isdir(probe_cwd) else str(ws_r)],
             capture_output=True, timeout=25, env=env)
         if r.returncode == 0:
             return ("restricted", "restricted",
