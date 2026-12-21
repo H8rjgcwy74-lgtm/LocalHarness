@@ -1397,6 +1397,12 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertNotEqual(r2.returncode, 0, (r2.stdout + r2.stderr)[-600:])
         self.assertFalse(outside_file.exists())
 
+    def test_restricted_main_interpreter_runs(self):
+        """主解释器/venv 的运行时目录必须在 restricted 计划里获得只读授权。"""
+        r = self._run_restricted([sys.executable, "-c", "print('RSTR_MAIN_OK')"])
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-600:])
+        self.assertIn("RSTR_MAIN_OK", r.stdout)
+
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")
 class StrictSandboxTests(Base):

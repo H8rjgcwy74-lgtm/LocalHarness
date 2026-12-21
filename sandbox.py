@@ -786,8 +786,9 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     """
     if os.name != "nt" or st.provider not in ("appcontainer", "restricted"):
         return list(argv), None
-    plan = windows_launch_plan(
-        argv, ws, env_path, include_runtime=(st.provider == "appcontainer"))
+    # 运行时只读授权对 AppContainer 与写受限令牌都必需：解释器/venv 需要读取
+    # 自己的运行时目录（pyvenv.cfg、stdlib、DLL）；写权限仍只给 workspace/temp。
+    plan = windows_launch_plan(argv, ws, env_path)
     if plan.get("extra_errors"):
         raise RuntimeError("Windows sandbox extra folders: "
                            + "; ".join(plan["extra_errors"]))
