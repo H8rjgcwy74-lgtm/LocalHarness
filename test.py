@@ -609,6 +609,19 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         finally:
             shutil.rmtree(other, ignore_errors=True)
 
+    def test_restricted_sid_is_stable_and_well_formed(self):
+        import sandbox
+        name = sandbox.windows_profile_name(self.ws)
+        sid = sandbox.windows_restricted_sid(name)
+        self.assertEqual(sid, sandbox.windows_restricted_sid(name))
+        self.assertTrue(sid.startswith("S-1-5-21-"))
+        parts = sid.split("-")
+        self.assertEqual(parts[:4], ["S", "1", "5", "21"])
+        self.assertEqual(len(parts[4:]), 4)
+        for part in parts[4:]:
+            self.assertLessEqual(int(part), 0xFFFFFFFF)
+        self.assertNotEqual(sid, sandbox.windows_restricted_sid(name + "-other"))
+
     def test_launch_plan_grants_only_safe_roots_and_denies_blocked_subdir(self):
         import sandbox
         ws = self.ws.resolve()
@@ -693,8 +706,6 @@ class WindowsSandboxPlanTests(unittest.TestCase):
             rights = {(g["why"], g["path"]): g["rights"] for g in plan["grants"]}
             self.assertEqual(rights.get(("extra", str(extra))), "M")
             self.assertEqual(rights.get(("extra_ro", str(ro))), "RX")
-            self.assertIn(str(extra), plan["low_integrity"])
-            self.assertNotIn(str(ro), plan["low_integrity"])
 
             blocked = extra / "secret"
             blocked.mkdir()
@@ -742,7 +753,8 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(sandbox.exec_cwd(ws, st_ac, "/fallback"),
                          str(ws / "workspace"))
         st_rs = sandbox.SandboxStatus("narrow", "restricted", "restricted", "test")
-        self.assertEqual(sandbox.exec_cwd(ws, st_rs, "/fallback"), "/fallback")
+        self.assertEqual(sandbox.exec_cwd(ws, st_rs, "/fallback"),
+                         str(ws / "workspace"))
         st_mac = sandbox.SandboxStatus("narrow", "narrow", "seatbelt", "macOS")
         self.assertEqual(sandbox.exec_cwd(ws, st_mac, "/fallback"), "/fallback")
 
@@ -811,6 +823,8 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(calls["sid"], "S-1-15-2-9-9")
         plan = calls["plan"]
         self.assertIn(ws / "workspace", [pathlib.Path(g["path"]) for g in plan["grants"]])
+        # 自检只授权 workspace/temp，不修改 Python 运行时目录 ACL
+        self.assertFalse([g for g in plan["grants"] if g.get("why") == "runtime"])
         argv = calls["argv"]
         self.assertIn("--workspace", argv)
         self.assertEqual(argv[argv.index("--workspace") + 1], plan["cwd"])
@@ -1260,7 +1274,7 @@ class WindowsSandboxTests(Base):
 
 @unittest.skipUnless(os.name == "nt", "Windows sandbox only")
 class WindowsRestrictedSandboxTests(Base):
-    """Windows 受限令牌 + 低完整性降级路径：只在 AppContainer 不可用时运行。"""
+    """Windows 写受限令牌（WRITE_RESTRICTED + 限制 SID）降级路径：只在 AppContainer 不可用时运行。"""
 
     VALS = dict(WindowsSandboxTests.VALS)
 
@@ -1317,6 +1331,71 @@ class WindowsRestrictedSandboxTests(Base):
             self.assertFalse((outside / "evil.txt").exists())
         finally:
             shutil.rmtree(outside, ignore_errors=True)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows sandbox only")
+class WindowsRestrictedTokenRuntimeTests(Base):
+    """在任意 Windows 上强制走 restricted 启动路径，覆盖 AppContainer 不可用时的降级代码。"""
+
+    VALS = dict(WindowsSandboxTests.VALS)
+
+    def setUp(self):
+        super().setUp()
+        import app_paths
+        import config_store
+        import sandbox
+        self.app_paths = app_paths
+        self.config_store = config_store
+        self.sandbox = sandbox
+        self._ud = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_frst_ud_"))
+        self._old_ud = app_paths.user_dir
+        self._old_read = config_store.read_values
+        app_paths.user_dir = lambda: self._ud
+        self._vals = dict(config_store.DEFAULTS)
+        self._vals.update(self.VALS)
+        config_store.read_values = lambda *a, **k: dict(self._vals)
+        sandbox.clear_cache()
+        (self.ws / "workspace").mkdir(exist_ok=True)
+        (self.ws / "outside").mkdir(exist_ok=True)
+        self.st = sandbox.SandboxStatus(
+            "narrow", "restricted", "restricted", "forced restricted token test")
+
+    def tearDown(self):
+        self.sandbox.clear_cache()
+        self.app_paths.user_dir = self._old_ud
+        self.config_store.read_values = self._old_read
+        shutil.rmtree(self._ud, ignore_errors=True)
+        super().tearDown()
+
+    def _run_restricted(self, argv: list[str], timeout: int = 90):
+        env = hc.exec_env(self._vals)
+        cmd, cleanup = self.sandbox.materialize_launch(argv, self.ws, self.st)
+        try:
+            return subprocess.run(
+                cmd, shell=False, cwd=str(self.ws / "workspace"), env=env,
+                capture_output=True, text=True, errors="replace", timeout=timeout)
+        finally:
+            if cleanup is not None:
+                cleanup()
+
+    def test_restricted_venv_python_runs_and_blocks_medium_write(self):
+        import venv
+        venv_dir = self.ws / "src_venv"
+        venv.EnvBuilder(with_pip=False, symlinks=False).create(str(venv_dir))
+        vpy = venv_dir / "Scripts" / "python.exe"
+        self.assertTrue(vpy.is_file())
+        out_file = self.ws / "workspace" / "rstr_py.txt"
+        code = ("import pathlib; print('RSTR_PY_OK'); "
+                "pathlib.Path(r'" + str(out_file) + "').write_text('PY_WROTE')")
+        r = self._run_restricted([str(vpy), "-c", code])
+        self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-600:])
+        self.assertIn("RSTR_PY_OK", r.stdout)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "PY_WROTE")
+        outside_file = self.ws / "outside" / "evil.txt"
+        code2 = "open(r'" + str(outside_file) + "', 'w').write('NO')"
+        r2 = self._run_restricted([str(vpy), "-c", code2])
+        self.assertNotEqual(r2.returncode, 0, (r2.stdout + r2.stderr)[-600:])
+        self.assertFalse(outside_file.exists())
 
 
 @unittest.skipIf(os.name == "nt", "Unix strict allowlist sandbox only")

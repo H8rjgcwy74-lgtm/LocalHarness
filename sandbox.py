@@ -10,8 +10,9 @@ L1（按平台）：
     allow-list，做不了“只拒子路径”），没有 bwrap 时不启用，由调用方回退确认流。
   * Windows：默认用 AppContainer（内核级低权限容器，默认拒绝，只给 workspace、
     专用临时目录和 Python 运行时授权；icacls 授权见 _apply_windows_acl）；
-    AppContainer 不可用时降级为受限令牌 + 低完整性（只阻止写中等完整性位置，
-    读取隔离有限，README 写明边界）。实际启动由 sandbox_win.py 完成。
+    AppContainer 不可用时降级为写受限令牌（WRITE_RESTRICTED + 限制 SID，只对已用
+    icacls 授予该 SID 的 workspace/临时目录/可写额外目录放行写入；不隔离读，
+    README 写明边界）。实际启动由 sandbox_win.py 完成。
 
 设计约束：
   * 只作用于执行类子进程（run_bash / run_cmd / run_python / spawn_job），
@@ -213,7 +214,6 @@ def looks_like_denial(text: str) -> bool:
 _BWRAP_PROBE: dict[str, bool] = {}
 _WIN_PROBE_CACHE: dict[tuple[str, str], tuple[str, str, str]] = {}
 _WIN_ACL_CACHE: set[tuple] = set()
-_WIN_INTEGRITY_CACHE: set[tuple] = set()
 
 
 def _bwrap_works(path: str) -> bool:
@@ -236,7 +236,6 @@ def clear_cache() -> None:
     _BWRAP_PROBE.clear()
     _WIN_PROBE_CACHE.clear()
     _WIN_ACL_CACHE.clear()
-    _WIN_INTEGRITY_CACHE.clear()
 
 
 # ---------------------------------------------------------------- Windows
@@ -250,6 +249,18 @@ def windows_profile_name(ws: Path) -> str:
            + os.path.normcase(str(_real(app_paths.user_dir()))))
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f"LocalHarness.Exec.{digest}"
+
+
+def windows_restricted_sid(profile_name: str) -> str:
+    """派生写受限令牌使用的稳定限制 SID（合成 SID，不对应任何真实账户）。
+
+    格式类似本地账户 SID（S-1-5-21-...）但不映射到账户；同一 workspace/用户数据
+    目录得到同一 SID。只通过 Win32 ACL API 把 workspace/临时目录/可写额外目录
+    授予它（icacls 不认未知 SID），不会扩大其它用户的权限。
+    """
+    digest = hashlib.sha256(("restricted-write|" + profile_name).encode("utf-8")).digest()
+    parts = [str(int.from_bytes(digest[i:i + 4], "little")) for i in range(0, 16, 4)]
+    return "S-1-5-21-" + "-".join(parts)
 
 
 def _win_probe(ws: Path) -> tuple[str, str, str]:
@@ -266,11 +277,13 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
     env, _removed = sanitize_env(os.environ, [])
     ws_r = _real(ws)
     profile = windows_profile_name(ws_r)
+    rsid = windows_restricted_sid(profile)
     probe_cwd = str(ws_r / "workspace")
     try:
         cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                            "System32", "cmd.exe")
-        plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r, extra_entries=[])
+        plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r,
+                                   extra_entries=[], include_runtime=False)
         import sandbox_win
         sid = sandbox_win.ensure_profile(plan["profile_name"])
         _apply_windows_acl(plan, sid)
@@ -291,13 +304,13 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
     try:
         r = subprocess.run(
-            [exe, str(script), "--probe", "restricted",
+            [exe, str(script), "--probe", "restricted", "--sid", rsid,
              "--workspace", probe_cwd if os.path.isdir(probe_cwd) else str(ws_r)],
             capture_output=True, timeout=25, env=env)
         if r.returncode == 0:
             return ("restricted", "restricted",
-                    "Windows restricted token + low integrity (partial: blocks writes "
-                    "to medium-integrity files, does not isolate reads); " + app_err)
+                    "Windows write-restricted token (partial: blocks writes outside "
+                    "workspace/temp/extra folders, does not isolate reads); " + app_err)
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
         msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:160]
         return ("off", "none",
@@ -320,8 +333,8 @@ def _windows_status(ws: Path, requested: str) -> SandboxStatus:
 
 
 def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
-    """执行类子进程的工作目录：strict / AppContainer 用 workspace（其余目录默认不可访问）。"""
-    if st.provider == "appcontainer" or st.effective == "strict":
+    """执行类子进程的工作目录：strict / Windows 沙箱用 workspace。"""
+    if st.provider in ("appcontainer", "restricted") or st.effective == "strict":
         w = _real(ws) / "workspace"
         try:
             w.mkdir(parents=True, exist_ok=True)
@@ -497,7 +510,8 @@ def sandbox_env_overrides(st: SandboxStatus) -> dict[str, str]:
 
 def windows_launch_plan(argv: list[str], ws: Path,
                         env_path: str | Path | None = None,
-                        extra_entries: list[dict] | None = None) -> dict:
+                        extra_entries: list[dict] | None = None,
+                        include_runtime: bool = True) -> dict:
     """生成 Windows 沙箱启动计划（纯函数，不触碰系统；供测试与 materialize_launch 使用）。
 
     授权口径：
@@ -542,8 +556,9 @@ def windows_launch_plan(argv: list[str], ws: Path,
     for eg in extra_grants:
         add_grant(Path(eg["path"]), eg["rights"], eg["why"])
 
-    for r in _runtime_roots():
-        add_grant(r, "RX", "runtime")
+    if include_runtime:
+        for r in _runtime_roots():
+            add_grant(r, "RX", "runtime")
 
     grant_roots = [Path(g["path"]) for g in grants]
     denies: list[dict] = []
@@ -574,16 +589,10 @@ def windows_launch_plan(argv: list[str], ws: Path,
     argv_s = [str(a) for a in argv]
     cwd = str(workspace)
     extra_env = {"TEMP": str(temp), "TMP": str(temp)}
-    low_integrity = [str(workspace), str(temp)]
-    for g in grants:
-        if g.get("why") == "extra" and g.get("rights") == "M":
-            if g["path"] not in low_integrity:
-                low_integrity.append(g["path"])
     return {
         "profile_name": windows_profile_name(ws_r),
         "grants": grants,
         "denies": denies,
-        "low_integrity": low_integrity,
         "extra_errors": extra_errors,
         "cwd": cwd,
         "temp": str(temp),
@@ -675,23 +684,95 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         _WIN_ACL_CACHE.add(key)
 
 
-def _apply_windows_low_integrity(plan: dict) -> None:
-    paths = tuple(plan.get("low_integrity") or ())
-    key = ("low", paths)
-    if key in _WIN_INTEGRITY_CACHE:
+def _apply_windows_token_grants(plan: dict, sid: str) -> None:
+    """用 Win32 ACL API 给合成限制 SID 添加可继承 allow ACE（icacls 不接受未知 SID）。"""
+    grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
+    key = ("wr-acl", sid, grant_sig)
+    if key in _WIN_ACL_CACHE:
         return
-    for p in paths:
-        try:
-            Path(p).mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
-    for p in paths:
-        if not os.path.exists(p):
-            continue
-        ok, msg = _icacls([p, "/setintegritylevel", "(OI)(CI)Low", "/T", "/Q"])
-        if not ok:
-            raise RuntimeError(f"icacls setintegritylevel failed for {p}: {msg}")
-    _WIN_INTEGRITY_CACHE.add(key)
+    import ctypes
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    LPVOID = ctypes.c_void_p
+
+    class TRUSTEE_W(ctypes.Structure):
+        _fields_ = [("pMultipleTrustee", LPVOID),
+                    ("MultipleTrusteeOperation", wintypes.DWORD),
+                    ("TrusteeForm", wintypes.DWORD),
+                    ("TrusteeType", wintypes.DWORD),
+                    ("ptstrName", LPVOID)]
+
+    class EXPLICIT_ACCESS_W(ctypes.Structure):
+        _fields_ = [("grfAccessPermissions", wintypes.DWORD),
+                    ("grfAccessMode", wintypes.DWORD),
+                    ("grfInheritance", wintypes.DWORD),
+                    ("Trustee", TRUSTEE_W)]
+
+    adv.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(LPVOID)]
+    adv.ConvertStringSidToSidW.restype = wintypes.BOOL
+    adv.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID),
+        ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID),
+        ctypes.POINTER(LPVOID)]
+    adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    adv.SetEntriesInAclW.argtypes = [
+        wintypes.ULONG, ctypes.POINTER(EXPLICIT_ACCESS_W), LPVOID,
+        ctypes.POINTER(LPVOID)]
+    adv.SetEntriesInAclW.restype = wintypes.DWORD
+    adv.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        LPVOID, LPVOID, LPVOID, LPVOID]
+    adv.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    k32.LocalFree.argtypes = [LPVOID]
+    k32.LocalFree.restype = LPVOID
+
+    psid = LPVOID()
+    if not adv.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
+        raise RuntimeError(f"invalid restricted SID {sid}: "
+                           f"winerror {ctypes.get_last_error()}")
+    try:
+        for g in plan["grants"]:
+            p = g["path"]
+            try:
+                Path(p).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
+            if not os.path.isdir(p):
+                raise RuntimeError(f"sandbox grant path is not a directory: {p}")
+            p_dacl = LPVOID()
+            p_sd = LPVOID()
+            rc = adv.GetNamedSecurityInfoW(
+                p, 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
+            if rc != 0:
+                raise RuntimeError(f"GetNamedSecurityInfoW failed for {p}: winerror {rc}")
+            ea = EXPLICIT_ACCESS_W()
+            ea.grfAccessPermissions = 0x1301BF if g.get("rights") == "M" else 0x1200A9
+            ea.grfAccessMode = 2          # SET_ACCESS: replace ACEs for this trustee
+            ea.grfInheritance = 3         # SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            ea.Trustee.pMultipleTrustee = None
+            ea.Trustee.MultipleTrusteeOperation = 0
+            ea.Trustee.TrusteeForm = 0    # TRUSTEE_IS_SID
+            ea.Trustee.TrusteeType = 0    # TRUSTEE_IS_UNKNOWN
+            ea.Trustee.ptstrName = psid.value
+            new_dacl = LPVOID()
+            rc2 = adv.SetEntriesInAclW(1, ctypes.byref(ea), p_dacl, ctypes.byref(new_dacl))
+            try:
+                if rc2 != 0:
+                    raise RuntimeError(f"SetEntriesInAclW failed for {p}: winerror {rc2}")
+                rc3 = adv.SetNamedSecurityInfoW(p, 1, 4, None, None, new_dacl, None)
+            finally:
+                if new_dacl.value:
+                    k32.LocalFree(new_dacl)
+                if p_sd.value:
+                    k32.LocalFree(p_sd)
+            if rc3 != 0:
+                raise RuntimeError(f"SetNamedSecurityInfoW failed for {p}: winerror {rc3}")
+        _WIN_ACL_CACHE.add(key)
+    finally:
+        if psid.value:
+            k32.LocalFree(psid)
 
 
 def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
@@ -705,7 +786,8 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     """
     if os.name != "nt" or st.provider not in ("appcontainer", "restricted"):
         return list(argv), None
-    plan = windows_launch_plan(argv, ws, env_path)
+    plan = windows_launch_plan(
+        argv, ws, env_path, include_runtime=(st.provider == "appcontainer"))
     if plan.get("extra_errors"):
         raise RuntimeError("Windows sandbox extra folders: "
                            + "; ".join(plan["extra_errors"]))
@@ -720,8 +802,10 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
         cfg["provider"] = "appcontainer"
         cfg["sid"] = sid
     else:
-        _apply_windows_low_integrity(plan)
+        sid = windows_restricted_sid(plan["profile_name"])
+        _apply_windows_token_grants(plan, sid)
         cfg["provider"] = "restricted"
+        cfg["restricted_sid"] = sid
     cfg_path = temp / f"launch-{os.getpid()}-{uuid.uuid4().hex}.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     launcher = [sys.executable, str(Path(__file__).with_name("sandbox_win.py")),

@@ -1,18 +1,20 @@
-"""sandbox_win.py — Windows 执行沙箱启动器（AppContainer 首选 / 受限令牌 + 低完整性备用）
+"""sandbox_win.py — Windows 执行沙箱启动器（AppContainer 首选 / 写受限令牌备用）
 
 两种用法（全部由 sandbox.py 调用，不依赖任何第三方预编译沙箱二进制）：
   * --config <json>：读取启动计划 → 在 Windows 沙箱内创建真实子进程（继承本进程
     stdout/stderr）→ 等待退出并返回相同退出码；启动器被杀/退出时 Job Object 的
     KILL_ON_JOB_CLOSE 会把容器内整棵进程树一并回收；
-  * --probe <appcontainer|restricted> [--profile NAME]：自检当前机器能否创建对应
-    沙箱并运行 `cmd /c exit 0`（sandbox.status 用结果选择实际生效模式）。
+  * --probe <appcontainer|restricted> [--profile NAME] [--workspace DIR]：自检当前
+    机器能否创建对应沙箱并运行 `cmd /c exit 0`（sandbox.status 用结果选择实际生效模式）。
 
 隔离实现全部走系统 API（ctypes）：
   * AppContainer：CreateAppContainerProfile + SECURITY_CAPABILITIES（含
     internetClient / privateNetworkClientServer 能力）启动低权限容器；文件授权
     由 sandbox.py 用 icacls 授予 workspace / 专用临时目录 / Python 运行时；
-  * 受限令牌 + 低完整性：CreateRestrictedToken(DISABLE_MAX_PRIVILEGE) + Low IL，
-    仅阻止写中等完整性位置（读取 .env 不由内核拦截，README 已写明边界）；
+  * 写受限令牌：CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED)
+    并附带一个限制 SID；写访问需同时通过限制 SID 检查，只有 sandbox.py 用 icacls
+    授予该 SID 的 workspace / 临时目录 / 可写额外目录可写，其它位置（程序源码、
+    .env、审计目录等）的写入由内核拒绝；读取仍按当前用户权限（不隔离读）；
   * Job Object：KILL_ON_JOB_CLOSE，做进程树可靠管理与强杀。
 
 本文件也可在非 Windows 上 import（仅纯函数部分，供单元测试）。
@@ -37,14 +39,15 @@ SW_HIDE = 0
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 SE_GROUP_ENABLED = 0x00000004
-SE_GROUP_INTEGRITY = 0x00000020
+SE_GROUP_LOGON_ID = 0xC0000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JobObjectExtendedLimitInformation = 9
 WAIT_OBJECT_0 = 0
 INFINITE = 0xFFFFFFFF
 TOKEN_ALL_ACCESS = 0x000F01FF
 DISABLE_MAX_PRIVILEGE = 0x00000001
-TokenIntegrityLevel = 25
+SANDBOX_INERT = 0x00000002
+WRITE_RESTRICTED = 0x00000008
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 STD_ERROR_HANDLE = -12
@@ -57,7 +60,6 @@ OPEN_EXISTING = 3
 HR_ALREADY_EXISTS = 0x800700B7
 INTERNET_CLIENT_SID = "S-1-15-3-1"
 PRIVATE_NETWORK_SID = "S-1-15-3-3"
-LOW_INTEGRITY_SID = "S-1-16-4096"
 
 # ---- ctypes 基础类型（不依赖 wintypes，非 Windows 也能定义）
 HANDLE = ctypes.c_void_p
@@ -103,6 +105,25 @@ class SID_AND_ATTRIBUTES(ctypes.Structure):
     _fields_ = [("Sid", LPVOID), ("Attributes", DWORD)]
 
 
+class TRUSTEE_W(ctypes.Structure):
+    _fields_ = [("pMultipleTrustee", LPVOID),
+                ("MultipleTrusteeOperation", DWORD),
+                ("TrusteeForm", DWORD),
+                ("TrusteeType", DWORD),
+                ("ptstrName", LPVOID)]
+
+
+class EXPLICIT_ACCESS_W(ctypes.Structure):
+    _fields_ = [("grfAccessPermissions", DWORD),
+                ("grfAccessMode", DWORD),
+                ("grfInheritance", DWORD),
+                ("Trustee", TRUSTEE_W)]
+
+
+class TOKEN_DEFAULT_DACL(ctypes.Structure):
+    _fields_ = [("DefaultDacl", LPVOID)]
+
+
 class PROCESS_INFORMATION(ctypes.Structure):
     _fields_ = [("hProcess", HANDLE), ("hThread", HANDLE),
                 ("dwProcessId", DWORD), ("dwThreadId", DWORD)]
@@ -142,10 +163,6 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
         ("PeakProcessMemoryUsed", SIZE_T),
         ("PeakJobMemoryUsed", SIZE_T),
     ]
-
-
-class TOKEN_MANDATORY_LABEL(ctypes.Structure):
-    _fields_ = [("Label", SID_AND_ATTRIBUTES)]
 
 
 # ---------------------------------------------------------------- 纯函数（跨平台可测）
@@ -262,6 +279,12 @@ def _load():
 
     adv.OpenProcessToken.argtypes = [HANDLE, DWORD, ctypes.POINTER(HANDLE)]
     adv.OpenProcessToken.restype = BOOL
+    adv.GetTokenInformation.argtypes = [
+        HANDLE, ctypes.c_int, LPVOID, DWORD, ctypes.POINTER(DWORD)]
+    adv.GetTokenInformation.restype = BOOL
+    adv.SetEntriesInAclW.argtypes = [
+        DWORD, ctypes.POINTER(EXPLICIT_ACCESS_W), LPVOID, ctypes.POINTER(LPVOID)]
+    adv.SetEntriesInAclW.restype = DWORD
     adv.CreateRestrictedToken.argtypes = [
         HANDLE, DWORD, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPVOID,
         ctypes.POINTER(HANDLE)]
@@ -336,8 +359,93 @@ def ensure_profile(name: str) -> str:
         libs["adv"].FreeSid(int(psid.value))
 
 
-def _make_restricted_low_token() -> int:
-    """当前进程令牌的受限版本（去掉特权）+ Low 完整性级别。"""
+def _token_info_buf(adv, htok, cls: int, holders: list) -> ctypes.Array | None:
+    size = DWORD(0)
+    adv.GetTokenInformation(htok, cls, None, 0, ctypes.byref(size))
+    if not size.value:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if not adv.GetTokenInformation(htok, cls, buf, size.value, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    holders.append(buf)
+    return buf
+
+
+def _set_token_default_dacl_user(hres, htok, libs, holders: list) -> None:
+    """把当前用户 SID 的 GENERIC_ALL 并入受限令牌默认 DACL。
+
+    提权父进程的默认 DACL 只有 Administrators/SYSTEM/登录 SID；受限令牌带
+    LUA_TOKEN 后 Administrators 变为 deny-only，子进程早期初始化新建的对象
+    （如 conhost）在 pass-1 无人放行，会以 0xC0000142 死亡。补上用户 SID 即恢复。
+    """
+    adv = libs["adv"]
+    adv.SetEntriesInAclW.argtypes = [
+        DWORD, ctypes.POINTER(EXPLICIT_ACCESS_W), LPVOID, ctypes.POINTER(LPVOID)]
+    adv.SetEntriesInAclW.restype = DWORD
+    ubuf = _token_info_buf(adv, htok, 1, holders)        # TokenUser
+    dbuf = _token_info_buf(adv, htok, 6, holders)        # TokenDefaultDacl
+    if ubuf is None or dbuf is None:
+        return
+    user_sid = int(ctypes.cast(ubuf, ctypes.POINTER(SID_AND_ATTRIBUTES))[0].Sid or 0)
+    old_dacl = int(ctypes.cast(dbuf, ctypes.POINTER(LPVOID))[0] or 0)
+    if not user_sid:
+        return
+    ea = EXPLICIT_ACCESS_W()
+    ea.grfAccessPermissions = 0x10000000          # GENERIC_ALL
+    ea.grfAccessMode = 1                         # GRANT_ACCESS
+    ea.grfInheritance = 0
+    ea.Trustee.pMultipleTrustee = None
+    ea.Trustee.MultipleTrusteeOperation = 0
+    ea.Trustee.TrusteeForm = 0                   # TRUSTEE_IS_SID
+    ea.Trustee.TrusteeType = 0                   # TRUSTEE_IS_UNKNOWN
+    ea.Trustee.ptstrName = user_sid
+    new_acl = LPVOID()
+    old_arg = LPVOID(old_dacl) if old_dacl else None
+    rc = adv.SetEntriesInAclW(1, ctypes.byref(ea), old_arg, ctypes.byref(new_acl))
+    if rc != 0:
+        raise OSError(f"SetEntriesInAclW default DACL failed: winerror {rc}")
+    try:
+        tdl = TOKEN_DEFAULT_DACL()
+        tdl.DefaultDacl = new_acl.value
+        if not adv.SetTokenInformation(hres, 6, ctypes.byref(tdl), ctypes.sizeof(tdl)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        if new_acl.value:
+            libs["k32"].LocalFree(new_acl)
+
+
+def _token_logon_sid(htok, libs, holders: list) -> int:
+    """取出当前进程令牌里的登录 SID（写受限令牌需要它做 DLL 初始化保活）。"""
+    adv = libs["adv"]
+    k32 = libs["k32"]
+    size = DWORD(0)
+    adv.GetTokenInformation(htok, 2, None, 0, ctypes.byref(size))  # TokenGroups
+    if not size.value:
+        return 0
+    buf = ctypes.create_string_buffer(size.value)
+    if not adv.GetTokenInformation(htok, 2, buf, size.value, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    holders.append(buf)
+    count = ctypes.cast(buf, ctypes.POINTER(DWORD))[0]
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    arr = ctypes.cast(ctypes.addressof(buf) + ptr_size,
+                      ctypes.POINTER(SID_AND_ATTRIBUTES))
+    for i in range(int(count)):
+        if (int(arr[i].Attributes) & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID:
+            return int(arr[i].Sid or 0)
+    return 0
+
+
+def _make_write_restricted_token(sid_str: str) -> int:
+    """当前进程令牌的写受限版本：删除特权 + WRITE_RESTRICTED 限制 SID 列表。
+
+    限制列表包含 [登录 SID, Everyone, 工作区写 SID]：登录 SID 与 Everyone 是
+    早期 DLL 初始化的保活组（缺少会导致 0xC0000142）；真正决定写边界的只有
+    sandbox.py 用 Win32 ACL API 授予写权限的合成 SID。读取仍按当前用户权限
+    （不隔离读，也不会阻断 Python/venv 加载）。
+    """
+    if not sid_str:
+        raise ValueError("missing restricted SID")
     libs = _load()
     k32 = libs["k32"]
     adv = libs["adv"]
@@ -346,29 +454,37 @@ def _make_restricted_low_token() -> int:
                                 ctypes.byref(htok)):
         raise ctypes.WinError(ctypes.get_last_error())
     hres = HANDLE()
+    holders: list = []
+    rsid = 0
+    everyone = 0
     try:
-        if not adv.CreateRestrictedToken(htok, DISABLE_MAX_PRIVILEGE,
-                                         0, None, 0, None, 0, None,
-                                         ctypes.byref(hres)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        low_sid = _sid_from_string(LOW_INTEGRITY_SID)
-        try:
-            tml = TOKEN_MANDATORY_LABEL()
-            tml.Label.Sid = low_sid
-            tml.Label.Attributes = SE_GROUP_INTEGRITY
-            n = int(adv.GetLengthSid(low_sid))
-            if not adv.SetTokenInformation(
-                    hres, TokenIntegrityLevel, ctypes.byref(tml),
-                    ctypes.sizeof(TOKEN_MANDATORY_LABEL) + n):
-                raise ctypes.WinError(ctypes.get_last_error())
-        finally:
-            _local_free(libs, low_sid)
+        rsid = _sid_from_string(sid_str)
+        everyone = _sid_from_string("S-1-1-0")
+        logon = _token_logon_sid(htok, libs, holders)
+        sid_ptrs = [p for p in (logon, everyone, rsid) if p]
+        arr = (SID_AND_ATTRIBUTES * len(sid_ptrs))()
+        for i, p in enumerate(sid_ptrs):
+            arr[i].Sid = p
+            arr[i].Attributes = 0
+        # 不叠加 LUA_TOKEN：避免某些 Windows 版本把它与 WRITE_RESTRICTED 一起处理成
+        # 全量受限检查（会导致读取也被限制 SID 拦截）；写边界仍由 WRITE_RESTRICTED 保证。
+        flags = DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | WRITE_RESTRICTED
+        if not adv.CreateRestrictedToken(
+                htok, flags, 0, None, 0, None, len(sid_ptrs), arr, ctypes.byref(hres)):
+            err = ctypes.get_last_error()
+            raise OSError(f"CreateRestrictedToken failed (flags=0x{flags:X}, "
+                          f"sid={sid_str}): {ctypes.FormatError(err)} ({err})")
+        _set_token_default_dacl_user(hres, htok, libs, holders)
         return int(hres.value)
     except Exception:
         if hres.value:
             k32.CloseHandle(hres)
         raise
     finally:
+        if rsid:
+            _local_free(libs, rsid)
+        if everyone:
+            _local_free(libs, everyone)
         k32.CloseHandle(htok)
 
 
@@ -511,8 +627,13 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
         si.StartupInfo.hStdOutput = handles[1]
         si.StartupInfo.hStdError = handles[2]
         si.lpAttributeList = ctypes.addressof(attr_buf)
-        flags = (CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+        # 受限令牌子进程若带 CREATE_NO_WINDOW，在无控制台/提权宿主下会在 DLL
+        # 初始化阶段以 0xC0000142 死亡；改为继承/自建控制台（STARTF_USESHOWWINDOW
+        # + SW_HIDE 已隐藏窗口）。AppContainer 仍用 CREATE_NO_WINDOW。
+        flags = (CREATE_UNICODE_ENVIRONMENT
                  | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED)
+        if token is None:
+            flags |= CREATE_NO_WINDOW
         cmd_ptr = ctypes.cast(cmd_buf, LPWSTR)
         env_addr = ctypes.addressof(env_buf)
         if token is None:
@@ -579,7 +700,8 @@ def _opt(args: list[str], name: str, default: str = "") -> str:
     return default
 
 
-def _probe(provider: str, profile: str = "", workspace: str = "") -> int:
+def _probe(provider: str, profile: str = "", workspace: str = "",
+           restricted_sid: str = "") -> int:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     sysdir = os.path.join(sysroot, "System32")
     cmd = os.path.join(sysdir, "cmd.exe")
@@ -594,7 +716,9 @@ def _probe(provider: str, profile: str = "", workspace: str = "") -> int:
         sid = ensure_profile(profile)
         rc = _spawn_and_wait(argv, cwd, env, sid_str=sid)
     elif provider == "restricted":
-        token = _make_restricted_low_token()
+        if not restricted_sid:
+            raise ValueError("--sid is required for the restricted probe")
+        token = _make_write_restricted_token(restricted_sid)
         rc = _spawn_and_wait(argv, cwd, env, token=token)
     else:
         raise ValueError(f"unknown provider: {provider}")
@@ -613,7 +737,8 @@ def main(argv: list[str] | None = None) -> int:
         if args[0] == "--probe":
             provider = args[1] if len(args) > 1 else "appcontainer"
             return _probe(provider, _opt(args, "--profile", ""),
-                          _opt(args, "--workspace", ""))
+                          _opt(args, "--workspace", ""),
+                          _opt(args, "--sid", ""))
         if args[0] == "--config" and len(args) >= 2:
             path = args[1]
             with open(path, "r", encoding="utf-8") as f:
@@ -632,7 +757,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("missing sid")
                 return _spawn_and_wait(cmd_argv, cwd, env, sid_str=sid)
             if provider == "restricted":
-                token = _make_restricted_low_token()
+                sid = str(cfg.get("restricted_sid") or "")
+                if not sid:
+                    raise ValueError("missing restricted_sid")
+                token = _make_write_restricted_token(sid)
                 return _spawn_and_wait(cmd_argv, cwd, env, token=token)
             raise ValueError(f"unknown sandbox provider: {provider}")
         sys.stderr.write("usage: sandbox_win.py --config <json> | --probe <provider> ...\n")
