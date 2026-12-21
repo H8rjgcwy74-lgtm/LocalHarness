@@ -320,8 +320,9 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
             capture_output=True, timeout=25, env=env)
         if r.returncode == 0:
             return ("restricted", "restricted",
-                    "Windows restricted-token sandbox (read/write allowlist: workspace/"
-                    "temp/extra/runtime only; protected paths and source blocked); " + app_err)
+                    "Windows restricted-token sandbox (read/write restrictions: protected "
+                    "paths, source, blocked folders and private user files denied; shared "
+                    "Everyone/Users paths stay readable); " + app_err)
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
         msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:160]
         return ("off", "none",

@@ -1346,7 +1346,7 @@ class WindowsRestrictedSandboxTests(Base):
 
     def test_fallback_workspace_write_and_read_isolation(self):
         self.assertEqual(self.st.effective, "restricted")
-        self.assertIn("read/write allowlist", self.st.detail)
+        self.assertIn("read/write restrictions", self.st.detail)
         ud = self._ud.resolve()
         envp = ud / ".env"
         envp.write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
