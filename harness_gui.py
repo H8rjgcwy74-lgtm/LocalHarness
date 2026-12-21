@@ -2892,9 +2892,12 @@ class HarnessGUI:
         self.entry.bind("<Return>", self._on_return)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
-        self.entry.bind("<<Paste>>", self._entry_paste_long)
-        # 输入/粘贴后实时渲染 markdown 链接（始终渲染，不恢复原文）
-        self.entry.bind("<KeyRelease>", self._entry_live_render)
+        self.entry.bind("<<Paste>>", self._entry_on_paste)
+        # 注意：不在 <KeyRelease> 上对输入框做任何 get/tag/mark 操作——
+        # macOS 的 Tk Text 在中文输入法组字（marked text / 拼音预编辑）期间被
+        # 外部触碰会丢掉预编辑文本（拼音消失、候选窗还在），极其影响输入体验。
+        # 链接胶囊只在程序化插入（上传/粘贴/预填）、失焦与发送前渲染。
+        self._entry_has_links = False
         # 链接整块删除：光标在链接块内/紧邻边界时，一次删掉整个 [name](url)
         self.entry.bind("<BackSpace>", self._entry_link_backspace)
         self.entry.bind("<Delete>", self._entry_link_delete)
@@ -2954,12 +2957,6 @@ class HarnessGUI:
                  font=(UI_FONT, 9)).pack(side="left")
         self._entry_focus_out()
 
-    def _entry_live_render(self, event=None):
-        """输入时实时渲染链接（避开正在编辑的括号，稍延迟）。"""
-        if event and event.keysym in ("Left", "Right", "Up", "Down", "Home", "End"):
-            return
-        self.root.after(30, self._entry_render_links)
-
     def _link_block_at_cursor(self, keysym):
         """返回光标所在/紧邻的链接块 (start_mark, end_mark)；无则 None。
         BackSpace 看光标左侧，Delete 看光标右侧。"""
@@ -3009,6 +3006,8 @@ class HarnessGUI:
             error_log.swallow("harness_gui.HarnessGUI._entry_delete_link_block", e)
 
     def _entry_link_backspace(self, event=None):
+        if not getattr(self, "_entry_has_links", False):
+            return None   # 普通输入/输入法组字期间不碰 Text（见入口绑定注释）
         blk = self._link_block_at_cursor("BackSpace")
         if blk:
             self._entry_delete_link_block(blk)
@@ -3016,6 +3015,8 @@ class HarnessGUI:
         return None
 
     def _entry_link_delete(self, event=None):
+        if not getattr(self, "_entry_has_links", False):
+            return None
         blk = self._link_block_at_cursor("Delete")
         if blk:
             self._entry_delete_link_block(blk)
@@ -7633,14 +7634,24 @@ class HarnessGUI:
 
     def _entry_render_links(self):
         """输入框：把 [name](url) 渲染成内联圆角胶囊（原文 elide 隐藏，
-        get() 仍返回完整 markdown 供发送）。图片占 1 字符位、不换行。"""
+        get() 仍返回完整 markdown 供发送）。图片占 1 字符位、不换行。
+
+        只在显式插入/失焦/发送前调用；不做逐键渲染，避免干扰 macOS 输入法组字。"""
         try:
-            self._entry_clear_link_render()
-            self.entry.tag_configure("link_hide", elide=True)
             txt = self.entry.get("1.0", "end")
             # URL 支持含一层括号（如 报告 (1).pdf），否则截断后剩余部分裸露换行
             link_pat = r"\[([^\]\n]+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)"
             matches = list(re.finditer(link_pat, txt))
+            has_state = bool(getattr(self, "_entry_has_links", False)
+                             or self.entry.tag_ranges("chipimg")
+                             or self.entry.tag_ranges("link_hide"))
+            if not matches and not has_state:
+                return
+            self._entry_clear_link_render()
+            self._entry_has_links = bool(matches)
+            if not matches:
+                return
+            self.entry.tag_configure("link_hide", elide=True)
             # 先设 mark（基于原始字符位置），再从后往前插图片，避免 index 漂移
             for i, m in enumerate(matches):
                 start = f"1.0+{m.start()}c"
@@ -7684,6 +7695,14 @@ class HarnessGUI:
         if self.entry.get("1.0", "end").strip() == t("entry.placeholder"):
             self.entry.delete("1.0", "end")
             self.entry.configure(fg=TEXT)
+
+    def _entry_on_paste(self, event=None):
+        """粘贴：超长文本落盘为链接；普通粘贴后空闲时渲染链接胶囊。"""
+        res = self._entry_paste_long(event)
+        if res == "break":
+            return res
+        self.root.after_idle(self._entry_render_links)
+        return res
 
     def _entry_paste_long(self, event=None):
         """一次粘贴超过 200 字：写成当前会话 uploads/ 下的 txt，输入框只留链接。"""

@@ -5240,6 +5240,46 @@ class GuiSmokeTests(unittest.TestCase):
                 error_log.swallow("test.GuiSmokeTests.test_sandbox_mode_rows_switch", e)
 
 
+    def test_entry_link_render_is_ime_safe(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_ime_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        try:
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            e = gui.entry
+            e.delete("1.0", "end")
+            e.insert("1.0", "普通输入，没有链接")
+            calls = []
+            old_clear = gui._entry_clear_link_render
+            gui._entry_clear_link_render = lambda: calls.append(1)
+            gui._entry_render_links()
+            self.assertEqual(calls, [])        # 无链接时不触碰 tag/mark
+            self.assertFalse(gui._entry_has_links)
+            gui._entry_clear_link_render = old_clear
+            self.assertIsNone(gui._entry_link_backspace())
+            # 显式插入链接后渲染胶囊，并标记有链接
+            e.delete("1.0", "end")
+            e.insert("1.0", "[报告](workspace/a.txt)")
+            gui._entry_render_links()
+            self.assertTrue(gui._entry_has_links)
+            self.assertTrue(e.tag_ranges("link_hide"))
+        finally:
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_entry_link_render_is_ime_safe", e)
+
+
 class AlarmTests(Base):
     """闹钟（定时叫醒）：触发不阻塞回合、取消/删除与其他任务一致、持久化恢复、工具包装与路由。"""
 
