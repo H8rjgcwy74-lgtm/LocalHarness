@@ -50,6 +50,7 @@ TOKEN_ALL_ACCESS = 0x000F01FF
 DISABLE_MAX_PRIVILEGE = 0x00000001
 SANDBOX_INERT = 0x00000002
 USERS_SID = "S-1-5-32-545"
+EVERYONE_SID = "S-1-1-0"
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 STD_ERROR_HANDLE = -12
@@ -445,18 +446,18 @@ def _token_logon_sid(htok, libs, holders: list) -> int:
 def _make_restricted_token(sid_str: str) -> int:
     """当前进程令牌的受限版本：删除特权 + 读写双向限制 SID 列表。
 
-    限制列表包含 [登录 SID, BUILTIN\\Users, 合成工作区 SID]：
-      * 登录 SID 用于访问会话窗口站/桌面与早期 DLL 初始化保活；
-      * BUILTIN\\Users 只命中 Windows 系统目录（C:\\Windows、Program Files 等）
-        的只读/执行 ACE，让系统 DLL、cmd.exe 在不使用 Everyone / 普通用户 SID
-        的情况下仍可加载；
+    限制列表包含 [登录 SID, Everyone, BUILTIN\\Users, 合成工作区 SID]：
+      * 登录 SID 与 Everyone 用于访问会话窗口站/桌面与早期 DLL 初始化保活
+        （缺少会在某些机器上以 0xC0000142 或 -1 退出）；
+      * BUILTIN\\Users / Everyone 命中 Windows 系统目录（C:\\Windows、Program
+        Files 等）的只读/执行 ACE，让系统 DLL、cmd.exe 可加载；
       * 合成 SID 只由 sandbox.py 用 Win32 ACL API 授予 workspace、专用临时目录、
         额外授权目录与 Python 运行时；`.env`、审计目录、程序源码、用户禁止文件夹
-        不授予它，位于授权目录内时 sandbox.py 还会保护 DACL 并移除 Users/合成 SID
-        ACE，因此读写都被 pass-2 拒绝。
-    不包含 Everyone / Authenticated Users / 当前用户：减少通用读权限面；也不叠加
-    LUA_TOKEN（会触发旧的访问检查兼容问题）。Capability SID（S-1-15-2-*）不能作为
-    限制 SID（CreateRestrictedToken 会返回 ERROR_INVALID_PARAMETER 87）。
+        不授予它，位于授权目录内时 sandbox.py 还会保护 DACL 并移除 Everyone/Users/
+        合成 SID ACE，因此读写都被 pass-2 拒绝。
+    不包含 Authenticated Users / 当前用户 / Administrators：减少通用读权限面；也不
+    叠加 LUA_TOKEN（会触发旧的访问检查兼容问题）。Capability SID（S-1-15-2-*）不能
+    作为限制 SID（CreateRestrictedToken 会返回 ERROR_INVALID_PARAMETER 87）。
     """
     if not sid_str:
         raise ValueError("missing restricted SID")
@@ -473,10 +474,12 @@ def _make_restricted_token(sid_str: str) -> int:
     try:
         rsid = _sid_from_string(sid_str)
         owned_sids.append(rsid)
+        everyone = _sid_from_string(EVERYONE_SID)
+        owned_sids.append(everyone)
         users = _sid_from_string(USERS_SID)
         owned_sids.append(users)
         logon = _token_logon_sid(htok, libs, holders)
-        sid_ptrs = [p for p in (logon, users, rsid) if p]
+        sid_ptrs = [p for p in (logon, everyone, users, rsid) if p]
         arr = (SID_AND_ATTRIBUTES * len(sid_ptrs))()
         for i, p in enumerate(sid_ptrs):
             arr[i].Sid = p

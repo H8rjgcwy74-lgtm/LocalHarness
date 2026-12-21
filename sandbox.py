@@ -834,7 +834,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     sid_bytes = _sid_bytes(sid)
     # 与 sandbox_win.py 限制列表一致的系统可读 SID：受保护路径不允许它放行
     restricted_system_sids = {
-        _sid_bytes("S-1-5-32-545"),   # BUILTIN\Users
+        _sid_bytes("S-1-1-0"),         # Everyone
+        _sid_bytes("S-1-5-32-545"),    # BUILTIN\Users
     }
     deny_sids = {sid_bytes} | restricted_system_sids
 

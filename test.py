@@ -673,6 +673,35 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(plan["extra_env"]["TMP"], str(ud / "sandbox_tmp"))
         self.assertEqual(plan["config"]["argv"], ["cmd.exe", "/c", "echo", "hi"])
 
+    def test_token_denies_cover_protected_source_and_blocked_paths(self):
+        """受限令牌降级需额外保护全部受保护路径、用户禁止文件夹与程序源码。"""
+        import sandbox
+        ws = self.ws.resolve()
+        ud = self.ud.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        envp = ud / ".env"
+        envp.write_text("SECRET=1", encoding="utf-8")
+        blocked = pathlib.Path(
+            tempfile.mkdtemp(prefix="lh_winplan_blocked_")).resolve()
+        self.addCleanup(shutil.rmtree, blocked, True)
+        self.deny = [{"path": str(blocked), "recursive": True}]
+        plan = sandbox.windows_launch_plan(["x"], ws, env_path=envp)
+        tdenies = {d["path"] for d in plan["token_denies"]}
+        self.assertIn(str(envp), tdenies)
+        self.assertIn(str(ws / "audit"), tdenies)
+        self.assertIn(str(blocked), tdenies)
+        self.assertNotIn(str(ws / "workspace"), tdenies)
+        # 程序源码目录（当前仓库）应在保护列表里，但不能覆盖已授权的 workspace/runtime
+        prog = str(sandbox._program_roots()[0].resolve())
+        self.assertIn(prog, tdenies)
+        for g in plan["grants"]:
+            for d in plan["token_denies"]:
+                if g["why"] in ("workspace", "temp", "runtime"):
+                    self.assertFalse(
+                        sandbox._under(pathlib.Path(d["path"]), pathlib.Path(g["path"])),
+                        f"token deny {d['path']} would override grant {g['path']}")
+
     def test_sandbox_extra_dirs_config_parsing(self):
         import config_store
         vals = {"HARNESS_SANDBOX_EXTRA_DIRS": json.dumps([
@@ -1438,14 +1467,15 @@ class WindowsRestrictedTokenRuntimeTests(Base):
             "OUTSIDE_BLOCKED_SECRET", encoding="utf-8")
         # 给 .env、禁止文件夹和外部禁止文件夹都加一条 Users 通用读 ACE：
         # 保护阶段必须移除这些 ACE，否则限制列表里的 Users 会放行读取。
-        for target, spec in (
-                (envp, "*S-1-5-32-545:R"),
-                (outside_blocked, "*S-1-5-32-545:(OI)(CI)RX"),
-                (blocked, "*S-1-5-32-545:(OI)(CI)RX")):
-            grant = subprocess.run(
-                ["icacls", str(target), "/grant", spec, "/Q"],
-                capture_output=True, text=True, errors="replace", timeout=30)
-            self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
+        for target, sids in (
+                (envp, ("*S-1-1-0:R", "*S-1-5-32-545:R")),
+                (outside_blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX")),
+                (blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX"))):
+            for spec in sids:
+                grant = subprocess.run(
+                    ["icacls", str(target), "/grant", spec, "/Q"],
+                    capture_output=True, text=True, errors="replace", timeout=30)
+                self.assertEqual(grant.returncode, 0, grant.stdout + grant.stderr)
         self._vals["HARNESS_DENY_DIRS"] = json.dumps([
             {"path": str(blocked), "recursive": True},
             {"path": str(outside_blocked), "recursive": True},
