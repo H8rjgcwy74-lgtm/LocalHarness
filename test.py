@@ -2240,6 +2240,73 @@ class AuditTests(Base):
         self.assertEqual(len(read_events(self.ws, 5)), 1)
 
 
+class AuditConcurrencyTests(Base):
+    def test_concurrent_first_init_threads_preserve_chain(self):
+        import audit_log
+        audit_log._AUDITORS.clear()
+        errs = []
+
+        def work(tid):
+            try:
+                a = get_audit(self.ws)
+                for i in range(20):
+                    a.log("test.thread", actor=f"t{tid}", data={"tid": tid, "i": i})
+            except Exception as e:
+                errs.append(repr(e))
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [])
+        recs, err = audit_log._read_jsonl_records(self.ws / "audit" / "events.jsonl")
+        self.assertEqual(err, "")
+        self.assertEqual(len(recs), 160)
+        self.assertEqual(len(lh_db.all_audit(lh_db.connect(self.ws))), 160)
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+
+    def test_cross_process_concurrent_writes_preserve_chain(self):
+        import audit_log
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_audit_mp_"))
+        state = tempfile.mkdtemp(prefix="lh_audit_state_mp_")
+        pkg = str(pathlib.Path(__file__).resolve().parent)
+        code = (
+            "import os, sys, pathlib\n"
+            f"sys.path.insert(0, {pkg!r})\n"
+            "os.environ['HARNESS_AUDIT_STATE_DIR'] = sys.argv[2]\n"
+            "import audit_log\n"
+            "a = audit_log.get_audit(pathlib.Path(sys.argv[1]))\n"
+            "for i in range(20):\n"
+            "    a.log('test.proc', actor='p'+sys.argv[3], data={'p':sys.argv[3],'i':i})\n"
+        )
+        old_env = os.environ.get("HARNESS_AUDIT_STATE_DIR")
+        os.environ["HARNESS_AUDIT_STATE_DIR"] = state
+        try:
+            procs = [subprocess.Popen(
+                [sys.executable, "-c", code, str(ws), state, str(i)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for i in range(4)]
+            for p in procs:
+                out, err = p.communicate(timeout=60)
+                self.assertEqual(p.returncode, 0, err[-500:])
+            audit_log._AUDITORS.clear()
+            recs, err = audit_log._read_jsonl_records(ws / "audit" / "events.jsonl")
+            self.assertEqual(err, "")
+            self.assertEqual(len(recs), 80)
+            self.assertEqual(len(lh_db.all_audit(lh_db.connect(ws))), 80)
+            v = verify_chain(ws)
+            self.assertTrue(v["ok"], v)
+        finally:
+            if old_env is None:
+                os.environ.pop("HARNESS_AUDIT_STATE_DIR", None)
+            else:
+                os.environ["HARNESS_AUDIT_STATE_DIR"] = old_env
+            shutil.rmtree(ws, ignore_errors=True)
+            shutil.rmtree(state, ignore_errors=True)
+
+
 class AuditIntegrityTests(Base):
     """审计链加固：HMAC、外部锚定、双写一致性、失败可见化与旧数据迁移。"""
 

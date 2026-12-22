@@ -31,6 +31,14 @@ import time
 import logging
 import hashlib
 import threading
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -193,6 +201,83 @@ def legacy_backfill_from_records(records: list[dict]) -> dict:
     return {}
 
 
+_FILE_LOCKS: dict[str, "_AuditFileLock"] = {}
+_FILE_LOCKS_GUARD = threading.RLock()
+
+
+class _AuditFileLock:
+    """跨进程审计写锁（POSIX flock / Windows msvcrt），进程内可重入。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fd: int | None = None
+
+    def __enter__(self):
+        self._rlock.acquire()
+        try:
+            if self._depth == 0:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    elif msvcrt is not None:
+                        if os.fstat(fd).st_size == 0:
+                            os.write(fd, b"\0")
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        deadline = time.monotonic() + 30.0
+                        while True:
+                            try:
+                                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                                break
+                            except OSError:
+                                if time.monotonic() > deadline:
+                                    raise
+                                time.sleep(0.02)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fd = fd
+            self._depth += 1
+        except BaseException:
+            self._rlock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._depth -= 1
+            if self._depth == 0 and self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError as e:
+                            error_log.swallow("audit_log._AuditFileLock.unlock", e)
+                finally:
+                    os.close(fd)
+        finally:
+            self._rlock.release()
+        return False
+
+
+def _audit_file_lock(path: Path) -> _AuditFileLock:
+    key = str(Path(path).resolve()) + ".lock"
+    with _FILE_LOCKS_GUARD:
+        lk = _FILE_LOCKS.get(key)
+        if lk is None:
+            lk = _AuditFileLock(Path(key))
+            _FILE_LOCKS[key] = lk
+        return lk
+
+
 class AuditLogger:
     """追加写、哈希链 + HMAC 的事件日志（JSONL 为主，SQLite 为镜像）。"""
 
@@ -212,17 +297,32 @@ class AuditLogger:
         self._legacy_backfill: dict = {}
         self._anchor_broken = False
         self._key_preexisting = False
+        self._disk_sig = None
+        self._file_lock = _audit_file_lock(self.path)
         try:
             error_log.install_hooks(self.ws)
         except Exception as e:
             error_log.swallow("audit_log.AuditLogger.__init__", e)
-        try:
-            self.db = lh_db.connect(self.ws)
-        except Exception as e:
-            self.db = None
-            error_log.report_error("audit", "open_sqlite", e, level="error")
-            self._mark_degraded(f"sqlite open failed: {type(e).__name__}: {str(e)[:120]}")
-        self._init_integrity()
+        with self._file_lock:
+            # 先建立空 JSONL（0600），避免 get_audit 在并发初始化时因文件不存在反复重建 logger
+            try:
+                if not self.path.exists():
+                    fd = os.open(str(self.path), os.O_CREAT | os.O_WRONLY, 0o600)
+                    os.close(fd)
+            except Exception as e:
+                error_log.swallow("audit_log.AuditLogger.__init__.touch", e)
+            try:
+                self.db = lh_db.connect(self.ws)
+            except Exception as e:
+                self.db = None
+                error_log.report_error("audit", "open_sqlite", e, level="error")
+                self._mark_degraded(f"sqlite open failed: {type(e).__name__}: {str(e)[:120]}")
+            self._init_integrity()
+            try:
+                st = self.path.stat()
+                self._disk_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            except OSError:
+                self._disk_sig = None
 
     def _mark_degraded(self, reason: str) -> None:
         self.degraded = True
@@ -514,6 +614,40 @@ class AuditLogger:
             except Exception as e:
                 error_log.swallow("audit_log.AuditLogger._init_integrity.backfill_log", e)
 
+    def _sync_tail_from_disk_locked(self) -> None:
+        """在已持有审计文件锁时，把 _seq/_prev 同步到 JSONL 尾部（跨进程追加）。"""
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._seq, self._prev = 0, "0" * 64
+            self._disk_sig = None
+            return
+        sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if sig == getattr(self, "_disk_sig", None):
+            return
+        try:
+            if st.st_size <= 0:
+                self._seq, self._prev = 0, "0" * 64
+                self._disk_sig = sig
+                return
+            with self.path.open("rb") as f:
+                end = st.st_size
+                size = min(end, 262144)
+                f.seek(end - size)
+                data = f.read(size)
+            lines = [ln for ln in data.splitlines() if ln.strip()]
+            if not lines:
+                self._seq, self._prev = 0, "0" * 64
+            else:
+                rec = json.loads(lines[-1].decode("utf-8", "replace"))
+                seq = int(rec.get("seq", 0) or 0)
+                prev = str(rec.get("hash") or "0" * 64)
+                if seq > 0:
+                    self._seq, self._prev = seq, prev
+            self._disk_sig = sig
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger._sync_tail_from_disk_locked", e)
+
     def log(self, event: str, *, session_id: str = "", actor: str = "system",
             data: dict | None = None, run_id: str | None = None) -> dict:
         """追加一条事件。返回写入的记录（含 hash 与 hmac）。
@@ -523,70 +657,79 @@ class AuditLogger:
         写 JSONL 失败时不推进 seq/prev、不写 SQLite，并标记 degraded；
         写 SQLite / 锚点失败时 JSONL 已落盘，标记 degraded 供界面与 verify 告警。"""
         with self._lock:
-            new_seq = self._seq + 1
-            rid = current_run_id() if run_id is None else run_id
-            rec: dict[str, Any] = {
-                "seq": new_seq,
-                "ts": round(time.time(), 3),
-                "ts_local": ts_local(),
-                "event": event,
-                "session_id": session_id or "",
-                "run_id": rid or "",
-                "actor": actor,
-                "data": data or {},
-                "prev_hash": self._prev,
-            }
-            payload = audit_integrity.canonical_record(rec)
-            h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-            rec["hash"] = h
-            if self._key:
-                rec["hmac"] = audit_integrity.record_hmac(rec, self._key)
-            try:
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-            except Exception as e:
-                self._mark_degraded(f"jsonl write failed: {type(e).__name__}: {str(e)[:120]}")
-                error_log.report_error("audit", "write_jsonl", e,
-                                       level="error", session_id=session_id,
-                                       extra={"event": event})
+            with self._file_lock:
+                self._sync_tail_from_disk_locked()
+                new_seq = self._seq + 1
+                rid = current_run_id() if run_id is None else run_id
+                rec: dict[str, Any] = {
+                    "seq": new_seq,
+                    "ts": round(time.time(), 3),
+                    "ts_local": ts_local(),
+                    "event": event,
+                    "session_id": session_id or "",
+                    "run_id": rid or "",
+                    "actor": actor,
+                    "data": data or {},
+                    "prev_hash": self._prev,
+                }
+                payload = audit_integrity.canonical_record(rec)
+                h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                rec["hash"] = h
+                if self._key:
+                    rec["hmac"] = audit_integrity.record_hmac(rec, self._key)
+                try:
+                    with self.path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                except Exception as e:
+                    self._mark_degraded(f"jsonl write failed: {type(e).__name__}: {str(e)[:120]}")
+                    error_log.report_error("audit", "write_jsonl", e,
+                                           level="error", session_id=session_id,
+                                           extra={"event": event})
+                    return rec
+                self._seq, self._prev = new_seq, h
+                try:
+                    st = self.path.stat()
+                    self._disk_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                except OSError:
+                    self._disk_sig = None
+                if self.db is not None:
+                    try:
+                        if not lh_db.insert_audit(self.db, rec):
+                            raise RuntimeError("insert_audit returned False")
+                        self.db.commit()
+                    except Exception as e:
+                        self._mark_degraded(f"sqlite write failed: {type(e).__name__}: {str(e)[:120]}")
+                        error_log.report_error("audit", "write_sqlite", e,
+                                               level="error", session_id=session_id,
+                                               extra={"event": event})
+                if not self._anchor_broken:
+                    try:
+                        audit_integrity.write_anchor(
+                            self.ws, seq=new_seq, hash_=h,
+                            hmac_from=self._hmac_from, key=self._key,
+                            legacy_backfill=self._legacy_backfill or None)
+                    except Exception as e:
+                        self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
+                        error_log.report_error("audit", "write_anchor", e,
+                                               level="error", session_id=session_id,
+                                               extra={"event": event})
                 return rec
-            self._seq, self._prev = new_seq, h
-            if self.db is not None:
-                try:
-                    if not lh_db.insert_audit(self.db, rec):
-                        raise RuntimeError("insert_audit returned False")
-                    self.db.commit()
-                except Exception as e:
-                    self._mark_degraded(f"sqlite write failed: {type(e).__name__}: {str(e)[:120]}")
-                    error_log.report_error("audit", "write_sqlite", e,
-                                           level="error", session_id=session_id,
-                                           extra={"event": event})
-            if not self._anchor_broken:
-                try:
-                    audit_integrity.write_anchor(
-                        self.ws, seq=new_seq, hash_=h,
-                        hmac_from=self._hmac_from, key=self._key,
-                        legacy_backfill=self._legacy_backfill or None)
-                except Exception as e:
-                    self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
-                    error_log.report_error("audit", "write_anchor", e,
-                                           level="error", session_id=session_id,
-                                           extra={"event": event})
-            return rec
 
 _AUDITORS: dict[str, AuditLogger] = {}
+_AUDITORS_LOCK = threading.RLock()
 
 
 def get_audit(ws: Path) -> AuditLogger:
     """同一 workspace 复用同一个 logger（避免多实例 seq 冲突）。"""
     key = str(Path(ws).resolve())
-    a = _AUDITORS.get(key)
-    if a is None or not a.path.exists():
-        a = AuditLogger(Path(key))
-        _AUDITORS[key] = a
-    return a
+    with _AUDITORS_LOCK:
+        a = _AUDITORS.get(key)
+        if a is None or not a.path.exists():
+            a = AuditLogger(Path(key))
+            _AUDITORS[key] = a
+        return a
 
 
 def read_events(ws: Path, limit: int = 200) -> list[dict]:
