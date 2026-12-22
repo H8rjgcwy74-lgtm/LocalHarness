@@ -701,7 +701,8 @@ def windows_launch_plan(argv: list[str], ws: Path,
         "temp": str(temp),
         "extra_env": extra_env,
         "argv": argv_s,
-        "config": {"argv": argv_s, "cwd": cwd, "extra_env": extra_env},
+        "config": {"argv": argv_s, "cwd": cwd, "extra_env": extra_env,
+                   "read_deny_paths": [d["path"] for d in token_denies]},
     }
 
 
@@ -1257,11 +1258,20 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     launcher = [sys.executable, str(Path(__file__).with_name("sandbox_win.py")),
                 "--config", str(cfg_path)]
 
+    acl_state_path = Path(str(cfg_path) + ".acl")
+
     def _cleanup() -> None:
         try:
             cfg_path.unlink()
         except OSError as e:
             error_log.swallow("sandbox.cleanup_launch_config", e)
+        # 启动器若在运行期临时 DENY 期间被超时强杀，由父进程兜底恢复 DACL
+        try:
+            if acl_state_path.exists():
+                import sandbox_win
+                sandbox_win.restore_transient_deny_state(str(acl_state_path))
+        except Exception as e:
+            error_log.swallow("sandbox.cleanup_acl_state", e)
 
     return launcher, _cleanup
 

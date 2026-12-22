@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -166,6 +167,11 @@ class EXPLICIT_ACCESS_W(ctypes.Structure):
 
 class TOKEN_DEFAULT_DACL(ctypes.Structure):
     _fields_ = [("DefaultDacl", LPVOID)]
+
+
+class ACL_HEADER(ctypes.Structure):
+    _fields_ = [("AclRevision", ctypes.c_ubyte), ("Sbz1", ctypes.c_ubyte),
+                ("AclSize", WORD), ("AceCount", WORD), ("Sbz2", WORD)]
 
 
 class PROCESS_INFORMATION(ctypes.Structure):
@@ -558,15 +564,13 @@ def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
             sid_ptrs.append(logon)
         dis_ptrs: list[int] = []
         if strategy in _DISABLE_USER_STRATEGIES:
-            ubuf = _token_info_buf(adv, htok, 1, holders)   # TokenUser
-            if ubuf is not None:
-                usid = int(ctypes.cast(
-                    ubuf, ctypes.POINTER(SID_AND_ATTRIBUTES))[0].Sid or 0)
-                if usid:
-                    dis_ptrs.append(usid)
-            admin_sid = _sid_from_string("S-1-5-32-544")
-            owned_sids.append(admin_sid)
-            dis_ptrs.append(admin_sid)
+            # 不能 deny 主用户 SID（TokenUser）：那会让受限进程无法访问自身
+            # profile/TEMP/AppData 并以 rc=5 启动失败。改 deny INTERACTIVE：
+            # 进程仍可启动；受保护路径由启动器在子进程运行期加当前用户 DENY(read)
+            # ACE 阻断（主程序与子进程共用用户 SID，只能运行期临时阻断）。
+            inter_sid = _sid_from_string(INTERACTIVE_SID)
+            owned_sids.append(inter_sid)
+            dis_ptrs.append(inter_sid)
         sid_map = {
             "everyone": EVERYONE_SID,
             "users": USERS_SID,
@@ -615,6 +619,229 @@ def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
             if s:
                 _local_free(libs, s)
         k32.CloseHandle(htok)
+
+
+_ACL_API = None
+
+
+def _acl_api():
+    """GetNamedSecurityInfo/SetNamedSecurityInfo 等 ACL API（用于运行期临时 DENY）。"""
+    global _ACL_API
+    if _ACL_API is not None:
+        return _ACL_API
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [HANDLE, DWORD, ctypes.POINTER(HANDLE)]
+    adv.OpenProcessToken.restype = BOOL
+    adv.GetTokenInformation.argtypes = [HANDLE, ctypes.c_int, LPVOID, DWORD,
+                                        ctypes.POINTER(DWORD)]
+    adv.GetTokenInformation.restype = BOOL
+    adv.GetNamedSecurityInfoW.argtypes = [
+        LPCWSTR, DWORD, DWORD, ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID),
+        ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID), ctypes.POINTER(LPVOID)]
+    adv.GetNamedSecurityInfoW.restype = DWORD
+    adv.SetNamedSecurityInfoW.argtypes = [
+        LPWSTR, DWORD, DWORD, LPVOID, LPVOID, LPVOID, LPVOID]
+    adv.SetNamedSecurityInfoW.restype = DWORD
+    adv.GetSecurityDescriptorControl.argtypes = [
+        LPVOID, ctypes.POINTER(WORD), ctypes.POINTER(DWORD)]
+    adv.GetSecurityDescriptorControl.restype = BOOL
+    adv.GetAce.argtypes = [LPVOID, DWORD, ctypes.POINTER(LPVOID)]
+    adv.GetAce.restype = BOOL
+    adv.GetLengthSid.argtypes = [LPVOID]
+    adv.GetLengthSid.restype = DWORD
+    adv.InitializeAcl.argtypes = [LPVOID, DWORD, DWORD]
+    adv.InitializeAcl.restype = BOOL
+    adv.AddAce.argtypes = [LPVOID, DWORD, DWORD, LPVOID, DWORD]
+    adv.AddAce.restype = BOOL
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = HANDLE
+    k32.CloseHandle.argtypes = [HANDLE]
+    k32.CloseHandle.restype = BOOL
+    k32.LocalFree.argtypes = [LPVOID]
+    k32.LocalFree.restype = LPVOID
+    _ACL_API = (adv, k32)
+    return _ACL_API
+
+
+def _acl_current_user_sid(adv, k32) -> bytes:
+    htok = HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(htok)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = DWORD(0)
+        adv.GetTokenInformation(htok, 1, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise OSError("empty TokenUser size")
+        buf = ctypes.create_string_buffer(size.value)
+        if not adv.GetTokenInformation(htok, 1, buf, size.value, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid_ptr = int(ctypes.cast(buf, ctypes.POINTER(SID_AND_ATTRIBUTES))[0].Sid or 0)
+        if not sid_ptr:
+            raise OSError("TokenUser SID missing")
+        return ctypes.string_at(sid_ptr, int(adv.GetLengthSid(LPVOID(sid_ptr))))
+    finally:
+        k32.CloseHandle(htok)
+
+
+def _acl_read_entries(path: str) -> tuple[bool, list[bytes]]:
+    adv, k32 = _acl_api()
+    p_dacl = LPVOID()
+    p_sd = LPVOID()
+    rc = adv.GetNamedSecurityInfoW(
+        path, 1, 4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
+    if rc != 0:
+        raise OSError(f"GetNamedSecurityInfoW({path}) winerror {rc}")
+    try:
+        ctrl = WORD(0)
+        rev = DWORD(0)
+        protected = False
+        if adv.GetSecurityDescriptorControl(p_sd, ctypes.byref(ctrl), ctypes.byref(rev)):
+            protected = bool(ctrl.value & 0x1000)   # SE_DACL_PROTECTED
+        hdr = ACL_HEADER.from_address(p_dacl.value)
+        aces: list[bytes] = []
+        for idx in range(int(hdr.AceCount)):
+            pa = LPVOID()
+            if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                raise OSError(f"GetAce failed for {path}[{idx}]")
+            hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+            ace_size = int(hb[2]) | (int(hb[3]) << 8)
+            if ace_size < 4:
+                raise OSError(f"invalid ACE size in {path}[{idx}]")
+            aces.append(ctypes.string_at(pa.value, ace_size))
+        return protected, aces
+    finally:
+        if p_sd.value:
+            k32.LocalFree(p_sd)
+
+
+def _acl_write_entries(path: str, protected: bool, aces: list[bytes]) -> None:
+    adv, _k32 = _acl_api()
+    total = 8 + sum(len(a) for a in aces)
+    buf = ctypes.create_string_buffer(max(total, 8))
+    addr = ctypes.c_void_p(ctypes.addressof(buf))
+    if not adv.InitializeAcl(addr, total, 2):
+        raise ctypes.WinError(ctypes.get_last_error())
+    for raw in aces:
+        rb = ctypes.create_string_buffer(raw, len(raw))
+        if not adv.AddAce(addr, 2, 0xFFFFFFFF, ctypes.c_void_p(ctypes.addressof(rb)), len(raw)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    info = 4 | (0x80000000 if protected else 0)
+    rc = adv.SetNamedSecurityInfoW(path, 1, info, None, None, addr, None)
+    if rc != 0:
+        raise OSError(f"SetNamedSecurityInfoW({path}) winerror {rc}")
+
+
+def _restore_acl_records(records: list[dict]) -> None:
+    for rec in reversed(records):
+        try:
+            _acl_write_entries(rec["path"], bool(rec.get("protected")),
+                               [base64.b64decode(x) for x in rec.get("aces", [])])
+        except Exception as e:
+            sys.stderr.write(f"[sandbox_win] restore ACL failed for {rec.get('path')}: "
+                             f"{type(e).__name__}: {e}\n")
+
+
+def restore_transient_deny_state(state_path: str) -> bool:
+    """父进程清理：启动器被强杀时从状态文件恢复临时 DENY 修改的 DACL。"""
+    if not state_path or not os.path.isfile(state_path):
+        return False
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        records = data.get("records") if isinstance(data, dict) else None
+        if isinstance(records, list):
+            _restore_acl_records(records)
+        return True
+    except Exception as e:
+        sys.stderr.write(f"[sandbox_win] restore transient state failed: "
+                         f"{type(e).__name__}: {e}\n")
+        return False
+    finally:
+        try:
+            os.unlink(state_path)
+        except OSError as e:
+            sys.stderr.write(f"[sandbox_win] unlink transient state failed: {e}\n")
+
+
+def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
+    """在受限子进程运行期间给受保护路径临时加当前用户 DENY(read) ACE。
+
+    返回恢复闭包。主用户 SID 必须保留在令牌里以维持启动；运行期 DENY 只挡住
+    同一用户 SID 的读取（主程序已加载启动器；GUI 在子进程运行期间也不能读这些
+    路径，退出后立即恢复）。状态文件供父进程在启动器超时/被强杀时兜底恢复。
+    """
+    if not paths:
+        return lambda: None
+    adv, k32 = _acl_api()
+    try:
+        user_sid = _acl_current_user_sid(adv, k32)
+    except Exception as e:
+        sys.stderr.write(f"[sandbox_win] transient deny disabled: {type(e).__name__}: {e}\n")
+        return lambda: None
+    records: list[dict] = []
+    for raw_path in paths:
+        path = str(raw_path)
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            protected, aces = _acl_read_entries(path)
+        except Exception as e:
+            sys.stderr.write(f"[sandbox_win] read ACL failed for {path}: "
+                             f"{type(e).__name__}: {e}\n")
+            continue
+        already = False
+        for raw in aces:
+            if len(raw) >= 8 and raw[0] == 1 and raw[8:] == user_sid:
+                if (int.from_bytes(raw[4:8], "little") & 0x120089) == 0x120089:
+                    already = True
+                    break
+        records.append({"path": path, "protected": protected, "aces": aces,
+                        "apply": not already})
+    if not records:
+        return lambda: None
+    state_records = [{"path": r["path"], "protected": r["protected"],
+                      "aces": [base64.b64encode(a).decode() for a in r["aces"]]}
+                     for r in records]
+    if state_path:
+        try:
+            tmp = state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"records": state_records}, f)
+            os.replace(tmp, state_path)
+        except Exception as e:
+            sys.stderr.write(f"[sandbox_win] write transient state failed: "
+                             f"{type(e).__name__}: {e}\n")
+    for rec in records:
+        if not rec["apply"]:
+            continue
+        flags = 3 if os.path.isdir(rec["path"]) else 0     # 目录 OI|CI 继承到子项
+        deny = bytearray(8 + len(user_sid))
+        deny[0] = 1                                       # ACCESS_DENIED_ACE_TYPE
+        deny[1] = flags
+        deny[2:4] = len(deny).to_bytes(2, "little")
+        deny[4:8] = (0x120089).to_bytes(4, "little")       # FILE_GENERIC_READ
+        deny[8:] = user_sid
+        try:
+            _acl_write_entries(rec["path"], rec["protected"],
+                               [bytes(deny)] + rec["aces"])
+        except Exception as e:
+            sys.stderr.write(f"[sandbox_win] transient deny failed for {rec['path']}: "
+                             f"{type(e).__name__}: {e}\n")
+    restored = {"done": False}
+
+    def _restore() -> None:
+        if restored["done"]:
+            return
+        restored["done"] = True
+        _restore_acl_records(state_records)
+        if state_path:
+            try:
+                os.unlink(state_path)
+            except OSError as e:
+                sys.stderr.write(f"[sandbox_win] unlink transient state failed: {e}\n")
+
+    return _restore
 
 
 HANDLE_FLAG_INHERIT = 0x00000001
@@ -708,7 +935,9 @@ def _attr_list(libs, handles: list[int], sec_caps=None):
 
 def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
                     token: int | None = None, sid_str: str | None = None,
-                    window_mode: str = "hidden") -> int:
+                    window_mode: str = "hidden",
+                    read_deny_paths: list[str] | None = None,
+                    deny_state_path: str = "") -> int:
     """在沙箱内创建进程、等待退出并返回退出码。token 由本函数负责关闭。"""
     if not argv:
         raise ValueError("empty argv")
@@ -724,6 +953,7 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
     caps_arr = None
     sec_caps = None
     created = False
+    restore_acl = None
     try:
         handles, own = _std_handles(libs)
         job = _create_job(libs)
@@ -784,6 +1014,9 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
             if not k32.AssignProcessToJobObject(job, pi.hProcess):
                 k32.CloseHandle(job)
                 job = None
+        # 子进程已创建（挂起态）：仅 WRITE_RESTRICTED 回退策略需要运行期 DENY 读
+        if read_deny_paths and token is not None:
+            restore_acl = _transient_deny_read(read_deny_paths, deny_state_path)
         if k32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
             err = ctypes.get_last_error()
             k32.TerminateProcess(pi.hProcess, 1)
@@ -805,6 +1038,9 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
         for cs in cap_sids:
             _local_free(libs, cs)
         if not created:
+            if restore_acl is not None:
+                restore_acl()
+                restore_acl = None
             if job:
                 k32.CloseHandle(job)
                 job = None
@@ -821,6 +1057,11 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
         if job:
             # KILL_ON_JOB_CLOSE：主进程结束后回收仍在容器里运行的遗留子进程
             k32.CloseHandle(job)
+            job = None
+        # 回收遗留子进程后再恢复受保护路径 DACL
+        if restore_acl is not None:
+            restore_acl()
+            restore_acl = None
         if pi.hProcess:
             k32.CloseHandle(pi.hProcess)
 
@@ -897,9 +1138,16 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("missing restricted_sid")
                 strat = str(cfg.get("restricted_strategy") or "full")
                 token = _make_restricted_token(sid, strat)
+                deny_paths = None
+                if strat in _WRITE_RESTRICTED_STRATEGIES:
+                    raw_paths = cfg.get("read_deny_paths") or []
+                    if isinstance(raw_paths, list):
+                        deny_paths = [str(p) for p in raw_paths if p]
                 return _spawn_and_wait(
                     cmd_argv, cwd, env, token=token,
-                    window_mode=restricted_strategy_window_mode(strat))
+                    window_mode=restricted_strategy_window_mode(strat),
+                    read_deny_paths=deny_paths,
+                    deny_state_path=path + ".acl")
             raise ValueError(f"unknown sandbox provider: {provider}")
         sys.stderr.write("usage: sandbox_win.py --config <json> | --probe <provider> ...\n")
         return 2

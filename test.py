@@ -1640,6 +1640,10 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertNotIn("ENVSECRET", out)
         self.assertNotIn("def protected_paths", out)
         self.assertEqual(out_file.read_text(encoding="utf-8"), "WR_DENY_OK")
+        # 子进程退出后父进程必须恢复对受保护路径的读取（临时 DENY 已还原）
+        self.assertEqual(envp.read_text(encoding="utf-8"),
+                         "OPENAI_API_KEY=sk-ENVSECRET")
+        self.assertTrue(source.read_text(encoding="utf-8").lstrip().startswith('"""sandbox.py'))
 
     def test_restricted_main_interpreter_runs(self):
         """主解释器/venv 的运行时目录必须在 restricted 计划里获得只读授权。"""
