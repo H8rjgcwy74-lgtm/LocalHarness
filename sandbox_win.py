@@ -793,7 +793,7 @@ def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
         already = False
         for raw in aces:
             if len(raw) >= 8 and raw[0] == 1 and raw[8:] == user_sid:
-                if (int.from_bytes(raw[4:8], "little") & 0x120089) == 0x120089:
+                if (int.from_bytes(raw[4:8], "little") & 0x89) == 0x89:
                     already = True
                     break
         records.append({"path": path, "protected": protected, "aces": aces,
@@ -820,7 +820,10 @@ def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
         deny[0] = 1                                       # ACCESS_DENIED_ACE_TYPE
         deny[1] = flags
         deny[2:4] = len(deny).to_bytes(2, "little")
-        deny[4:8] = (0x120089).to_bytes(4, "little")       # FILE_GENERIC_READ
+        # 只拒绝读数据/列目录/读扩展属性/读属性 (0x89)，不拒绝 READ_CONTROL/SYNCHRONIZE：
+        # 仍能挡住 GENERIC_READ 打开（Python open/read、dir/list），同时保证
+        # 退出后 SetNamedSecurityInfoW 恢复原 DACL 可用。
+        deny[4:8] = (0x89).to_bytes(4, "little")
         deny[8:] = user_sid
         try:
             _acl_write_entries(rec["path"], rec["protected"],
