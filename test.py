@@ -702,6 +702,20 @@ class WindowsSandboxPlanTests(unittest.TestCase):
                         sandbox._under(pathlib.Path(d["path"]), pathlib.Path(g["path"])),
                         f"token deny {d['path']} would override grant {g['path']}")
 
+    def test_restricted_strategies_cover_console_and_window_modes(self):
+        import sandbox_win
+        names = sandbox_win.restricted_strategy_names()
+        self.assertEqual(names[0], "full")
+        self.assertIn("full_nowindow", names)
+        self.assertIn("full_detached", names)
+        for nm in names:
+            sids = sandbox_win.restricted_strategy_sids(nm)
+            self.assertIn("rsid", sids)
+            self.assertIn(sandbox_win.restricted_strategy_window_mode(nm),
+                          ("hidden", "nowindow", "detached"))
+        self.assertIn("interactive", sandbox_win.restricted_strategy_sids("full"))
+        self.assertIn("authusers", sandbox_win.restricted_strategy_sids("full"))
+
     def test_sandbox_extra_dirs_config_parsing(self):
         import config_store
         vals = {"HARNESS_SANDBOX_EXTRA_DIRS": json.dumps([
@@ -1415,8 +1429,11 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         sandbox.clear_cache()
         (self.ws / "workspace").mkdir(exist_ok=True)
         (self.ws / "outside").mkdir(exist_ok=True)
+        # 复用真实探测选出的策略（交互桌面上可能需要扩展会话 SID 或非隐藏控制台）
+        strat, _perr = sandbox._windows_restricted_probe(self.ws.resolve())
         self.st = sandbox.SandboxStatus(
-            "narrow", "restricted", "restricted", "forced restricted token test")
+            "narrow", "restricted", "restricted", "forced restricted token test",
+            win_strategy=strat or "full")
 
     def tearDown(self):
         self.sandbox.clear_cache()
@@ -1468,9 +1485,12 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         # 给 .env、禁止文件夹和外部禁止文件夹都加一条 Users 通用读 ACE：
         # 保护阶段必须移除这些 ACE，否则限制列表里的 Users 会放行读取。
         for target, sids in (
-                (envp, ("*S-1-1-0:R", "*S-1-5-32-545:R")),
-                (outside_blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX")),
-                (blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX"))):
+                (envp, ("*S-1-1-0:R", "*S-1-5-32-545:R", "*S-1-5-11:R",
+                        "*S-1-5-4:R")),
+                (outside_blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX",
+                                   "*S-1-5-11:(OI)(CI)RX", "*S-1-5-4:(OI)(CI)RX")),
+                (blocked, ("*S-1-1-0:(OI)(CI)RX", "*S-1-5-32-545:(OI)(CI)RX",
+                           "*S-1-5-11:(OI)(CI)RX", "*S-1-5-4:(OI)(CI)RX"))):
             for spec in sids:
                 grant = subprocess.run(
                     ["icacls", str(target), "/grant", spec, "/Q"],

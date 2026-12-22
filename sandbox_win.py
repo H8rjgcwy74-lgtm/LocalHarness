@@ -35,6 +35,7 @@ CREATE_SUSPENDED = 0x00000004
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
 STARTF_USESHOWWINDOW = 0x00000001
 STARTF_USESTDHANDLES = 0x00000100
 SW_HIDE = 0
@@ -51,6 +52,38 @@ DISABLE_MAX_PRIVILEGE = 0x00000001
 SANDBOX_INERT = 0x00000002
 USERS_SID = "S-1-5-32-545"
 EVERYONE_SID = "S-1-1-0"
+INTERACTIVE_SID = "S-1-5-4"
+AUTHENTICATED_USERS_SID = "S-1-5-11"
+LOCAL_SID = "S-1-2-0"
+CONSOLE_LOGON_SID = "S-1-2-1"
+
+_STRATEGY_ALL_SIDS = (
+    "logon", "everyone", "users", "interactive", "authusers", "local",
+    "consolelogon", "rsid",
+)
+_RESTRICTED_STRATEGIES = {
+    # name: (restricting SID names, window mode)
+    "full": (_STRATEGY_ALL_SIDS, "hidden"),
+    "full_nowindow": (_STRATEGY_ALL_SIDS, "nowindow"),
+    "full_detached": (_STRATEGY_ALL_SIDS, "detached"),
+    "full_no_users": (tuple(s for s in _STRATEGY_ALL_SIDS if s != "users"),
+                      "hidden"),
+    "full_min": (("logon", "everyone", "rsid"), "hidden"),
+    "full_min_nowindow": (("logon", "everyone", "rsid"), "nowindow"),
+}
+
+
+def restricted_strategy_names() -> list[str]:
+    """按优先级返回受限令牌启动策略（探测时依次尝试）。"""
+    return list(_RESTRICTED_STRATEGIES)
+
+
+def restricted_strategy_window_mode(name: str) -> str:
+    return _RESTRICTED_STRATEGIES.get(name, _RESTRICTED_STRATEGIES["full"])[1]
+
+
+def restricted_strategy_sids(name: str) -> tuple[str, ...]:
+    return _RESTRICTED_STRATEGIES.get(name, _RESTRICTED_STRATEGIES["full"])[0]
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 STD_ERROR_HANDLE = -12
@@ -443,21 +476,20 @@ def _token_logon_sid(htok, libs, holders: list) -> int:
     return 0
 
 
-def _make_restricted_token(sid_str: str) -> int:
+def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
     """当前进程令牌的受限版本：删除特权 + 读写双向限制 SID 列表。
 
-    限制列表包含 [登录 SID, Everyone, BUILTIN\\Users, 合成工作区 SID]：
-      * 登录 SID 与 Everyone 用于访问会话窗口站/桌面与早期 DLL 初始化保活
-        （缺少会在某些机器上以 0xC0000142 或 -1 退出）；
-      * BUILTIN\\Users / Everyone 命中 Windows 系统目录（C:\\Windows、Program
-        Files 等）的只读/执行 ACE，让系统 DLL、cmd.exe 可加载；
-      * 合成 SID 只由 sandbox.py 用 Win32 ACL API 授予 workspace、专用临时目录、
-        额外授权目录与 Python 运行时；`.env`、审计目录、程序源码、用户禁止文件夹
-        不授予它，位于授权目录内时 sandbox.py 还会保护 DACL 并移除 Everyone/Users/
-        合成 SID ACE，因此读写都被 pass-2 拒绝。
-    不包含 Authenticated Users / 当前用户 / Administrators：减少通用读权限面；也不
-    叠加 LUA_TOKEN（会触发旧的访问检查兼容问题）。Capability SID（S-1-15-2-*）不能
-    作为限制 SID（CreateRestrictedToken 会返回 ERROR_INVALID_PARAMETER 87）。
+    不使用 WRITE_RESTRICTED（它只让限制 SID 参与写检查，无法隔离读）。为兼容
+    真实交互桌面/控制台启动，限制列表默认包含：
+      * 登录 SID、Everyone、BUILTIN\\Users：窗口站/桌面/系统目录/早期 DLL 初始化；
+      * INTERACTIVE、Authenticated Users、LOCAL、CONSOLE LOGON：交互式会话和
+        conhost/控制台启动所需（覆盖不同 Windows 版本的桌面/控制台 ACL）；
+      * 合成工作区 SID：只由 sandbox.py 授予 workspace / 专用临时目录 / 额外
+        授权目录 / Python 运行时；`.env`、审计目录、程序源码、用户禁止文件夹不授予，
+        且 sandbox.py 会从这些受保护 DACL 中移除上述全部 SID，读写都被 pass-2 拒绝。
+    不包含当前用户 / Administrators；也不叠加 LUA_TOKEN。Capability SID
+    （S-1-15-2-*）不能作为限制 SID（CreateRestrictedToken 返回 WinError 87）。
+    strategy 允许按探测结果切换限制集合或窗口模式（见 _RESTRICTED_STRATEGIES）。
     """
     if not sid_str:
         raise ValueError("missing restricted SID")
@@ -472,14 +504,30 @@ def _make_restricted_token(sid_str: str) -> int:
     holders: list = []
     owned_sids: list[int] = []
     try:
-        rsid = _sid_from_string(sid_str)
-        owned_sids.append(rsid)
-        everyone = _sid_from_string(EVERYONE_SID)
-        owned_sids.append(everyone)
-        users = _sid_from_string(USERS_SID)
-        owned_sids.append(users)
+        names = restricted_strategy_sids(strategy)
         logon = _token_logon_sid(htok, libs, holders)
-        sid_ptrs = [p for p in (logon, everyone, users, rsid) if p]
+        sid_ptrs: list[int] = []
+        if "logon" in names and logon:
+            sid_ptrs.append(logon)
+        sid_map = {
+            "everyone": EVERYONE_SID,
+            "users": USERS_SID,
+            "interactive": INTERACTIVE_SID,
+            "authusers": AUTHENTICATED_USERS_SID,
+            "local": LOCAL_SID,
+            "consolelogon": CONSOLE_LOGON_SID,
+        }
+        rsid = 0
+        for nm in names:
+            if nm == "rsid":
+                rsid = _sid_from_string(sid_str)
+                p = rsid
+            elif nm in sid_map:
+                p = _sid_from_string(sid_map[nm])
+            else:
+                continue
+            owned_sids.append(p)
+            sid_ptrs.append(p)
         arr = (SID_AND_ATTRIBUTES * len(sid_ptrs))()
         for i, p in enumerate(sid_ptrs):
             arr[i].Sid = p
@@ -593,7 +641,8 @@ def _attr_list(libs, handles: list[int], sec_caps=None):
 
 
 def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
-                    token: int | None = None, sid_str: str | None = None) -> int:
+                    token: int | None = None, sid_str: str | None = None,
+                    window_mode: str = "hidden") -> int:
     """在沙箱内创建进程、等待退出并返回退出码。token 由本函数负责关闭。"""
     if not argv:
         raise ValueError("empty argv")
@@ -642,13 +691,15 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
         si.StartupInfo.hStdOutput = handles[1]
         si.StartupInfo.hStdError = handles[2]
         si.lpAttributeList = ctypes.addressof(attr_buf)
-        # 受限令牌子进程若带 CREATE_NO_WINDOW，在无控制台/提权宿主下会在 DLL
-        # 初始化阶段以 0xC0000142 死亡；改为继承/自建控制台（STARTF_USESHOWWINDOW
-        # + SW_HIDE 已隐藏窗口）。AppContainer 仍用 CREATE_NO_WINDOW。
+        # 受限令牌子进程默认继承/自建隐藏控制台（STARTF_USESHOWWINDOW+SW_HIDE），
+        # 某些环境下需要无窗口/分离模式才能启动（由策略探测选择）；AppContainer
+        # 始终用 CREATE_NO_WINDOW。
         flags = (CREATE_UNICODE_ENVIRONMENT
                  | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED)
-        if token is None:
+        if token is None or window_mode == "nowindow":
             flags |= CREATE_NO_WINDOW
+        elif window_mode == "detached":
+            flags |= DETACHED_PROCESS
         cmd_ptr = ctypes.cast(cmd_buf, LPWSTR)
         env_addr = ctypes.addressof(env_buf)
         if token is None:
@@ -716,7 +767,7 @@ def _opt(args: list[str], name: str, default: str = "") -> str:
 
 
 def _probe(provider: str, profile: str = "", workspace: str = "",
-           restricted_sid: str = "") -> int:
+           restricted_sid: str = "", strategy: str = "") -> int:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     sysdir = os.path.join(sysroot, "System32")
     cmd = os.path.join(sysdir, "cmd.exe")
@@ -733,8 +784,10 @@ def _probe(provider: str, profile: str = "", workspace: str = "",
     elif provider == "restricted":
         if not restricted_sid:
             raise ValueError("--sid is required for the restricted probe")
-        token = _make_restricted_token(restricted_sid)
-        rc = _spawn_and_wait(argv, cwd, env, token=token)
+        strat = strategy or "full"
+        token = _make_restricted_token(restricted_sid, strat)
+        rc = _spawn_and_wait(argv, cwd, env, token=token,
+                             window_mode=restricted_strategy_window_mode(strat))
     else:
         raise ValueError(f"unknown provider: {provider}")
     if rc != 0:
@@ -753,7 +806,8 @@ def main(argv: list[str] | None = None) -> int:
             provider = args[1] if len(args) > 1 else "appcontainer"
             return _probe(provider, _opt(args, "--profile", ""),
                           _opt(args, "--workspace", ""),
-                          _opt(args, "--sid", ""))
+                          _opt(args, "--sid", ""),
+                          _opt(args, "--strategy", ""))
         if args[0] == "--config" and len(args) >= 2:
             path = args[1]
             with open(path, "r", encoding="utf-8") as f:
@@ -775,8 +829,11 @@ def main(argv: list[str] | None = None) -> int:
                 sid = str(cfg.get("restricted_sid") or "")
                 if not sid:
                     raise ValueError("missing restricted_sid")
-                token = _make_restricted_token(sid)
-                return _spawn_and_wait(cmd_argv, cwd, env, token=token)
+                strat = str(cfg.get("restricted_strategy") or "full")
+                token = _make_restricted_token(sid, strat)
+                return _spawn_and_wait(
+                    cmd_argv, cwd, env, token=token,
+                    window_mode=restricted_strategy_window_mode(strat))
             raise ValueError(f"unknown sandbox provider: {provider}")
         sys.stderr.write("usage: sandbox_win.py --config <json> | --probe <provider> ...\n")
         return 2

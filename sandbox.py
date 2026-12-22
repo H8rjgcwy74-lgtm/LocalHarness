@@ -56,6 +56,7 @@ class SandboxStatus:
     provider: str               # seatbelt | bwrap | appcontainer | restricted | none
     detail: str = ""
     bwrap_path: str | None = None
+    win_strategy: str = ""      # Windows restricted 令牌探测选中的策略名
 
 
 def _real(p: Path | str) -> Path:
@@ -216,6 +217,7 @@ def looks_like_denial(text: str) -> bool:
 # ---------------------------------------------------------------- L1 detect
 _BWRAP_PROBE: dict[str, bool] = {}
 _WIN_PROBE_CACHE: dict[tuple[str, str], tuple[str, str, str]] = {}
+_WIN_STRATEGY: dict[tuple[str, str], str] = {}
 _WIN_ACL_CACHE: set[tuple] = set()
 
 
@@ -238,6 +240,7 @@ def clear_cache() -> None:
     """清空平台探活与 Windows 授权同步缓存（测试/修改配置后调用）。"""
     _BWRAP_PROBE.clear()
     _WIN_PROBE_CACHE.clear()
+    _WIN_STRATEGY.clear()
     _WIN_ACL_CACHE.clear()
 
 
@@ -264,6 +267,53 @@ def windows_restricted_sid(profile_name: str) -> str:
     digest = hashlib.sha256(("restricted-write|" + profile_name).encode("utf-8")).digest()
     parts = [str(int.from_bytes(digest[i:i + 4], "little")) for i in range(0, 16, 4)]
     return "S-1-5-21-" + "-".join(parts)
+
+
+def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str, str]:
+    """依次尝试受限令牌策略，返回 (可用策略名|None, 失败详情)。
+
+    先套用与 materialize_launch 相同的 token ACL（workspace/temp/运行时/保护路径），
+    再对每个策略运行 `sandbox_win.py --probe restricted --strategy <name>`。
+    真实交互桌面上纯限制令牌可能因窗口站/控制台 ACL 以 rc=5 启动失败；多策略
+    覆盖“扩展会话 SID / 无窗口 / 分离进程 / 精简限制集”，全部仍要求读写隔离。
+    """
+    script = Path(__file__).with_name("sandbox_win.py")
+    exe = sys.executable
+    if not script.is_file() or not exe:
+        return None, "Windows sandbox launcher missing"
+    import sandbox_win
+    env, _removed = sanitize_env(os.environ, [])
+    try:
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                           "System32", "cmd.exe")
+        if plan is None:
+            plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r,
+                                       extra_entries=[], include_runtime=False)
+        rsid = windows_restricted_sid(plan["profile_name"])
+        try:
+            _apply_windows_token_grants(plan, rsid)
+        except Exception as e:
+            return None, (f"restricted grants failed: {type(e).__name__}: "
+                          f"{str(e)[:160]}")
+        probe_cwd = str(plan["cwd"])
+        if not os.path.isdir(probe_cwd):
+            probe_cwd = str(ws_r)
+        errors: list[str] = []
+        for strat in sandbox_win.restricted_strategy_names():
+            r = subprocess.run(
+                [exe, str(script), "--probe", "restricted", "--sid", rsid,
+                 "--strategy", strat, "--workspace", probe_cwd],
+                capture_output=True, timeout=25, env=env)
+            if r.returncode == 0:
+                return strat, ""
+            raw = ((r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"")
+                   + (r.stdout or b""))
+            msg = (raw.decode("utf-8", "replace").strip().replace("\r", " ")
+                   .replace("\n", " ")[:100])
+            errors.append(f"{strat}: rc={r.returncode}" + (f" {msg}" if msg else ""))
+        return None, "restricted probe failed (" + "; ".join(errors) + ")"
+    except Exception as e:
+        return None, f"restricted probe error: {type(e).__name__}: {str(e)[:160]}"
 
 
 def _win_probe(ws: Path) -> tuple[str, str, str]:
@@ -308,28 +358,16 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         app_err = f"AppContainer probe failed (rc={r.returncode}): {msg}"
     except Exception as e:
         app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
-    try:
-        try:
-            _apply_windows_token_grants(plan, rsid)
-        except Exception as e:
-            return ("off", "none",
-                    f"{app_err}; restricted grants failed: {type(e).__name__}: {str(e)[:160]}")
-        r = subprocess.run(
-            [exe, str(script), "--probe", "restricted", "--sid", rsid,
-             "--workspace", probe_cwd if os.path.isdir(probe_cwd) else str(ws_r)],
-            capture_output=True, timeout=25, env=env)
-        if r.returncode == 0:
-            return ("restricted", "restricted",
-                    "Windows restricted-token sandbox (read/write restrictions: protected "
-                    "paths, source, blocked folders and private user files denied; shared "
-                    "Everyone/Users paths stay readable); " + app_err)
-        _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
-        msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:160]
-        return ("off", "none",
-                f"{app_err}; restricted probe failed (rc={r.returncode}): {msg}")
-    except Exception as e:
-        return ("off", "none",
-                f"{app_err}; restricted probe error: {type(e).__name__}: {str(e)[:160]}")
+    strat, rerr = _windows_restricted_probe(ws_r, plan)
+    if strat:
+        key = (str(ws_r), str(_real(app_paths.user_dir())))
+        _WIN_STRATEGY[key] = strat
+        return ("restricted", "restricted",
+                "Windows restricted-token sandbox (strategy=" + strat
+                + "; read/write restrictions: protected paths, source, blocked folders "
+                  "and private user files denied; shared system/session paths stay "
+                  "readable); " + app_err)
+    return ("off", "none", f"{app_err}; {rerr}")
 
 
 def _windows_status(ws: Path, requested: str) -> SandboxStatus:
@@ -341,7 +379,8 @@ def _windows_status(ws: Path, requested: str) -> SandboxStatus:
     if key not in _WIN_PROBE_CACHE:
         _WIN_PROBE_CACHE[key] = _win_probe(ws_r)
     eff, prov, detail = _WIN_PROBE_CACHE[key]
-    return SandboxStatus(requested, eff, prov, detail)
+    return SandboxStatus(requested, eff, prov, detail,
+                         win_strategy=_WIN_STRATEGY.get(key, ""))
 
 
 def exec_cwd(ws: Path, st: SandboxStatus, fallback: str | Path) -> str:
@@ -837,6 +876,10 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     restricted_system_sids = {
         _sid_bytes("S-1-1-0"),         # Everyone
         _sid_bytes("S-1-5-32-545"),    # BUILTIN\Users
+        _sid_bytes("S-1-5-4"),         # INTERACTIVE
+        _sid_bytes("S-1-5-11"),        # Authenticated Users
+        _sid_bytes("S-1-2-0"),         # LOCAL
+        _sid_bytes("S-1-2-1"),         # CONSOLE LOGON
     }
     deny_sids = {sid_bytes} | restricted_system_sids
 
@@ -1027,6 +1070,7 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
         _apply_windows_token_grants(plan, sid)
         cfg["provider"] = "restricted"
         cfg["restricted_sid"] = sid
+        cfg["restricted_strategy"] = getattr(st, "win_strategy", "") or "full"
     cfg_path = temp / f"launch-{os.getpid()}-{uuid.uuid4().hex}.json"
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     launcher = [sys.executable, str(Path(__file__).with_name("sandbox_win.py")),
