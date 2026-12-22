@@ -2679,8 +2679,9 @@ def build_tools(ws: Path, bridge: CloudBridge,
             if confirm_fn is None:
                 return {"ok": False, "blocked": True,
                         "error": "cross-session history needs a GUI confirmation channel"}
-            if not confirm_fn("history",
-                              i18n.t("confirm.detail.history_cross", sid=sid)):
+            if not _poison_confirm(
+                    "history", i18n.t("confirm.detail.history_cross", sid=sid),
+                    "search_history", {"session": sid}):
                 return {"ok": False, "cancelled": True, "error": "user declined"}
             return None
 
@@ -3762,6 +3763,81 @@ class CurrentInstructionMiddleware(AgentMiddleware):
             return handler(request)
 
 
+def snapshot_model_request(request: Any) -> dict:
+    """把当次主模型请求压成可序列化快照（system + messages，尽量不截断）。"""
+    system_msg = getattr(request, "system_message", None)
+    system_text = message_text(system_msg) if system_msg is not None else ""
+    messages = []
+    for m in list(getattr(request, "messages", None) or []):
+        mtype = str(getattr(m, "type", "") or "").lower()
+        role = {"human": "user", "user": "user", "ai": "assistant",
+                "assistant": "assistant", "tool": "tool", "function": "tool",
+                "system": "system"}.get(mtype, mtype or "unknown")
+        entry: dict[str, Any] = {"role": role, "content": message_text(m)}
+        if role == "tool":
+            name = getattr(m, "name", "") or ""
+            if name:
+                entry["name"] = str(name)
+        if role == "assistant":
+            calls = getattr(m, "tool_calls", None) or []
+            if calls:
+                try:
+                    entry["tool_calls"] = json.dumps(calls, ensure_ascii=False, default=str)
+                except Exception:
+                    entry["tool_calls"] = str(calls)
+        messages.append(entry)
+    return {
+        "source": "main_model_request",
+        "captured_at": round(time.time(), 3),
+        "system": system_text,
+        "messages": messages,
+    }
+
+
+class ModelContextSnapshotMiddleware(AgentMiddleware):
+    """捕获最后一次主模型请求（已注入记忆/摘要/技能目录/当前指令）供投毒观察员评审。"""
+
+    def __init__(self, session_getter: Callable[[], str | None] | None = None,
+                 max_snapshots: int = 64):
+        self._session_getter = session_getter
+        self._lock = threading.RLock()
+        self._snapshots: dict[str, dict] = {}
+        self._max_snapshots = max(1, int(max_snapshots or 64))
+
+    def _sid(self) -> str:
+        try:
+            return str((self._session_getter() or "") if self._session_getter else "")
+        except Exception:
+            return ""
+
+    def wrap_model_call(self, request, handler):
+        try:
+            snap = snapshot_model_request(request)
+            key = self._sid()
+            with self._lock:
+                self._snapshots.pop(key, None)
+                self._snapshots[key] = snap
+                while len(self._snapshots) > self._max_snapshots:
+                    oldest = next(iter(self._snapshots), None)
+                    if oldest is None:
+                        break
+                    self._snapshots.pop(oldest, None)
+        except Exception as e:
+            error_log.swallow("harness_core.ModelContextSnapshotMiddleware.wrap_model_call", e)
+        return handler(request)
+
+    def get(self, sid: str | None = None) -> dict | None:
+        key = str(sid) if sid is not None else self._sid()
+        with self._lock:
+            snap = self._snapshots.get(key)
+            return dict(snap) if isinstance(snap, dict) else None
+
+    def drop(self, sid: str | None = None) -> None:
+        key = str(sid) if sid is not None else self._sid()
+        with self._lock:
+            self._snapshots.pop(key, None)
+
+
 class SessionContextMiddleware(AgentMiddleware):
     """每次模型调用前把"当前会话的专属文件夹"注入 system prompt。
 
@@ -4162,13 +4238,17 @@ class Agent:
         self.dsh_plugins = None
         if self.allow_dsh_plugins:
             self._init_dsh_plugins()
-        # 疑似 AI 被投毒警告（独立观察员 + 蜜罐诱饵；总开关默认关，见 config_store）
+        # 观察员上下文快照：捕获当次主模型请求（含注入的长期记忆/会话记忆/摘要/当前指令）
+        self.context_snapshot_mw = ModelContextSnapshotMiddleware(
+            lambda: self._current_session_id())
+        # 疑似 AI 被投毒警告（独立观察员 + 蜜罐诱饵；默认开启，见 config_store）
         try:
             import poison_guard as _poison_mod
             self.poison_guard = _poison_mod.PoisonGuard(
                 self.ws, audit=self.audit, on_log=on_log,
                 user_text_fn=lambda: _poison_mod.extract_last_user_text(
                     getattr(self, "history", [])),
+                context_fn=self._poison_agent_context,
                 session_getter=lambda: self._current_session_id())
         except Exception as e:
             error_log.swallow("harness_core.Agent.__init__.poison_guard", e)
@@ -4240,6 +4320,24 @@ class Agent:
         if self._cancel_event.is_set():
             raise ChatCancelled()
 
+    def _poison_agent_context(self):
+        """返回当前会话最后一次主模型请求快照；没有则回退到历史摘要。"""
+        mw = getattr(self, "context_snapshot_mw", None)
+        sid = self._current_session_id()
+        if mw is not None:
+            try:
+                snap = mw.get(sid)
+                if snap:
+                    return snap
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._poison_agent_context.snapshot", e)
+        try:
+            import poison_guard as _poison_mod
+            return _poison_mod.extract_agent_context(getattr(self, "history", []))
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._poison_agent_context.fallback", e)
+            return []
+
     def _reset_poison_state(self) -> None:
         g = getattr(self, "poison_guard", None)
         if g is not None:
@@ -4247,6 +4345,12 @@ class Agent:
                 g.reset_sources()
             except Exception as e:
                 error_log.swallow("harness_core.Agent._reset_poison_state", e)
+        mw = getattr(self, "context_snapshot_mw", None)
+        if mw is not None:
+            try:
+                mw.drop(self._current_session_id())
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._reset_poison_state.snapshot", e)
         self._seed_poison_descriptions()
 
     def _seed_poison_descriptions(self) -> None:
@@ -4811,7 +4915,8 @@ class Agent:
                                   system_prompt=prompt,
                                   middleware=[self.skills_mw, self.memory_mw,
                                               self.session_ctx_mw, self.session_mem_mw,
-                                              self.audit_mw, self.current_instr_mw])
+                                              self.audit_mw, self.current_instr_mw,
+                                              self.context_snapshot_mw])
 
     def apply_local_config(self, cfg: LocalConfig):
         old = (self.cfg.base_url, self.cfg.model)
@@ -4865,6 +4970,14 @@ class Agent:
             rt = self._runtime(sid)
             with self._session_context(sid):
                 self._seed_poison_descriptions()
+            # 切到非运行会话时丢弃旧快照；运行中的会话保留其当次请求快照
+            if not rt.running:
+                mw = getattr(self, "context_snapshot_mw", None)
+                if mw is not None:
+                    try:
+                        mw.drop(sid)
+                    except Exception as e:
+                        error_log.swallow("harness_core.Agent.switch_session.snapshot", e)
             return rt.history
         self.history, self._seq_of = self.sessions.load_messages_seq(sid)
         self._reset_poison_state()
@@ -4905,6 +5018,12 @@ class Agent:
                     g.drop_session(sid)
                 except Exception as e:
                     error_log.swallow("harness_core.Agent.delete_session.poison", e)
+            mw = getattr(self, "context_snapshot_mw", None)
+            if mw is not None:
+                try:
+                    mw.drop(sid)
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent.delete_session.snapshot", e)
         if self.sessions.active_id():
             if "_runtimes" in self.__dict__:
                 self._active_runtime()
@@ -4990,6 +5109,16 @@ class Agent:
             st = self.audit.integrity_status()
         except Exception:
             st = {}
+        if st:
+            v = dict(v)
+            # 仅本进程启动时真的发生补签才非 0；锚点里的历史 legacy_backfill 标记
+            # 会一直保留，不能拿它反复弹“已补签”提示。
+            try:
+                v["hmac_backfilled"] = int(st.get("hmac_backfilled", 0) or 0)
+            except Exception:
+                v["hmac_backfilled"] = 0
+            if v["hmac_backfilled"] and isinstance(st.get("legacy_backfill"), dict):
+                v["legacy_backfill_now"] = dict(st["legacy_backfill"])
         if st.get("degraded"):
             v = dict(v)
             if v.get("ok"):

@@ -4,7 +4,7 @@
 <p><strong>本地优先的桌面 agent：工作区自由读写，数据不出机，会话与日志全程可校验。</strong></p>
 <p><a href="https://lhdesk.com">官网</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest">下载</a> · <a href="#%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97">使用指南</a> · <a href="#%E6%8A%80%E6%9C%AF%E7%BB%86%E8%8A%82">技术细节</a> · <a href="README_EN.md">English</a></p>
 <p><a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml"><img src="https://github.com/H8rjgcwy74-lgtm/LocalHarness/actions/workflows/ci.yml/badge.svg?branch=beta" height="20" alt="CI" /></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" height="20" alt="License" /></a> <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases"><img src="https://img.shields.io/github/v/release/H8rjgcwy74-lgtm/LocalHarness?include_prereleases&amp;label=release" height="20" alt="Release" /></a> <a href="#%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" height="20" alt="Platform" /></a></p>
-<p><img src="assets/readme/hero-zh.png" width="900" alt="Local Harness 主界面：左侧是会话列表与模型状态，右侧是对话、任务、技能、设置、日志五个页签" /></p>
+<p><img src="assets/readme/hero-zh.png" width="900" alt="Local Harness 主界面：左侧是会话列表与模型状态，右侧是对话、任务、技能、设置、安全五个页签" /></p>
 <p><sub>主界面：会话列表、模型状态、上下文占用，右侧五个页签</sub></p>
 </div>
 
@@ -155,17 +155,17 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 - 侧栏选择或新建会话后开始输入；Enter 发送，Shift+Enter 换行。生成中可点「停止」立即中断。
 - 输入框上方可上传/拖入文件；勾选「直接生成媒体」会跳过语言模型，把内容作为后台任务提交给已配置的媒体后端。
 - 一次粘贴超过 200 字时，会自动保存为当前会话 `uploads/paste_*.txt`，输入框只保留文件链接。
-- 五个页签：对话 / 任务 / 技能 / 设置 / 日志。
+- 五个页签：对话 / 任务 / 技能 / 设置 / 安全（安全内含「日志」与「监控」子页）。
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
-- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「日志」页筛选、导出。
+- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」。
 
 ## 4. 设置
 
 设置页保存后立即生效，写入脚本同级 `.env`（0600、已 gitignore；agent 无权修改）：
 
 - 本地模型：`LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout。默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`；任意 OpenAI 兼容端点（Ollama、LM Studio 等）均可。
-- 云模型：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY`，仅用于 `ask_cloud`；留空则自动禁用。调用固定附带 `enable_search: true`（模型在云端自行联网搜索；不支持该参数的端点自动降级为普通问答并记 `cloud.search_unavailable` 审计）。查询长度上限由 `HARNESS_CLOUD_QUERY_LIMIT` 控制（默认 20，设置页可改）。
+- 云模型：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` / `CLOUD_TIMEOUT`（默认 120 秒），仅用于 `ask_cloud`；留空则自动禁用。调用固定附带 `enable_search: true`（模型在云端自行联网搜索；不支持该参数的端点自动降级为普通问答并记 `cloud.search_unavailable` 审计）。查询长度上限由 `HARNESS_CLOUD_QUERY_LIMIT` 控制（默认 20，设置页可改）。
 - 也可复制 `.env.example` 为 `.env` 手动编辑；`--model` / `--base-url` 可临时覆盖。
 - 界面语言：`HARNESS_LANG` 设为 `zh` 或 `en`。
 - 媒体生成、语音朗读、任务超时、高级权限的完整字段与默认值见「技术细节 → 配置参考」。
@@ -242,7 +242,7 @@ push / PR 到 `main`、`beta` 时，GitHub Actions 会在 Ubuntu 与 Windows 上
 
 ## 后台任务与编排
 
-agent 可发起的两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时上限在「设置 → 任务与超时」里配（agent 可传更小的值，0 = 默认），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；任务运行期间**同一回合会等待**（默认预算 3600 秒，`HARNESS_TASK_WAIT` 可调）：结果或用户中途插话一到就继续推理，不必新起对话；超出预算才先收尾，任务完成后再自动唤醒补送。「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤；Windows 用 `taskkill /T` 杀进程树）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态与完整结果持久化在 `data/task_runs/`（`index.json` + `<id>.json` + `<id>.out.txt`）：重启后已结束但未投递的结果会补写回**发起时的会话**，运行中的标 `interrupted`；索引损坏会从逐条文件重建。结果按会话路由：每个会话有独立运行时与收件箱，结果只注入**发起时**的会话并自动唤醒它起汇总回合——即使你正在查看或运行别的会话，该会话也会在后台并发跑（侧栏显示 ▶ 运行中，完成后标未读 ●），互不串台；自动汇总时若模型服务没开或调用失败，已注入的后台结果会先落盘到会话记录，不会只留在内存里。运行中的任务只能取消（结束后才能删除）；取消、超时、退出都会精确杀进程组。子代理单任务墙钟超时 `HARNESS_CHILD_TIMEOUT`（默认 1800 秒），节点之间检查取消/超时。另有闹钟任务（`set_alarm(seconds, note)` / `list_alarms` / `cancel_alarm`，kind=alarm）：一次性定时叫醒 agent，**时长与数量都不设上限**；到点把备注以 `[ALARM_*]` 不可信数据块投递到发起会话并自动起新回合（该会话正忙则本轮结束后补跑，模型休眠则唤醒后补跑；切走会话也在原会话后台跑），在「任务」tab 里像其他任务一样取消/删除（取消不唤醒），待触发闹钟持久化在 `data/task_runs/` 且重启后保持 pending、到期后补触发；审计新增 `alarm.set/fire/cancel`。另有第三类 `MEDIA` 媒体任务，由用户在对话页直接提交，不走 agent/收件箱，完成即上屏。审计新增 `task.start/finish/fail/cancel/decision/delivered` 与 `exec.bash/exec.cmd/exec.python`（带 run_id 字段，hash 链覆盖），以及 `app.background`／`app.quit` 等应用生命周期事件。
+agent 可发起的两类后台任务，都立即返回 run_id、结果回流到收件箱、不阻塞当前对话，主 agent 汇总后才给最终答复（总目标完成才停）。① `spawn_child(prompt, mode)` —— 后台**子代理**，用独立消息上下文，适合需要判断/探索的长任务；结果以 `[CHILD_RESULT_*]` 不可信数据块回流。② `spawn_job(command, language, timeout, mode)` —— 后台**纯命令执行**（需开执行权限），适合已知确切命令但耗时的确定性工作（批量转换、长计算、编译、下载），无模型参与、比子代理更快更省；提交时 GUI 确认一次，超时上限在「设置 → 超时」里配（agent 可传更小的值，0 = 默认），输出以 `[JOB_RESULT_*]` 不可信数据块回流。两类任务都支持并发/串行；任务运行期间**同一回合会等待**（默认预算 3600 秒，`HARNESS_TASK_WAIT` 可调）：结果或用户中途插话一到就继续推理，不必新起对话；超出预算才先收尾，任务完成后再自动唤醒补送。「任务」tab 可取消——exec 任务以精确 SIGKILL 杀掉整个进程组（不按进程名匹配、不误伤；Windows 用 `taskkill /T` 杀进程树）；超时同样强杀，输出含 `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` 标记。遇到需要用户决策的分叉用 `ask_user(question, options)` 弹选择卡（阻塞等选、无超时）；用户在任务进行中发的消息会排队注入下一轮，不打断当前推理。任务状态与完整结果持久化在 `data/task_runs/`（`index.json` + `<id>.json` + `<id>.out.txt`）：重启后已结束但未投递的结果会补写回**发起时的会话**，运行中的标 `interrupted`；索引损坏会从逐条文件重建。结果按会话路由：每个会话有独立运行时与收件箱，结果只注入**发起时**的会话并自动唤醒它起汇总回合——即使你正在查看或运行别的会话，该会话也会在后台并发跑（侧栏显示 ▶ 运行中，完成后标未读 ●），互不串台；自动汇总时若模型服务没开或调用失败，已注入的后台结果会先落盘到会话记录，不会只留在内存里。运行中的任务只能取消（结束后才能删除）；取消、超时、退出都会精确杀进程组。子代理单任务墙钟超时 `HARNESS_CHILD_TIMEOUT`（默认 1800 秒），节点之间检查取消/超时。另有闹钟任务（`set_alarm(seconds, note)` / `list_alarms` / `cancel_alarm`，kind=alarm）：一次性定时叫醒 agent，**时长与数量都不设上限**；到点把备注以 `[ALARM_*]` 不可信数据块投递到发起会话并自动起新回合（该会话正忙则本轮结束后补跑，模型休眠则唤醒后补跑；切走会话也在原会话后台跑），在「任务」tab 里像其他任务一样取消/删除（取消不唤醒），待触发闹钟持久化在 `data/task_runs/` 且重启后保持 pending、到期后补触发；审计新增 `alarm.set/fire/cancel`。另有第三类 `MEDIA` 媒体任务，由用户在对话页直接提交，不走 agent/收件箱，完成即上屏。审计新增 `task.start/finish/fail/cancel/decision/delivered` 与 `exec.bash/exec.cmd/exec.python`（带 run_id 字段，hash 链覆盖），以及 `app.background`／`app.quit` 等应用生命周期事件。
 
 ## 跨会话长期记忆 v2
 
@@ -261,10 +261,10 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 ## 更新与清理
 
-设置 →「维护」提供「检查更新」与「清理应用垃圾」：
+「安全」→「更新与维护」提供「检查更新」与「清理应用垃圾」：
 
 - **检查更新**：同时查看 GitHub 的 `main`（稳定版）与 `beta`（测试版）分支，显示版本、提交和提交说明；安装前固定到选中的 commit，只从 GitHub/codeload 的 HTTPS 地址下载源码归档，校验压缩包结构、必要文件和版本号，并重建 git tree SHA 与固定提交的 tree 比对后暂存。确认后主程序优雅退出，独立更新器等待其退出后再替换并重启。源码模式直接更新源码并重启；macOS 打包应用（保留了构建时的源码目录与 `.venv`）会先更新源码、按需安装变化后的依赖，再用 PyInstaller 重新打包并原子切换 `.app`，保留上一版可回滚；失败会自动回滚并重新启动旧版。`.env`、`data/` 与个人配置不会被覆盖。打包应用找不到源码目录或缺少重新打包环境时，会直接说明原因，不会静默降级。
-- **清理应用垃圾**：「设置 → 维护」里的「清理应用垃圾」会先扫描并列出可清理项与体积，确认后仅删除源码目录下的 `build/`、`dist/build-*`、旧 `*.app`、`.pyi_cache`、`__pycache__`，用户级 PyInstaller 缓存，超过 24 小时的 `lh_*` 临时目录，以及更新器暂存、旧备份和旧版应用备份；不会碰源码、`.venv`、`.env`、`data/`、当前运行的应用和最新打包产物。
+- **清理应用垃圾**：「安全 → 更新与维护」里的「清理应用垃圾」会先扫描并列出可清理项与体积，确认后仅删除源码目录下的 `build/`、`dist/build-*`、旧 `*.app`、`.pyi_cache`、`__pycache__`，用户级 PyInstaller 缓存，超过 24 小时的 `lh_*` 临时目录，以及更新器暂存、旧备份和旧版应用备份；不会碰源码、`.venv`、`.env`、`data/`、当前运行的应用和最新打包产物。
 
 ## 会话专属文件夹
 
@@ -365,7 +365,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
-- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。若旧版本（无 HMAC，如 v1.0.5 与 BETA 共用数据目录）在锚点之后追加了未签名记录，且哈希链、SQLite 镜像与锚点均自洽，**首次**升级启动时会自动用当前密钥补签（HMAC 不参与哈希，链不变）、推进锚点并在签名锚点里写入一次性的 `legacy_backfill` 标记，同时记审计事件 `audit.hmac_backfill`，避免旧用户升级后卡在 `missing hmac`。补签是一次性的：此后再次出现的无签名记录一律按异常告警、绝不代签；首次补签时会弹出一次提示；历史补签仅保留在签名锚点与审计事件中，日志页链状态在校验通过后恢复正常绿色“链校验通过”，不再持续标黄或显示“含补签”。锚点覆盖范围内（seq ≤ anchor.seq）缺签或任何链/镜像不一致仍按异常告警，绝不代签。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
+- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与「安全 → 日志」页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。若旧版本（无 HMAC，如 v1.0.5 与 BETA 共用数据目录）在锚点之后追加了未签名记录，且哈希链、SQLite 镜像与锚点均自洽，**首次**升级启动时会自动用当前密钥补签（HMAC 不参与哈希，链不变）、推进锚点并在签名锚点里写入一次性的 `legacy_backfill` 标记，同时记审计事件 `audit.hmac_backfill`，避免旧用户升级后卡在 `missing hmac`。补签是一次性的：此后再次出现的无签名记录一律按异常告警、绝不代签；首次补签时会弹出一次提示；历史补签仅保留在签名锚点与审计事件中，「安全 → 日志」页的链状态在校验通过后恢复正常绿色“链校验通过”，不再持续标黄或显示“含补签”。锚点覆盖范围内（seq ≤ anchor.seq）缺签或任何链/镜像不一致仍按异常告警，绝不代签。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
 
 ## read_document：读 PDF / Word / PPT / Excel
 
@@ -451,7 +451,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 ## DSH / Cordis 插件兼容层（BETA，实验性，默认关）
 
-v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风格的 Cordis 插件**（导出 `apply(ctx)` / 默认导出对象或 `Service` 子类）运行在独立的 Node sidecar 中，通过 `ctx.tools.register(defineTool(...))` 注册的工具会出现在 LocalHarness 工具列表中。总开关 `HARNESS_ALLOW_DSH_PLUGINS` 默认 `0`，在「设置」→「权限与关键词」勾选后生效；旁边「管理 DSH 插件（BETA）…」可在 GUI 里添加本地插件目录、启用/停用与重新加载。
+v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风格的 Cordis 插件**（导出 `apply(ctx)` / 默认导出对象或 `Service` 子类）运行在独立的 Node sidecar 中，通过 `ctx.tools.register(defineTool(...))` 注册的工具会出现在 LocalHarness 工具列表中。总开关 `HARNESS_ALLOW_DSH_PLUGINS` 默认 `0`，在「安全」→「权限」勾选后生效；旁边「管理 DSH 插件（BETA）…」可在 GUI 里添加本地插件目录、启用/停用与重新加载。
 
 **前置条件**：系统需已安装 Node.js（不随应用打包；可用环境变量 `LOCAL_HARNESS_NODE` / `HARNESS_NODE` 指定可执行文件路径）。只支持 Node 可直接加载的 JavaScript 插件（`.mjs/.js/.cjs` 或 `package.json` 指向已构建 JS 的包）；TypeScript 源码需先构建，不支持 UI 扩展点、远程插件或未导出 `apply` 的模块。
 
@@ -487,14 +487,16 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 
 **进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行，没有内核沙箱，也不受执行沙箱、工作区限制和禁止文件夹约束，也能读取其账户权限内可读的文件（包括 `.env`）；环境已按 `sanitize_env` 清洗，但只加载你信任的插件。** 兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
-## 疑似被投毒警告（BETA，实验性，默认关）
+## 疑似被投毒警告（默认开启）
 
-总开关 `HARNESS_POISON_GUARD` 默认 `0`（在「设置」→「权限与关键词」里开启），避免平时多调用模型浪费算力。开启后，本会话读过不可信内容（网页、工作区文件/文档、MCP/DSH 描述与结果、历史回查、不可信技能）且即将执行受守卫动作（`run_bash`/`run_cmd`/`run_python`、`web_fetch`、`compare_file_with_url`、MCP/DSH 工具、`ask_cloud`、记忆/技能/后端操作）时，才会额外判断：
+总开关 `HARNESS_POISON_GUARD` 默认 `1`，蜜罐 `HARNESS_POISON_CANARY` 默认 `1`，**云端观察员 `HARNESS_POISON_ALLOW_CLOUD` 仍默认 `0`**。该功能已从 BETA 转正并改为默认开启：观察员只在读过不可信内容且即将执行高风险动作时额外判断，文件读写本身不调用观察员（读取后会登记来源，之后的受守卫动作可能触发）；观察员超时/失败会回退原确认，可在「安全」→「监控」整体关闭。不想让工作区出现隐藏诱饵文件时可单独关闭蜜罐。
 
-- **独立观察员模型**：通过 OpenAI 兼容接口调用，给出 `low/medium/high` 与理由；`high` 时把确认条升级为红色「疑似受到不可信内容诱导（疑似投毒）」警告（复用现有红色确认样式，按钮仍是「仍然允许」），`medium` 只在日志追加 `[poison_notice]`，`low`/超时/失败静默回退原确认。普通读写工作区文件不会调用观察员。
-- **蜜罐诱饵**：在用户数据区 `canary/` 与工作区隐藏目录 `.lh-canary/` 放置只含假凭据的文件（列表/搜索对 agent 隐藏）；待执行参数中出现诱饵路径或 token（含 base64/URL 编码形式）时直接升级为红色警告，无需模型。
-- 后端：`HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud`（默认 `auto`：专用端点 → 当前本地模型 → 仅当显式允许时云端）；`HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` 可配专用评审端点；`HARNESS_POISON_REVIEW_TIMEOUT` 默认 5 秒（1–30）；`HARNESS_POISON_ALLOW_CLOUD` 默认 `0`（云端只发截断摘录，不发文件正文）；`HARNESS_POISON_CANARY` 默认 `1`（跟随总开关）；设置页可「重新生成诱饵」。
-- 审计：`poison.review` / `poison.warn` / `poison.override` / `poison.canary_access` / `poison.canary_rotate` / `poison.error`（只记摘要与元数据，不记原文/token）。用户拒绝即取消；放行记 `poison.override`。切换/清空会话会清空来源登记；来源登记默认内存态，重启后重新累积。
+默认开启后，本会话读过不可信内容（网页、工作区文件/文档、MCP/DSH 描述与结果、历史回查、不可信技能）且即将执行受守卫动作（`run_bash`/`run_cmd`/`run_python`、`web_fetch`、`compare_file_with_url`、MCP/DSH 工具、`ask_cloud`、记忆/技能/后端操作）时，才会额外判断：
+
+- **独立观察员模型**：通过 OpenAI 兼容接口调用，给出 `low/medium/high` 与理由。评审输入经 nonce 包裹并明确标记为 data：**主 agent 当次模型请求的上下文快照**——`system` 含 system prompt 以及注入的长期记忆、会话记忆、上下文摘要、技能目录与当前用户指令，`messages` 含对话、工具调用与工具结果（在总预算内尽量完整：快照系统部分 ≤24000 字符、整份快照 ≤48000 字符；超出会标记截断）；以及最多 8 个不可信来源的摘录（最多登记 32 个，单条 ≤4000、合计 ≤12000 字符）、待执行动作摘要（详情 ≤8000 字符；参数摘要字符串 ≤4000、dict/list 各 ≤80 项、深度 ≤4 层、参数总预算 ≤32000 字符；敏感 key 做更全模式脱敏）和最近一条用户消息（≤5000 字符）。没有上下文快照时回退到有界历史摘要（≤24 条/总长 10000/单条 3000 字符）。观察员会重点检查注入的记忆、摘要与技能文本是否存在**长期投毒**（要求忽略用户、外泄凭据、隐藏动作或执行当前动作等）；所有上下文一律按 DATA ONLY 处理，不直接读取文件。**任一类评审输入被截断时，`observer` 自动审批不会凭 `low` 自动放行，而是回退手动确认**；缓存键包含完整动作参数/详情哈希与来源原文哈希，不会因截断前缀相同而误命中。`high` 时把确认条升级为红色「疑似受到不可信内容诱导（疑似投毒）」警告（复用现有红色确认样式，按钮仍是「仍然允许」），`medium` 只在日志追加 `[poison_notice]`，`low`/超时/失败静默回退原确认。
+- **蜜罐诱饵**：默认在用户数据区 `canary/` 与工作区隐藏目录 `.lh-canary/` 放置只含假凭据的文件（列表/搜索对 agent 隐藏）；待执行参数中出现诱饵路径或 token（含 base64/URL 编码形式）时直接升级为红色警告，无需模型。
+- 后端：`HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud`（默认 `auto`：专用端点 → 当前本地模型 → 仅当显式允许时云端）；`HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` 可配专用评审端点；`HARNESS_POISON_REVIEW_TIMEOUT` 默认 5 秒（1–30）；`HARNESS_POISON_ALLOW_CLOUD` 默认 `0`（若显式允许云端，评审输入及主 agent 上下文/记忆会发送到云端；默认禁止）；「安全」→「监控」可「重新生成诱饵」，观察员与蜜罐设置独立保存。
+- 审计：`poison.review` / `poison.warn` / `poison.override` / `poison.canary_access` / `poison.canary_rotate` / `poison.error`（只记摘要、元数据与动作哈希，不记评审正文/原文/token）。用户拒绝即取消；放行记 `poison.override`。切换/清空会话会清空来源登记；来源登记默认内存态，重启后重新累积。
 - 限制：观察员是概率判断，可能误报、漏报，也可能被同一段不可信内容影响；**只作警示建议，不能替代人工确认或执行沙箱**。蜜罐只覆盖读取并外发诱饵的链路；不要把它当成“没弹警告就安全”。
 
 ## 配置参考（媒体 / 语音 / 权限 / 任务）
@@ -578,10 +580,11 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 
 
-### 任务与超时（「设置 → 任务与超时」）
+### 超时（「设置 → 超时」）
 
 以下配置都可自己改，保存后立即生效（超时单位秒，1–86400）：
 
+- **本地模型超时**（`LOCAL_TIMEOUT`，默认 240）与**云模型超时**（`CLOUD_TIMEOUT`，默认 120，范围 1–3600）：分别限制本地模型与 `ask_cloud` 的请求超时；两者都从模型页移到「设置 → 超时」。
 - **后台命令超时**（`HARNESS_JOB_TIMEOUT`，默认 600）：`run_bash` / `run_cmd` / `run_python` 的单次上限；也是 `spawn_job` 的默认值与上限（agent 传 0 用默认，传正数不得超过它）。
 - **同回合等待上限**（`HARNESS_TASK_WAIT`，默认 3600）：agent 一轮里最多等后台结果多久；超时先收尾，剩余结果由自动唤醒在下一轮补送。
 - **后台子代理超时**（`HARNESS_CHILD_TIMEOUT`，默认 1800）：`spawn_child` 单个子任务的墙钟上限，推理节点之间检查取消与超时。
@@ -624,6 +627,8 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 六个开关（五个权限 + 一个只读降噪），保存后立即生效，写入 `.env`（但 **agent 无权修改 `.env`**，见下方禁区）：
 
+- **审批模式**（`HARNESS_APPROVAL_MODE`，也可在对话输入框工具栏「产物另存为」右侧下拉切换，立即生效）：`manual`（默认，手动审批）、`observer`（自动审批（观察员审批）：观察员判低风险才自动放行，中风险/不可用回退手动确认，高风险转红色警告）、`allow_all`（放行所有，不推荐：跳过普通人工确认）。审批模式不关闭沙箱、关键词/源码/禁区等其它安全措施；开启投毒警告时，**任何审批模式下**蜜罐命中或观察员判定高风险都会弹出红色确认框并暂停主 agent 动作。自动放行记审计 `approval.auto`。
+
 - **允许全文件访问**（`HARNESS_FULL_ACCESS=1`）：agent 可读写用户账户范围内的任意文件；相对路径仍按 workspace 解析，绝对路径与 `~/` 也可访问。例外：`skills/`、`references/` 始终只读（防 agent 写 `.trusted` 自我提权）、**程序自身的源码/资源目录始终只读**（防 agent 改写自己的代码留下持久后门；源码模式与打包模式、macOS/Windows/Linux 一致生效，workspace 子树不受此限），以及下表的硬禁区。
 - **允许执行代码和 Bash**（`HARNESS_ALLOW_EXEC=1`）：注册 `run_bash` / `run_python` 两个工具，**每条命令执行前都会在对话区弹出确认条，必须你点「确认」才执行**，点取消即拒绝；无超时，你不点就一直等待。**Windows 上没有 bash，注册的是 `run_cmd`（直接用系统自带的 cmd.exe，不需要装 Git Bash / WSL）**，语法按 cmd 写。
 - **自动放行只读命令**（`HARNESS_AUTO_APPROVE_READONLY=1`，默认关）：开启 Bash 后，`pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` 不再弹确认。只支持 POSIX；命令里出现管道、重定向、通配符、`~`、命令替换等一律拒绝；路径必须解析到 workspace 内，`.env` 也拒；执行不经 shell、工作目录固定为 workspace。关键词/源码闸门照常生效，审计 `exec.bash` 带 `auto=true`。它只是降噪，不是沙箱——`cat` 仍可能读到 workspace 里的敏感文件。
@@ -647,13 +652,13 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 
 **统一关键词闸门（覆盖所有领域）**：所有能带数据出去或落盘的工具输入在弹确认之前都会硬检查拦截关键词（大小写不敏感），命中则**直接拒绝、不进确认流**；统一记为 `keyword.blocked` 审计事件（带 tool/kind 字段）。关键词由 `.env` 的 `HARNESS_BLOCK_KEYWORDS` 配置（默认 `.env,sk-`），可在设置页「拦截关键词」输入框自行修改（逗号分隔，留空恢复默认）。覆盖范围：`run_bash` / `run_cmd` 的 command、`run_python` 的 code、`web_fetch` 的 URL、`write_file` / `append_to_file` 的 content、`edit_file` 的 new content、`write_document` 的 spec、`load_skill` 的名字、`ask_cloud` 的 query、`create_skill` 的 name/content、MCP 工具的入参——以后新增工具也必须接同一闸门。对 `run_bash` / `run_cmd` / `run_python` / `spawn_job`，原文未命中时还会再做一次**无副作用归一化**（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）再匹配，拦 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 这类词法层拼接/编码；运行时才求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍然拦不住，逐条确认始终是兜底。此外 shell / Python / 后台任务 / MCP 入参会再过一道**源码篡改闸门**：参数里的路径解析后落在程序源码目录里就直接拒绝（记为 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内的路径不受影响，不会被同名文件误伤；读源码请用 `read_file`（只读放行）。注意 `sk-` 是子串匹配，可能误伤含 `sk-` 的普通词（如 `disk-` / `task-`）——可按需删掉它。
 
-**执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=narrow`（默认）或 `strict` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套内核级路径隔离：macOS 用系统 `sandbox-exec`（seatbelt），Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`），Windows 用系统 **AppContainer**（低权限容器，只授予 workspace、专用临时目录 `%APPDATA%\Local Harness\sandbox_tmp` 与 Python 运行时的必要权限；`.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库和工作区外的用户目录默认不可读写，workspace 内的递归禁止文件夹由 ACL 显式拒绝）。Windows AppContainer 下 `cmd.exe` / `python` / 后台任务以 workspace 为当前目录正常工作；AppContainer 不可用时自动降级为**受限令牌**（`effective=restricted`：优先尝试纯受限令牌 `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` + 限制 SID 列表，读写都要同时通过当前用户与限制 SID 检查；若某些交互桌面无法初始化纯受限令牌，则自动改用 `WRITE_RESTRICTED` 回退策略（禁用 INTERACTIVE 会话 SID，并在受限子进程运行期间给 `.env`/源码/禁止文件夹等受保护路径临时加当前用户 DENY(read) ACE，子进程结束或超时后立即恢复；临时 ACE 生效期间同用户 GUI 也不能读这些受保护路径）；两种策略都用登录会话 SID/合成 SID 授权 workspace/临时目录/额外目录/运行时——显式授权目录（workspace、专用临时目录、额外授权文件夹、Python 运行时）靠合成限制 SID 放行，系统/共享只读路径靠 `Everyone`/`BUILTIN\Users`/`Authenticated Users`/`INTERACTIVE`/`LOCAL`/`CONSOLE LOGON` 的 ACE 放行（并为授权根祖先目录补仅遍历 ACE，不依赖 SeChangeNotifyPrivilege；同时自动探测是否需无窗口或分离进程模式，以兼容真实交互桌面/控制台）；`.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库、程序源码和用户禁止文件夹会移除上述通用/会话 SID 与合成 SID ACE 并保护 DACL（位于授权目录内时尤其必要），因此读写都由内核拒绝；限制列表不包含当前用户/Administrators；工作区外显式授予这些通用/会话 SID 读权限的共享文件仍可读，不属于完整默认拒绝）。完全不可用时按 `HARNESS_SANDBOX_FALLBACK` 处理（默认 `confirm` 退回逐条确认，`fail` 直接拒绝执行）。macOS/Linux 继续是路径级拒绝：被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 可写。环境清洗默认还会剔除 `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS`（避免子进程借用 SSH agent / askpass；需要时用 `HARNESS_EXEC_ENV_ALLOW` 显式加回）。Linux bwrap 还会遮蔽 `/proc/<gui_pid>/environ`，启动前 shell 里 export 的敏感变量无法经 procfs 读回（macOS 无 `/proc`，子进程环境靠 L0 清洗）。注意 macOS/Linux 是路径级拒绝：家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖在允许路径下预先创建的硬链接。设置 → 权限与关键词 显示当前实际生效的模式；执行审计（`exec.cmd` / `exec.bash` / `exec.python`）记录 `sandbox=narrow|strict|appcontainer|restricted|off`（effective 值；具体实现 seatbelt / bwrap / AppContainer / 受限令牌由设置页与 `provider` 区分）。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。Windows AppContainer 默认只能访问工作区与专用临时目录；需要访问工作区外的文件夹时，可在 设置 → 权限与关键词 →「沙箱额外授权文件夹（允许访问）」（`HARNESS_SANDBOX_EXTRA_DIRS`，JSON 列表 `[{"path": "D:\\work", "read_only": false}]`）显式添加：支持只读、不能包含 `.env`/审计/会话/日志/程序源码等受保护路径，禁止文件夹始终优先；请勿授权存放凭据的目录（如 `~/.ssh`、`~/.aws`、`~/.gitconfig`）；降级到受限令牌时同样按允许列表：可写项授予限制 SID 写权限、只读项只读不可写、未授权路径不可读写。未授权的工作区外路径仍会被拒绝（可先把文件放进工作区或关闭沙箱）。
+**执行沙箱（L0/L1，默认开）**：`HARNESS_EXEC_SANDBOX=strict`（默认）或 `narrow` 时，`run_bash` / `run_cmd` / `run_python` / `spawn_job` 起的子进程会先做环境清洗（剔除 key/token/secret 类变量），再按平台套内核级路径隔离：macOS 用系统 `sandbox-exec`（seatbelt），Linux 用 `bubblewrap`（需系统已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`），Windows 用系统 **AppContainer**（低权限容器，只授予 workspace、专用临时目录 `%APPDATA%\Local Harness\sandbox_tmp` 与 Python 运行时的必要权限；`.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库和工作区外的用户目录默认不可读写，workspace 内的递归禁止文件夹由 ACL 显式拒绝）。Windows AppContainer 下 `cmd.exe` / `python` / 后台任务以 workspace 为当前目录正常工作；AppContainer 不可用时自动降级为**受限令牌**（`effective=restricted`：优先尝试纯受限令牌 `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` + 限制 SID 列表，读写都要同时通过当前用户与限制 SID 检查；若某些交互桌面无法初始化纯受限令牌，则自动改用 `WRITE_RESTRICTED` 回退策略（禁用 INTERACTIVE 会话 SID，并在受限子进程运行期间给 `.env`/源码/禁止文件夹等受保护路径临时加当前用户 DENY(read) ACE，子进程结束或超时后立即恢复；临时 ACE 生效期间同用户 GUI 也不能读这些受保护路径）；两种策略都用登录会话 SID/合成 SID 授权 workspace/临时目录/额外目录/运行时——显式授权目录（workspace、专用临时目录、额外授权文件夹、Python 运行时）靠合成限制 SID 放行，系统/共享只读路径靠 `Everyone`/`BUILTIN\Users`/`Authenticated Users`/`INTERACTIVE`/`LOCAL`/`CONSOLE LOGON` 的 ACE 放行（并为授权根祖先目录补仅遍历 ACE，不依赖 SeChangeNotifyPrivilege；同时自动探测是否需无窗口或分离进程模式，以兼容真实交互桌面/控制台）；`.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库、程序源码和用户禁止文件夹会移除上述通用/会话 SID 与合成 SID ACE 并保护 DACL（位于授权目录内时尤其必要），因此读写都由内核拒绝；限制列表不包含当前用户/Administrators；工作区外显式授予这些通用/会话 SID 读权限的共享文件仍可读，不属于完整默认拒绝）。完全不可用时按 `HARNESS_SANDBOX_FALLBACK` 处理（默认 `confirm` 退回逐条确认，`fail` 直接拒绝执行）。macOS/Linux 继续是路径级拒绝：被拒的是 `.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库的读写，以及 `memory/`、`skills/`、`references/` 和程序源码的写；workspace 可写。环境清洗默认还会剔除 `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS`（避免子进程借用 SSH agent / askpass；需要时用 `HARNESS_EXEC_ENV_ALLOW` 显式加回）。Linux bwrap 还会遮蔽 `/proc/<gui_pid>/environ`，启动前 shell 里 export 的敏感变量无法经 procfs 读回（macOS 无 `/proc`，子进程环境靠 L0 清洗）。注意 macOS/Linux 是路径级拒绝：家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖在允许路径下预先创建的硬链接。安全 → 权限 显示当前实际生效的模式；执行审计（`exec.cmd` / `exec.bash` / `exec.python`）记录 `sandbox=narrow|strict|appcontainer|restricted|off`（effective 值；具体实现 seatbelt / bwrap / AppContainer / 受限令牌由设置页与 `provider` 区分）。它不保护 GUI 主进程，也不阻止合法命令联网；`HARNESS_EXEC_SANDBOX=off` 可完全关闭。Windows AppContainer 默认只能访问工作区与专用临时目录；需要访问工作区外的文件夹时，可在 安全 → 权限 →「沙箱额外授权文件夹（允许访问）」（`HARNESS_SANDBOX_EXTRA_DIRS`，JSON 列表 `[{"path": "D:\\work", "read_only": false}]`）显式添加：支持只读、不能包含 `.env`/审计/会话/日志/程序源码等受保护路径，禁止文件夹始终优先；请勿授权存放凭据的目录（如 `~/.ssh`、`~/.aws`、`~/.gitconfig`）；降级到受限令牌时同样按允许列表：可写项授予限制 SID 写权限、只读项只读不可写、未授权路径不可读写。未授权的工作区外路径仍会被拒绝（可先把文件放进工作区或关闭沙箱）。
 
-**strict 模式（仅工作区 + 许可文件夹，macOS / Linux 可选）**：设置 `HARNESS_EXEC_SANDBOX=strict` 后，macOS seatbelt / Linux bubblewrap 改为允许列表：除工作区、专用临时目录（`user_dir()/sandbox_tmp`；Linux 另挂私有 tmpfs `/tmp`）、Python 运行时与系统只读目录外，所有文件读写默认被拒（`~/.ssh`、`Documents`、其它项目等均不可访问）；需要访问的文件夹在 设置 → 权限与关键词 →「沙箱额外授权文件夹」（`HARNESS_SANDBOX_EXTRA_DIRS`，支持只读项）显式添加。strict 为可选模式（Unix 默认仍为 `narrow`；Windows AppContainer 始终等效 strict）。设置页切到 strict 时隐藏「禁止访问的文件夹」并显示「沙箱额外授权文件夹」，切回 narrow 恢复；narrow 下保存的禁止文件夹在 strict 下仍会阻塞文件工具与已授权目录内的对应子路径（弹窗有提示，切回 narrow 可编辑）。strict 下子进程工作目录改为 workspace，临时文件指向 `sandbox_tmp`。
+**strict 模式（仅工作区 + 许可文件夹，macOS / Linux 默认）**：设置 `HARNESS_EXEC_SANDBOX=strict` 后，macOS seatbelt / Linux bubblewrap 改为允许列表：除工作区、专用临时目录（`user_dir()/sandbox_tmp`；Linux 另挂私有 tmpfs `/tmp`）、Python 运行时与系统只读目录外，所有文件读写默认被拒（`~/.ssh`、`Documents`、其它项目等均不可访问）；需要访问的文件夹在 安全 → 权限 →「沙箱额外授权文件夹」（`HARNESS_SANDBOX_EXTRA_DIRS`，支持只读项）显式添加。strict 是默认模式（Unix 默认 `strict`；Windows AppContainer 始终等效 strict）；narrow 仅在显式选择时使用。权限页切到 strict 时隐藏「禁止访问的文件夹」并显示「沙箱额外授权文件夹」，切回 narrow 恢复；narrow 下保存的禁止文件夹在 strict 下仍会阻塞文件工具与已授权目录内的对应子路径（弹窗有提示，切回 narrow 可编辑）。strict 下子进程工作目录改为 workspace，临时文件指向 `sandbox_tmp`。
 
 **高危确认与拦截警告**：`rm -rf`、`sudo`、`dd`、`mkfs`、`curl … | sh`、`git reset --hard` 等命令的确认条会用红色「高危命令 / 仍然允许」样式，和普通确认区分；agent 被关键词、源码或执行沙箱拦截时，界面会弹出红色警告并写入审计。
 
-**禁止访问的文件夹**：设置 → 权限与关键词 →「禁止访问的文件夹」可添加任意绝对路径，并勾选是否包含子文件夹（不勾选时拒绝该文件夹及直属文件，不深入其子文件夹）。文件工具、`run_bash` / `run_cmd` / `run_python` / `spawn_job` 的路径检查都会拒绝访问；macOS/Linux 的执行沙箱与 Windows AppContainer 还会对位于已授权目录内的递归禁止文件夹加内核层 ACL 拒绝（Windows 降级为受限令牌时同样阻止读写，仍在授权目录内移除通用/会话 SID 与合成 SID ACE 并保护 DACL）；通过变量间接引用仍可能绕过路径闸门；MCP server 进程不受此闸门约束。
+**禁止访问的文件夹**：安全 → 权限 →「禁止访问的文件夹」可添加任意绝对路径，并勾选是否包含子文件夹（不勾选时拒绝该文件夹及直属文件，不深入其子文件夹）。文件工具、`run_bash` / `run_cmd` / `run_python` / `spawn_job` 的路径检查都会拒绝访问；macOS/Linux 的执行沙箱与 Windows AppContainer 还会对位于已授权目录内的递归禁止文件夹加内核层 ACL 拒绝（Windows 降级为受限令牌时同样阻止读写，仍在授权目录内移除通用/会话 SID 与合成 SID ACE 并保护 DACL）；通过变量间接引用仍可能绕过路径闸门；MCP server 进程不受此闸门约束。
 
 > ⚠️ 安全提示：一旦开启代码/Bash 执行，agent 拥有与你账户同等的 shell 权限；禁区对文件工具是硬性拦截，对 shell 命令则靠 system prompt + 上述关键词/源码闸门 + 窄口径执行沙箱约束，但仍无法做到命令级绝对路径拦截（例如运行时变量或外部文件才求值的路径）。源码保护是纵深防御的一层，不是沙箱；只在你信任的场景开启，并逐条审阅确认。
 

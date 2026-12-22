@@ -1278,12 +1278,12 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
 
 def status(ws: Path, values: dict | None = None) -> SandboxStatus:
     values = values or {}
-    requested = str(values.get("HARNESS_EXEC_SANDBOX", "narrow") or "narrow").strip().lower()
+    requested = str(values.get("HARNESS_EXEC_SANDBOX", "strict") or "strict").strip().lower()
     if requested not in REQUESTED_MODES:
-        # full 属于 L2，本期未实现；非法值统一按 narrow 处理，交给可用性检测。
+        # full 属于 L2，本期未实现；非法值统一按默认 strict 处理，交给可用性检测。
         if requested == "full":
-            error_log.swallow("sandbox.status", "HARNESS_EXEC_SANDBOX=full is not implemented; using narrow")
-        requested = "narrow"
+            error_log.swallow("sandbox.status", "HARNESS_EXEC_SANDBOX=full is not implemented; using strict")
+        requested = "strict"
     if requested == "off":
         return SandboxStatus("off", "off", "none", "disabled")
 

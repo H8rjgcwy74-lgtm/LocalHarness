@@ -2877,8 +2877,40 @@ class HarnessGUI:
         self._btn(tools, t("save.as"), self._save_artifact, parent_bg=CARD,
                   radius=9, padx=10, pady=4,
                   font=(UI_FONT, 9)).pack(side="left", padx=4)
-        tk.Label(tools, text=t("media.hint"),
-                 bg=CARD, fg=MUTED, font=(UI_FONT, 8)).pack(side="left", padx=8)
+        # 审批模式下拉（按钮 + 原生菜单，不抢焦点）
+        try:
+            _ap_mode = config_store.approval_mode(
+                config_store.read_values(self.env_path))
+        except Exception as e:
+            error_log.swallow("harness_gui._build_chat_tab.approval_mode", e)
+            _ap_mode = "manual"
+        self.approval_mode_var = tk.StringVar(value=_ap_mode)
+        self._approval_menu = tk.Menu(
+            tools, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+            activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+            bd=0, relief="flat")
+        for _code in config_store.APPROVAL_MODES:
+            self._approval_menu.add_command(
+                label=self._approval_label(_code),
+                command=lambda c=_code: self._set_approval_mode(c))
+
+        def _popup_approval():
+            try:
+                self._approval_menu.tk_popup(
+                    self.approval_btn.winfo_rootx(),
+                    self.approval_btn.winfo_rooty() + self.approval_btn.winfo_height())
+            finally:
+                self._approval_menu.grab_release()
+
+        self.approval_btn = self._btn(
+            tools, f"{self._approval_label(_ap_mode)}  ▾",
+            _popup_approval, parent_bg=CARD, radius=9, padx=10, pady=4,
+            font=(UI_FONT, 9))
+        try:
+            self.approval_btn.configure(takefocus=0)
+        except Exception as e:
+            error_log.swallow("harness_gui._build_chat_tab.approval_btn", e)
+        self.approval_btn.pack(side="left", padx=4)
         # 直接生成：跳过语言模型，直接调媒体模型
         self.media_var = tk.BooleanVar(value=False)
         self._media_kinds = [(t("media.kind.image"), "image"),
@@ -3092,7 +3124,7 @@ class HarnessGUI:
         self._btn(top, t("io.manage"), self._open_session_io_window,
                   parent_bg=CARD, radius=9, padx=14, pady=4, width=100).pack(
             side="right", padx=(0, 6), pady=10)
-        # 七个子页（模型 / 权限 / 上下文 / 媒体 / 任务 / 语音 / 后端）用等宽按钮切换；
+        # 六个子页（模型 / 上下文 / 媒体 / 超时 / 语音 / 后端）用等宽按钮切换；
         # 每个子页独立滚动（模型等普通页统一 Canvas + Scrollbar），保存按钮固定在下方。
         sub_bar = tk.Frame(tab, bg=BG)
         sub_bar.pack(side="top", fill="x", padx=14, pady=(2, 6))
@@ -3149,21 +3181,19 @@ class HarnessGUI:
             return content
 
         model_page = _scroll_page("model")
-        perm_page = _scroll_page("perm")
         ctx_page = _scroll_page("context")
         media_page = _scroll_page("media")
         task_page = _scroll_page("task")
         tts_page = tk.Frame(body, bg=BG)
         backend_page = tk.Frame(body, bg=BG)
-        maint_page = _scroll_page("maint")
         for p in (tts_page, backend_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)
 
         sub_buttons = {}
-        sub_pages = {"model": scroll_pages["model"], "perm": scroll_pages["perm"],
+        sub_pages = {"model": scroll_pages["model"],
                      "context": scroll_pages["context"], "media": scroll_pages["media"],
                      "task": scroll_pages["task"], "tts": tts_page,
-                     "backend": backend_page, "maint": scroll_pages["maint"]}
+                     "backend": backend_page}
         def show_sub(key):
             sub_pages[key].tkraise()
             self._settings_sub = key
@@ -3179,16 +3209,14 @@ class HarnessGUI:
             if key == "backend":
                 self._refresh_backends(silent=True)
         for i, (key, label) in enumerate((("model", t("settings.sub.model")),
-                                          ("perm", t("settings.sub.perm")),
                                           ("context", t("settings.sub.context")),
                                           ("media", t("settings.sub.media")),
                                           ("task", t("settings.sub.task")),
                                           ("tts", t("settings.sub.tts")),
-                                          ("backend", t("settings.sub.backend")),
-                                          ("maint", t("settings.sub.maint")))):
+                                          ("backend", t("settings.sub.backend")))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sub(k))
-            # 七个页签等宽平分：grid + uniform，避免「后端」这种短词只占一小截
+            # 六个页签等宽平分：grid + uniform，避免「后端」这种短词只占一小截
             b.grid(row=0, column=i, sticky="ew", padx=(0, 6))
             sub_bar.columnconfigure(i, weight=1, uniform="settings-sub")
             sub_buttons[key] = b
@@ -3199,9 +3227,7 @@ class HarnessGUI:
         left.pack(side="top", fill="x", pady=(0, 8))
         right = tk.Frame(model_page, bg=CARD)
         right.pack(side="top", fill="x")
-        # 权限 / 上下文子页：卡片按内容自然高度、靠上排布
-        lower_perm = tk.Frame(perm_page, bg=CARD)
-        lower_perm.pack(fill="x")
+        # 上下文子页：卡片按内容自然高度、靠上排布
         lower_ctx = tk.Frame(ctx_page, bg=CARD)
         lower_ctx.pack(fill="x")
 
@@ -3298,7 +3324,6 @@ class HarnessGUI:
                    "MEDIA_OPENAI_STATUS_PATH"):
             self.setting_vars[_k] = tk.StringVar(
                 value=config_store.DEFAULTS[_k])
-        secB, fldB, fullB, rB = make_builder(lower_perm)
         secC, fldC, fullC, rC = make_builder(lower_ctx)
         task_card = tk.Frame(task_page, bg=CARD)
         task_card.pack(side="top", fill="x")
@@ -3349,7 +3374,6 @@ class HarnessGUI:
         fldL(t("field.api_key"), "LOCAL_API_KEY", secret=True)
         fldL(t("field.temperature"), "LOCAL_TEMPERATURE")
         fldL(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
-        fldL(t("field.timeout"), "LOCAL_TIMEOUT")
 
         # ---- 右上：云模型 ----
         secR(t("section.cloud"))
@@ -3377,8 +3401,10 @@ class HarnessGUI:
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
 
-        # ---- 任务与超时（用户可调，单位秒）----
+        # ---- 模型与任务超时（用户可调，单位秒；本地/云模型 timeout 也在这里）----
         secT(t("section.task_limits"))
+        fldT(t("field.timeout"), "LOCAL_TIMEOUT")
+        fldT(t("field.cloud_timeout"), "CLOUD_TIMEOUT")
         fldT(t("field.job_timeout"), "HARNESS_JOB_TIMEOUT")
         fldT(t("field.task_wait"), "HARNESS_TASK_WAIT")
         fldT(t("field.child_timeout"), "HARNESS_CHILD_TIMEOUT")
@@ -3552,220 +3578,6 @@ class HarnessGUI:
         tts_engine.trace_add("write", _on_code)
         _tts_sync()
 
-        # ---- 下层：高级权限（横贯全宽）----
-        secB(t("section.advanced"))
-        # 权限开关：前两个一行，新建技能单独一行（文案较长）
-        perm_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(perm_row, rB[0])
-        rB[0] += 1
-        for key, label in (("HARNESS_FULL_ACCESS", t("perm.full_access")),
-                           ("HARNESS_ALLOW_EXEC", t("perm.allow_exec"))):
-            var = tk.StringVar(value=self.setting_vars.get(key, config_store.DEFAULTS[key]))
-            self.setting_vars[key] = var
-            ttk.Checkbutton(perm_row, style="Settings.TCheckbutton", text=label, variable=var,
-                            onvalue="1", offvalue="0").pack(side="left", padx=(0, 18))
-        skillw_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(skillw_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_ALLOW_SKILL_WRITE", config_store.DEFAULTS["HARNESS_ALLOW_SKILL_WRITE"]))
-        self.setting_vars["HARNESS_ALLOW_SKILL_WRITE"] = var
-        ttk.Checkbutton(skillw_row, style="Settings.TCheckbutton", text=t("perm.allow_skill_write"), variable=var,
-                        onvalue="1", offvalue="0").pack(side="left")
-        web_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(web_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_ALLOW_WEB_FETCH", config_store.DEFAULTS["HARNESS_ALLOW_WEB_FETCH"]))
-        self.setting_vars["HARNESS_ALLOW_WEB_FETCH"] = var
-        ttk.Checkbutton(web_row, style="Settings.TCheckbutton", text=t("perm.allow_web_fetch"), variable=var,
-                        onvalue="1", offvalue="0").pack(side="left")
-        # MCP 总开关 + 管理入口：勾选只决定"是否启用"，具体放行哪些工具在管理窗里勾
-        mcp_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(mcp_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_ALLOW_MCP", config_store.DEFAULTS["HARNESS_ALLOW_MCP"]))
-        self.setting_vars["HARNESS_ALLOW_MCP"] = var
-        ttk.Checkbutton(mcp_row, style="Settings.TCheckbutton", text=t("perm.allow_mcp"), variable=var,
-                        onvalue="1", offvalue="0").pack(side="left")
-        self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        # DSH/Cordis 插件兼容层（BETA，实验性，默认关）
-        dsh_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(dsh_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_ALLOW_DSH_PLUGINS", config_store.DEFAULTS["HARNESS_ALLOW_DSH_PLUGINS"]))
-        self.setting_vars["HARNESS_ALLOW_DSH_PLUGINS"] = var
-        ttk.Checkbutton(dsh_row, style="Settings.TCheckbutton", text=t("perm.allow_dsh_plugins"),
-                        variable=var, onvalue="1", offvalue="0").pack(side="left")
-        self._btn(dsh_row, t("dsh.manage"), self._open_dsh_window,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        fullB(tk.Label(lower_perm, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
-                       fg=MUTED, font=(UI_FONT, 9), justify="left",
-                       wraplength=900), pady="hint_y")
-        # 疑似被投毒警告（BETA，默认关）：独立观察员 + 蜜罐诱饵
-        poison_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(poison_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_POISON_GUARD", config_store.DEFAULTS["HARNESS_POISON_GUARD"]))
-        self.setting_vars["HARNESS_POISON_GUARD"] = var
-        ttk.Checkbutton(poison_row, style="Settings.TCheckbutton", text=t("perm.poison_guard"),
-                        variable=var, onvalue="1", offvalue="0").pack(side="left")
-        poison_opts = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(poison_opts, rB[0])
-        rB[0] += 1
-        ttk.Label(poison_opts, text=t("field.poison_reviewer"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        rev_var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_POISON_REVIEWER", config_store.DEFAULTS["HARNESS_POISON_REVIEWER"]))
-        self.setting_vars["HARNESS_POISON_REVIEWER"] = rev_var
-        ttk.Combobox(poison_opts, textvariable=rev_var, width=10, state="readonly",
-                     values=("auto", "off", "local", "dedicated", "cloud"),
-                     style="Media.TCombobox").pack(side="left", padx=(6, 16))
-        ttk.Label(poison_opts, text=t("field.poison_timeout"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        tmo_var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_POISON_REVIEW_TIMEOUT", config_store.DEFAULTS["HARNESS_POISON_REVIEW_TIMEOUT"]))
-        self.setting_vars["HARNESS_POISON_REVIEW_TIMEOUT"] = tmo_var
-        ttk.Entry(poison_opts, textvariable=tmo_var, width=5,
-                  style="Settings.TEntry").pack(side="left", padx=(6, 0))
-        # 复选框各自占一行，避免中文/英文长标签在右侧被裁切
-        cloud_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(cloud_row, rB[0])
-        rB[0] += 1
-        pv = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_POISON_ALLOW_CLOUD", config_store.DEFAULTS["HARNESS_POISON_ALLOW_CLOUD"]))
-        self.setting_vars["HARNESS_POISON_ALLOW_CLOUD"] = pv
-        ttk.Checkbutton(cloud_row, style="Settings.TCheckbutton",
-                        text=t("perm.poison_allow_cloud"), variable=pv,
-                        onvalue="1", offvalue="0").pack(side="left")
-        canary_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(canary_row, rB[0])
-        rB[0] += 1
-        pv = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_POISON_CANARY", config_store.DEFAULTS["HARNESS_POISON_CANARY"]))
-        self.setting_vars["HARNESS_POISON_CANARY"] = pv
-        ttk.Checkbutton(canary_row, style="Settings.TCheckbutton",
-                        text=t("perm.poison_canary"), variable=pv,
-                        onvalue="1", offvalue="0").pack(side="left")
-        self._btn(canary_row, t("poison.rotate"), self._rotate_poison_canaries,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        poison_adv = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(poison_adv, rB[0])
-        rB[0] += 1
-        for key, label, width in (
-                ("HARNESS_POISON_REVIEW_BASE_URL", t("field.poison_base_url"), 22),
-                ("HARNESS_POISON_REVIEW_MODEL", t("field.poison_model"), 14),
-                ("HARNESS_POISON_REVIEW_API_KEY", t("field.poison_api_key"), 12)):
-            ttk.Label(poison_adv, text=label, style="Settings.Field.TLabel").pack(side="left")
-            pv = tk.StringVar(value=self.setting_vars.get(key, config_store.DEFAULTS[key]))
-            self.setting_vars[key] = pv
-            ent = ttk.Entry(poison_adv, textvariable=pv, width=width, style="Settings.TEntry")
-            ent.pack(side="left", padx=(6, 14))
-            ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
-            self.setting_entries[key] = ent
-        fullB(tk.Label(lower_perm, text=t("perm.poison_guard_hint"), bg=CARD,
-                       fg=MUTED, font=(UI_FONT, 9), justify="left",
-                       wraplength=900), pady="hint_y")
-        # 只读命令自动放行（默认关）：减少确认噪音，但仍限 workspace、拒绝元字符
-        auto_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(auto_row, rB[0])
-        rB[0] += 1
-        var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_AUTO_APPROVE_READONLY",
-            config_store.DEFAULTS["HARNESS_AUTO_APPROVE_READONLY"]))
-        self.setting_vars["HARNESS_AUTO_APPROVE_READONLY"] = var
-        ttk.Checkbutton(auto_row, style="Settings.TCheckbutton",
-                        text=t("perm.auto_readonly"), variable=var,
-                        onvalue="1", offvalue="0").pack(side="left")
-        fullB(tk.Label(lower_perm, text=t("perm.auto_readonly_hint"), bg=CARD,
-                       fg=MUTED, font=(UI_FONT, 9), justify="left",
-                       wraplength=900), pady="hint_y")
-        # 当前实际生效的执行沙箱 + Unix 模式选择
-        self._deny_dir_widgets = []
-        self._extra_dir_widgets = []
-        if os.name != "nt":
-            mode_var = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
-            if mode_var is None:
-                mode_var = tk.StringVar(value=config_store.DEFAULTS["HARNESS_EXEC_SANDBOX"])
-                self.setting_vars["HARNESS_EXEC_SANDBOX"] = mode_var
-            mode_row = tk.Frame(lower_perm, bg=CARD)
-            _grid_reg(mode_row, rB[0])
-            rB[0] += 1
-            ttk.Label(mode_row, text=t("perm.sandbox_mode"),
-                      style="Settings.Field.TLabel").pack(side="left")
-            for _val, _key in (("narrow", "sandbox.opt.narrow"),
-                               ("strict", "sandbox.opt.strict"),
-                               ("off", "sandbox.opt.off")):
-                tk.Radiobutton(mode_row, text=t(_key), variable=mode_var, value=_val,
-                               command=self._update_sandbox_rows, bg=CARD, fg=TEXT,
-                               selectcolor=CARD, activebackground=CARD,
-                               activeforeground=TEXT, highlightthickness=0, bd=0,
-                               font=(UI_FONT, 10)).pack(side="left", padx=(12, 0))
-        try:
-            _mode, _sfg = self._sandbox_status_display()
-            self._sandbox_status_lbl = tk.Label(
-                lower_perm, text=t("perm.sandbox_status", mode=_mode),
-                bg=CARD, fg=_sfg, font=(UI_FONT, 9), justify="left", wraplength=900)
-            fullB(self._sandbox_status_lbl, pady="hint_y")
-            fullB(tk.Label(lower_perm, text=t("perm.sandbox_hint"), bg=CARD, fg=MUTED,
-                           font=(UI_FONT, 9), justify="left", wraplength=900),
-                  pady="hint_y")
-        except Exception as e:
-            error_log.swallow("harness_gui._build_settings_tab", e)
-        # 拦截关键词单独一行
-        kw_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(kw_row, rB[0])
-        rB[0] += 1
-        ttk.Label(kw_row, text=t("perm.keywords"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        kw_var = tk.StringVar(value=self.setting_vars.get(
-            "HARNESS_BLOCK_KEYWORDS", config_store.DEFAULTS["HARNESS_BLOCK_KEYWORDS"]))
-        self.setting_vars["HARNESS_BLOCK_KEYWORDS"] = kw_var
-        kw_ent = ttk.Entry(kw_row, textvariable=kw_var, width=40,
-                           style="Settings.TEntry")
-        kw_ent.pack(side="left", padx=(10, 0))
-        kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
-        self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
-        fullB(tk.Label(lower_perm, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
-                       font=(UI_FONT, 9), wraplength=900, justify="left"),
-              pady="hint_y")
-        if "HARNESS_DENY_DIRS" not in self.setting_vars:
-            self.setting_vars["HARNESS_DENY_DIRS"] = tk.StringVar(
-                value=config_store.DEFAULTS["HARNESS_DENY_DIRS"])
-        if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
-            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
-                value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
-        deny_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(deny_row, rB[0])
-        rB[0] += 1
-        ttk.Label(deny_row, text=t("perm.deny_dirs"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        self._btn(deny_row, t("deny.manage"), self._open_deny_dirs, parent_bg=CARD,
-                  radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        deny_hint = tk.Label(lower_perm, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
-                             font=(UI_FONT, 9), wraplength=900, justify="left")
-        fullB(deny_hint, pady="hint_y")
-        self._deny_dir_widgets = [deny_row, deny_hint]
-        extra_row = tk.Frame(lower_perm, bg=CARD)
-        _grid_reg(extra_row, rB[0])
-        rB[0] += 1
-        ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        self._btn(extra_row, t("deny.manage"), self._open_sandbox_extra_dirs,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        extra_hint = tk.Label(lower_perm, text=t("perm.sandbox_extra_dirs_hint"), bg=CARD,
-                              fg=MUTED, font=(UI_FONT, 9), wraplength=900, justify="left")
-        fullB(extra_hint, pady="hint_y")
-        self._extra_dir_widgets = [extra_row, extra_hint]
-        self._update_sandbox_rows()
-        fullB(tk.Label(lower_perm, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
-                       font=(UI_FONT, 9), wraplength=900, justify="left"),
-              pady="warn_y")
-
         # ---- 上下文子页：压缩 + 历史回查（发送侧折叠；记录永不改动）----
         secC(t("section.context"))
         ctx_row = tk.Frame(lower_ctx, bg=CARD)
@@ -3827,8 +3639,6 @@ class HarnessGUI:
 
         # 后端页：状态是探活出来的，切换/点击都会异步刷新
         self._build_backend_page(backend_page)
-        # 维护页：检查更新 + 清理应用垃圾（不随保存按钮落盘）
-        self._build_maintenance_page(maint_page)
 
         # 保存按钮：内容区下方的固定条，切到任何子页都可见可点
         save_bar = tk.Frame(tab, bg=BG)
@@ -3837,7 +3647,7 @@ class HarnessGUI:
                   parent_bg=BG, radius=11, padx=20, pady=9,
                   font=(UI_FONT, 11, "bold")).pack(side="right")
 
-    # ---------------- 更新与维护（设置 → 维护） ----------------
+    # ---------------- 更新与维护（安全 → 更新与维护） ----------------
     def _updates_dir(self) -> Path:
         return app_paths.user_dir() / "updates"
 
@@ -5017,7 +4827,7 @@ class HarnessGUI:
             self._toast(t("backend.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
                         error=True)
 
-    # ---------------- 日志 ----------------
+    # ---------------- 安全（日志 / 监控） ----------------
     def _build_audit_tab(self, tab: tk.Frame):
         bar = tk.Frame(tab, bg=CARD)
         bar.pack(side="top", fill="x", pady=(12, 8))
@@ -5032,9 +4842,42 @@ class HarnessGUI:
         self._btn(bar, t("export"), self._export_log, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=4, pady=8)
 
-        # 分类过滤条
-        filt = tk.Frame(tab, bg=CARD)
-        filt.pack(side="top", fill="x", padx=14)
+        sub_bar = tk.Frame(tab, bg=BG)
+        sub_bar.pack(side="top", fill="x", padx=14, pady=(0, 6))
+        body = tk.Frame(tab, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        perm_page = tk.Frame(body, bg=BG)
+        logs_page = tk.Frame(body, bg=BG)
+        monitor_page = tk.Frame(body, bg=BG)
+        maint_page = tk.Frame(body, bg=BG)
+        for p in (perm_page, logs_page, monitor_page, maint_page):
+            p.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        # ---- 子页 1：权限 ----
+        perm_canvas = tk.Canvas(perm_page, bg=BG, highlightthickness=0, bd=0)
+        perm_sb = tk.Scrollbar(perm_page, orient="vertical", command=perm_canvas.yview,
+                               width=10, bg=BG, troughcolor=BG, relief="flat",
+                               bd=0, highlightthickness=0)
+        perm_canvas.configure(yscrollcommand=perm_sb.set)
+        perm_sb.pack(side="right", fill="y")
+        perm_canvas.pack(side="left", fill="both", expand=True)
+        perm_content = tk.Frame(perm_canvas, bg=BG)
+        perm_win = perm_canvas.create_window((0, 0), window=perm_content, anchor="nw")
+        perm_content.bind("<Configure>",
+                          lambda e: perm_canvas.configure(scrollregion=perm_canvas.bbox("all")))
+        perm_canvas.bind("<Configure>", lambda e: perm_canvas.itemconfigure(perm_win, width=e.width))
+
+        def _perm_wheel(e):
+            perm_canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+            return "break"
+        perm_canvas.bind("<MouseWheel>", _perm_wheel)
+        perm_content.bind("<MouseWheel>", _perm_wheel)
+        perm_sb.bind("<MouseWheel>", _perm_wheel)
+        self._build_permissions_page(perm_content)
+
+        # ---- 子页 2：日志 ----
+        filt = tk.Frame(logs_page, bg=CARD)
+        filt.pack(side="top", fill="x")
         tk.Label(filt, text=t("filter"), bg=CARD, fg=MUTED,
                  font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
         self.log_filter = "all"
@@ -5048,8 +4891,8 @@ class HarnessGUI:
             self.log_filter_btns[key].pack(side="left", padx=2, pady=(0, 6))
         self._set_log_filter("all", render=False)
 
-        card = tk.Frame(tab, bg=CARD)
-        card.pack(fill="both", expand=True, padx=14, pady=(2, 6))
+        card = tk.Frame(logs_page, bg=CARD)
+        card.pack(fill="both", expand=True, pady=(2, 0))
         self.audit_view = scrolledtext.ScrolledText(
             card, wrap="word", font=(UI_FONT, 11), bg=CARD, fg=TEXT,
             relief="flat", borderwidth=0, padx=6, pady=6, spacing1=1, spacing3=3,
@@ -5073,6 +4916,367 @@ class HarnessGUI:
         self.audit_view.tag_configure("log_odd", background=CARD_ALT)
         self.audit_view.tag_configure("log_even", background=CARD)
         self.audit_view.configure(state="disabled")
+
+        # ---- 子页 2：监控（观察员 + 蜜罐诱饵，独立保存）----
+        self._build_monitor_page(monitor_page)
+
+        # ---- 子页 3：更新与维护（检查更新 + 清理应用垃圾）----
+        maint_canvas = tk.Canvas(maint_page, bg=BG, highlightthickness=0, bd=0)
+        maint_sb = tk.Scrollbar(maint_page, orient="vertical", command=maint_canvas.yview,
+                                width=10, bg=BG, troughcolor=BG, relief="flat",
+                                bd=0, highlightthickness=0)
+        maint_canvas.configure(yscrollcommand=maint_sb.set)
+        maint_sb.pack(side="right", fill="y")
+        maint_canvas.pack(side="left", fill="both", expand=True)
+        maint_content = tk.Frame(maint_canvas, bg=BG)
+        maint_win = maint_canvas.create_window((0, 0), window=maint_content, anchor="nw")
+        maint_content.bind("<Configure>",
+                           lambda e: maint_canvas.configure(scrollregion=maint_canvas.bbox("all")))
+        maint_canvas.bind("<Configure>", lambda e: maint_canvas.itemconfigure(maint_win, width=e.width))
+
+        def _maint_wheel(e):
+            maint_canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+            return "break"
+        maint_canvas.bind("<MouseWheel>", _maint_wheel)
+        maint_content.bind("<MouseWheel>", _maint_wheel)
+        maint_sb.bind("<MouseWheel>", _maint_wheel)
+        self._build_maintenance_page(maint_content)
+
+        sec_pages = {"perm": perm_page, "monitor": monitor_page,
+                     "logs": logs_page, "maint": maint_page}
+        sub_buttons = {}
+        def show_sec_sub(key):
+            if key not in sec_pages:
+                key = "perm"
+            sec_pages[key].tkraise()
+            self._security_sub = key
+            for k, b in sub_buttons.items():
+                b.configure(style=("Settings.SubActive.TButton" if k == key
+                                   else "Settings.Sub.TButton"))
+        for i, (key, label) in enumerate((("perm", t("security.sub.perm")),
+                                          ("monitor", t("security.sub.monitor")),
+                                          ("logs", t("security.sub.logs")),
+                                          ("maint", t("security.sub.maint")))):
+            b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
+                           command=lambda k=key: show_sec_sub(k), takefocus=0)
+            b.grid(row=0, column=i, sticky="ew", padx=(0, 6))
+            sub_bar.columnconfigure(i, weight=1, uniform="security-sub")
+            sub_buttons[key] = b
+        self._security_pages = sec_pages
+        self._show_security_sub = show_sec_sub
+        show_sec_sub(getattr(self, "_security_sub", "perm"))
+
+    def _build_permissions_page(self, page: tk.Frame):
+        """安全 → 权限：权限开关、沙箱模式、关键词与文件夹限制。"""
+        if not hasattr(self, "setting_vars"):
+            self.setting_vars = {}
+        if not hasattr(self, "setting_entries"):
+            self.setting_entries = {}
+        card = tk.Frame(page, bg=CARD)
+        card.pack(side="top", fill="x")
+        card.columnconfigure(1, weight=1)
+        r = [0]
+
+        def _var(key):
+            var = self.setting_vars.get(key)
+            if var is None:
+                var = tk.StringVar(value=config_store.DEFAULTS[key])
+                self.setting_vars[key] = var
+            return var
+
+        def _section(title):
+            ttk.Label(card, text=title, style="Settings.Section.TLabel").grid(
+                row=r[0], column=0, columnspan=2, sticky="w", padx=20, pady=(16, 4))
+            tk.Frame(card, bg=LINE, height=1).grid(
+                row=r[0] + 1, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 6))
+            r[0] += 2
+
+        def _row(widget, pady=5):
+            widget.grid(row=r[0], column=0, columnspan=2, sticky="ew",
+                        padx=20, pady=pady)
+            r[0] += 1
+
+        def _hint(widget, pady=(2, 4)):
+            widget.grid(row=r[0], column=0, columnspan=2, sticky="w",
+                        padx=20, pady=pady)
+            r[0] += 1
+
+        _section(t("section.advanced"))
+        # 权限开关：前两个一行，新建技能单独一行（文案较长）
+        perm_row = tk.Frame(card, bg=CARD)
+        _row(perm_row)
+        for key, label in (("HARNESS_FULL_ACCESS", t("perm.full_access")),
+                           ("HARNESS_ALLOW_EXEC", t("perm.allow_exec"))):
+            ttk.Checkbutton(perm_row, style="Settings.TCheckbutton", text=label,
+                            variable=_var(key), onvalue="1", offvalue="0").pack(
+                side="left", padx=(0, 18))
+        for key, label in (("HARNESS_ALLOW_SKILL_WRITE", t("perm.allow_skill_write")),
+                           ("HARNESS_ALLOW_WEB_FETCH", t("perm.allow_web_fetch"))):
+            row = tk.Frame(card, bg=CARD)
+            _row(row)
+            ttk.Checkbutton(row, style="Settings.TCheckbutton", text=label,
+                            variable=_var(key), onvalue="1", offvalue="0").pack(side="left")
+        # MCP 总开关 + 管理入口
+        mcp_row = tk.Frame(card, bg=CARD)
+        _row(mcp_row)
+        ttk.Checkbutton(mcp_row, style="Settings.TCheckbutton", text=t("perm.allow_mcp"),
+                        variable=_var("HARNESS_ALLOW_MCP"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        # DSH/Cordis 插件兼容层（BETA，实验性，默认关）
+        dsh_row = tk.Frame(card, bg=CARD)
+        _row(dsh_row)
+        ttk.Checkbutton(dsh_row, style="Settings.TCheckbutton",
+                        text=t("perm.allow_dsh_plugins"),
+                        variable=_var("HARNESS_ALLOW_DSH_PLUGINS"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(dsh_row, t("dsh.manage"), self._open_dsh_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        _hint(tk.Label(card, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+        # 只读命令自动放行（默认关）
+        auto_row = tk.Frame(card, bg=CARD)
+        _row(auto_row)
+        ttk.Checkbutton(auto_row, style="Settings.TCheckbutton",
+                        text=t("perm.auto_readonly"),
+                        variable=_var("HARNESS_AUTO_APPROVE_READONLY"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        _hint(tk.Label(card, text=t("perm.auto_readonly_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+
+        # 执行沙箱模式（Unix 可选；Windows AppContainer 始终允许列表）
+        self._deny_dir_widgets = []
+        self._extra_dir_widgets = []
+        self._sandbox_mode_radios = []
+        if os.name != "nt":
+            mode_row = tk.Frame(card, bg=CARD)
+            _row(mode_row)
+            ttk.Label(mode_row, text=t("perm.sandbox_mode"),
+                      style="Settings.Field.TLabel").pack(side="left")
+            mode_var = _var("HARNESS_EXEC_SANDBOX")
+            for _val, _key in (("strict", "sandbox.opt.strict"),
+                               ("narrow", "sandbox.opt.narrow"),
+                               ("off", "sandbox.opt.off")):
+                rb = tk.Radiobutton(mode_row, text=t(_key), variable=mode_var, value=_val,
+                                    command=self._update_sandbox_rows, bg=CARD, fg=TEXT,
+                                    selectcolor=CARD, activebackground=CARD,
+                                    activeforeground=TEXT, highlightthickness=0, bd=0,
+                                    font=(UI_FONT, 10))
+                rb.pack(side="left", padx=(12, 0))
+                self._sandbox_mode_radios.append((_val, rb))
+        try:
+            _mode, _sfg = self._sandbox_status_display()
+            self._sandbox_status_lbl = tk.Label(
+                card, text=t("perm.sandbox_status", mode=_mode),
+                bg=CARD, fg=_sfg, font=(UI_FONT, 9), justify="left", wraplength=860,
+                anchor="w")
+            _hint(self._sandbox_status_lbl)
+            _hint(tk.Label(card, text=t("perm.sandbox_hint"), bg=CARD, fg=MUTED,
+                           font=(UI_FONT, 9), justify="left", wraplength=860,
+                           anchor="w"))
+        except Exception as e:
+            error_log.swallow("harness_gui._build_permissions_page.sandbox", e)
+
+        # 拦截关键词
+        kw_row = tk.Frame(card, bg=CARD)
+        _row(kw_row)
+        ttk.Label(kw_row, text=t("perm.keywords"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        kw_ent = ttk.Entry(kw_row, textvariable=_var("HARNESS_BLOCK_KEYWORDS"),
+                           width=40, style="Settings.TEntry")
+        kw_ent.pack(side="left", padx=(10, 0))
+        kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+        self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
+        _hint(tk.Label(card, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
+                       font=(UI_FONT, 9), wraplength=860, justify="left", anchor="w"))
+
+        if "HARNESS_DENY_DIRS" not in self.setting_vars:
+            self.setting_vars["HARNESS_DENY_DIRS"] = tk.StringVar(
+                value=config_store.DEFAULTS["HARNESS_DENY_DIRS"])
+        if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
+            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
+                value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
+        deny_row = tk.Frame(card, bg=CARD)
+        _row(deny_row)
+        ttk.Label(deny_row, text=t("perm.deny_dirs"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        self._btn(deny_row, t("deny.manage"), self._open_deny_dirs, parent_bg=CARD,
+                  radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        deny_hint = tk.Label(card, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
+                             font=(UI_FONT, 9), wraplength=860, justify="left",
+                             anchor="w")
+        _hint(deny_hint)
+        self._deny_dir_widgets = [deny_row, deny_hint]
+        extra_row = tk.Frame(card, bg=CARD)
+        _row(extra_row)
+        ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        self._btn(extra_row, t("deny.manage"), self._open_sandbox_extra_dirs,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        extra_hint = tk.Label(card, text=t("perm.sandbox_extra_dirs_hint"), bg=CARD,
+                              fg=MUTED, font=(UI_FONT, 9), wraplength=860, justify="left",
+                              anchor="w")
+        _hint(extra_hint)
+        self._extra_dir_widgets = [extra_row, extra_hint]
+        self._update_sandbox_rows()
+        _hint(tk.Label(card, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
+                       font=(UI_FONT, 9), wraplength=860, justify="left", anchor="w"),
+              pady=(3, 12))
+
+        save_row = tk.Frame(card, bg=CARD)
+        _row(save_row, pady=(4, 14))
+        self._btn(save_row, t("perm.save"), self._save_permissions_settings,
+                  kind="accent", parent_bg=CARD, radius=10, padx=16, pady=7,
+                  font=(UI_FONT, 10, "bold")).pack(side="right")
+
+    def _build_monitor_page(self, page: tk.Frame):
+        """安全 → 监控：疑似被投毒警告、独立观察员与蜜罐诱饵设置。"""
+        if not hasattr(self, "setting_vars"):
+            self.setting_vars = {}
+        if not hasattr(self, "setting_entries"):
+            self.setting_entries = {}
+
+        canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
+        sb = tk.Scrollbar(page, orient="vertical", command=canvas.yview,
+                          width=10, bg=BG, troughcolor=BG, relief="flat",
+                          bd=0, highlightthickness=0)
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        card = tk.Frame(canvas, bg=CARD)
+        win = canvas.create_window((0, 0), window=card, anchor="nw")
+        card.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+
+        def _wheel(e):
+            canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+            return "break"
+        canvas.bind("<MouseWheel>", _wheel)
+        card.bind("<MouseWheel>", _wheel)
+        sb.bind("<MouseWheel>", _wheel)
+
+        def _var(key):
+            var = self.setting_vars.get(key)
+            if var is None:
+                var = tk.StringVar(value=config_store.DEFAULTS[key])
+                self.setting_vars[key] = var
+            return var
+
+        def _section(title):
+            tk.Label(card, text=title, bg=CARD, fg=HEADING_FG,
+                     font=(UI_FONT, 11, "bold")).pack(anchor="w", padx=20, pady=(16, 4))
+            tk.Frame(card, bg=LINE, height=1).pack(fill="x", padx=20, pady=(0, 6))
+
+        # 总开关
+        guard_row = tk.Frame(card, bg=CARD)
+        guard_row.pack(fill="x", padx=20, pady=(14, 2))
+        ttk.Checkbutton(guard_row, style="Settings.TCheckbutton",
+                        text=t("perm.poison_guard"),
+                        variable=_var("HARNESS_POISON_GUARD"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        tk.Label(card, text=t("perm.poison_guard_hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", wraplength=860,
+                 anchor="w").pack(fill="x", padx=20, pady=(0, 4))
+
+        # ---- 独立观察员 ----
+        _section(t("monitor.section.observer"))
+        obs_opts = tk.Frame(card, bg=CARD)
+        obs_opts.pack(fill="x", padx=20, pady=5)
+        ttk.Label(obs_opts, text=t("field.poison_reviewer"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        rev_var = _var("HARNESS_POISON_REVIEWER")
+        rev_menu = tk.Menu(obs_opts, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                           activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                           bd=0, relief="flat")
+
+        def _pick_reviewer(v):
+            rev_var.set(v)
+            rev_btn.set_text(f"{v}  ▾")
+            try:
+                self.root.focus_set()
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._pick_reviewer", e)
+
+        for _v in ("auto", "off", "local", "dedicated", "cloud"):
+            rev_menu.add_command(label=_v, command=lambda v=_v: _pick_reviewer(v))
+
+        def _popup_reviewer():
+            try:
+                rev_menu.tk_popup(rev_btn.winfo_rootx(),
+                                  rev_btn.winfo_rooty() + rev_btn.winfo_height())
+            finally:
+                rev_menu.grab_release()
+
+        # 用按钮 + 原生菜单，避免 ttk.Combobox 抢焦点
+        rev_btn = self._btn(obs_opts, f"{rev_var.get() or 'auto'}  ▾",
+                            _popup_reviewer, parent_bg=CARD, radius=8,
+                            padx=10, pady=4, font=(UI_FONT, 10))
+        rev_btn.configure(takefocus=0)
+        rev_btn.pack(side="left", padx=(6, 16))
+        self._monitor_reviewer_btn = rev_btn
+        rev_var.trace_add("write", lambda *_: rev_btn.set_text(
+            f"{rev_var.get() or 'auto'}  ▾"))
+
+        ttk.Label(obs_opts, text=t("field.poison_timeout"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        tmo_var = _var("HARNESS_POISON_REVIEW_TIMEOUT")
+        tmo_ent = ttk.Entry(obs_opts, textvariable=tmo_var, width=5,
+                            style="Settings.TEntry")
+        tmo_ent.pack(side="left", padx=(6, 0))
+        tmo_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+        self.setting_entries["HARNESS_POISON_REVIEW_TIMEOUT"] = tmo_ent
+        self._monitor_timeout_entry = tmo_ent
+
+        cloud_row = tk.Frame(card, bg=CARD)
+        cloud_row.pack(fill="x", padx=20, pady=4)
+        ttk.Checkbutton(cloud_row, style="Settings.TCheckbutton",
+                        text=t("perm.poison_allow_cloud"),
+                        variable=_var("HARNESS_POISON_ALLOW_CLOUD"),
+                        onvalue="1", offvalue="0").pack(side="left")
+
+        poison_adv = tk.Frame(card, bg=CARD)
+        poison_adv.pack(fill="x", padx=20, pady=5)
+        for key, label, width in (
+                ("HARNESS_POISON_REVIEW_BASE_URL", t("field.poison_base_url"), 22),
+                ("HARNESS_POISON_REVIEW_MODEL", t("field.poison_model"), 14),
+                ("HARNESS_POISON_REVIEW_API_KEY", t("field.poison_api_key"), 12)):
+            ttk.Label(poison_adv, text=label, style="Settings.Field.TLabel").pack(side="left")
+            pv = _var(key)
+            ent = ttk.Entry(poison_adv, textvariable=pv, width=width,
+                            style="Settings.TEntry")
+            ent.pack(side="left", padx=(6, 14))
+            ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+            self.setting_entries[key] = ent
+
+        tk.Label(card, text=t("monitor.observer_hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", wraplength=860,
+                 anchor="w").pack(fill="x", padx=20, pady=(2, 4))
+
+        # ---- 蜜罐诱饵 ----
+        _section(t("monitor.section.canary"))
+        canary_row = tk.Frame(card, bg=CARD)
+        canary_row.pack(fill="x", padx=20, pady=5)
+        ttk.Checkbutton(canary_row, style="Settings.TCheckbutton",
+                        text=t("perm.poison_canary"),
+                        variable=_var("HARNESS_POISON_CANARY"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(canary_row, t("poison.rotate"), self._rotate_poison_canaries,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        tk.Label(card, text=t("monitor.canary_hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", wraplength=860,
+                 anchor="w").pack(fill="x", padx=20, pady=(2, 2))
+        tk.Label(card, text=t("monitor.canary_depends"), bg=CARD, fg=WARN_FG,
+                 font=(UI_FONT, 9), justify="left", wraplength=860,
+                 anchor="w").pack(fill="x", padx=20, pady=(0, 8))
+
+        save_row = tk.Frame(card, bg=CARD)
+        save_row.pack(fill="x", padx=20, pady=(4, 14))
+        self._btn(save_row, t("monitor.save"), self._save_monitor_settings,
+                  kind="accent", parent_bg=CARD, radius=10, padx=16, pady=7,
+                  font=(UI_FONT, 10, "bold")).pack(side="right")
 
     # ---------------- 提示 / 确认 ----------------
     def _toast(self, text, error=False, ms=5000):
@@ -7291,6 +7495,47 @@ class HarnessGUI:
         if r["ok"]:
             self._render_audit()
 
+    def _approval_label(self, code: str) -> str:
+        code = code if code in config_store.APPROVAL_MODES else "manual"
+        return t(f"approval.{code}")
+
+    def _set_approval_mode(self, mode: str):
+        """切换审批模式并立即写入 .env；不改变沙箱/关键词等其它安全措施。"""
+        mode = str(mode or "").strip().lower()
+        if mode not in config_store.APPROVAL_MODES:
+            mode = "manual"
+        old = ""
+        try:
+            old = str(self.approval_mode_var.get() or "")
+        except Exception as e:
+            error_log.swallow("harness_gui._set_approval_mode.old", e)
+        try:
+            vals = config_store.read_values(self.env_path)
+            vals["HARNESS_APPROVAL_MODE"] = mode
+            config_store.save_values(vals, self.env_path)
+        except Exception as e:
+            error_log.swallow("harness_gui._set_approval_mode.save", e)
+            self._toast(t("approval.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
+            return
+        try:
+            self.approval_mode_var.set(mode)
+            self.approval_btn.set_text(f"{self._approval_label(mode)}  ▾")
+            self.root.focus_set()
+        except Exception as e:
+            error_log.swallow("harness_gui._set_approval_mode.ui", e)
+        try:
+            sid = ""
+            try:
+                sid = str(self.agent._current_session_id() or "")
+            except Exception:
+                sid = str(self.agent.sessions.active_id() or "")
+            self.agent.audit.log("approval.mode", session_id=sid, actor="user",
+                                 data={"from": old, "to": mode})
+        except Exception as e:
+            error_log.swallow("harness_gui._set_approval_mode.audit", e)
+        self._toast(t("approval.saved", mode=self._approval_label(mode)))
+
     def _save_artifact(self):
         items = file_bridge.list_artifacts(self.ws)
         if not items:
@@ -7334,13 +7579,18 @@ class HarnessGUI:
         v = self.agent.verify_audit()
         ok = v.get("ok")
         err = str(v.get("error") or "")
-        lb = v.get("legacy_backfilled") if isinstance(v.get("legacy_backfilled"), dict) else {}
+        lb = v.get("legacy_backfill_now") if isinstance(v.get("legacy_backfill_now"), dict) else {}
+        if not lb and int(v.get("hmac_backfilled", 0) or 0) > 0:
+            lb = v.get("legacy_backfilled") if isinstance(v.get("legacy_backfilled"), dict) else {}
         try:
-            lb_count = int(lb.get("count", 0) or 0)
+            lb_count = int(v.get("hmac_backfilled", 0) or lb.get("count", 0) or 0)
             lb_first = int(lb.get("seq_first", 0) or 0)
             lb_last = int(lb.get("seq_last", 0) or 0)
         except Exception:
             lb_count, lb_first, lb_last = 0, 0, 0
+        # 历史锚点标记（legacy_backfilled）会永久存在；只有本次进程真的补签过
+        # （hmac_backfilled > 0）才提示一次。
+        backfilled_now = int(v.get("hmac_backfilled", 0) or 0) > 0
         if ok:
             # 历史补签只保留在锚点/审计事件里，首次补签时已提示过；
             # 校验通过后恢复正常绿色徽标，不再永久标黄或展示“含补签”。
@@ -7351,7 +7601,7 @@ class HarnessGUI:
         warn_chain = not ok
         self.chain_lbl.set_colors(fill=WARN_BG if warn_chain else OK_BG,
                                   fg=WARN_FG if warn_chain else CYAN_DARK)
-        if ok and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
+        if ok and backfilled_now and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
             self._audit_backfill_notified = True
             try:
                 self._security_warning(t("chain.backfill_notice", m=lb_count,
@@ -7694,7 +7944,7 @@ class HarnessGUI:
                 cb.set("1" if config_store.close_to_background(vals) else "0")
         sbx = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
         if sbx is not None and str(sbx.get()).strip().lower() not in ("off", "narrow", "strict"):
-            sbx.set("narrow")
+            sbx.set("strict")
         try:
             self._update_sandbox_rows()
             self._refresh_sandbox_status()
@@ -7723,11 +7973,25 @@ class HarnessGUI:
             current_vals = config_store.read_values(self.env_path)
         except Exception:
             current_vals = {}
+        # 安全页（权限/监控）的控件由各自页面的保存按钮落盘；设置页保存时
+        # 保留文件里的当前值，避免把安全页未保存的改动跨页串写。
+        security_keys = {
+            "HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_SKILL_WRITE",
+            "HARNESS_ALLOW_WEB_FETCH", "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
+            "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
+            "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS", "HARNESS_SANDBOX_EXTRA_DIRS",
+            "HARNESS_POISON_GUARD", "HARNESS_POISON_REVIEWER",
+            "HARNESS_POISON_REVIEW_TIMEOUT", "HARNESS_POISON_ALLOW_CLOUD",
+            "HARNESS_POISON_REVIEW_BASE_URL", "HARNESS_POISON_REVIEW_MODEL",
+            "HARNESS_POISON_REVIEW_API_KEY", "HARNESS_POISON_CANARY",
+        }
         # 界面未注册的键（如 .env 手填的沙箱选项）保留当前值，不覆盖成默认
         new = {}
         for k in config_store.DEFAULTS:
             var = self.setting_vars.get(k)
-            if var is not None:
+            if k in security_keys:
+                new[k] = str(current_vals.get(k, config_store.DEFAULTS[k]))
+            elif var is not None:
                 new[k] = var.get().strip()
             else:
                 new[k] = str(current_vals.get(k, config_store.DEFAULTS[k]))
@@ -7736,6 +8000,7 @@ class HarnessGUI:
             return
         new["HARNESS_CLOUD_QUERY_LIMIT"] = str(
             config_store.cloud_query_limit(new))
+        new["CLOUD_TIMEOUT"] = str(config_store.cloud_timeout(new))
         try:
             path = config_store.save_values(new, self.env_path)
             self.agent.apply_local_config(config_store.local_config(new))
@@ -7771,6 +8036,87 @@ class HarnessGUI:
             self._update_sandbox_rows()
         except Exception as e:
             error_log.swallow("harness_gui._save_settings.sandbox_status", e)
+        self._toast(t("toast.config_ok", p=path))
+
+    def _save_permissions_settings(self):
+        """安全 → 权限：只保存权限/沙箱/关键词/文件夹限制相关键。"""
+        if self._busy_guard():
+            return
+        try:
+            current_vals = config_store.read_values(self.env_path)
+        except Exception:
+            current_vals = {}
+        new = {k: str(current_vals.get(k, config_store.DEFAULTS[k]))
+               for k in config_store.DEFAULTS}
+        for k in ("HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC",
+                  "HARNESS_ALLOW_SKILL_WRITE", "HARNESS_ALLOW_WEB_FETCH",
+                  "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
+                  "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
+                  "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS",
+                  "HARNESS_SANDBOX_EXTRA_DIRS"):
+            var = self.setting_vars.get(k)
+            if var is not None:
+                new[k] = var.get().strip()
+        if new.get("HARNESS_EXEC_SANDBOX") not in ("off", "narrow", "strict"):
+            new["HARNESS_EXEC_SANDBOX"] = "strict"
+        try:
+            path = config_store.save_values(new, self.env_path)
+            self.agent.set_permissions(
+                config_store.enabled(new, "HARNESS_FULL_ACCESS"),
+                config_store.enabled(new, "HARNESS_ALLOW_EXEC"),
+                allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
+                allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
+                allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
+                allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
+                allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
+                block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
+            try:
+                self.agent.refresh_poison_sources()
+            except Exception as e2:
+                error_log.swallow("harness_gui._save_permissions_settings.poison_sources", e2)
+        except Exception as e:
+            self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"),
+                        error=True)
+            return
+        self._render_audit()
+        try:
+            self._refresh_sandbox_status()
+            self._update_sandbox_rows()
+        except Exception as e:
+            error_log.swallow("harness_gui._save_permissions_settings.sandbox_status", e)
+        self._toast(t("toast.config_ok", p=path))
+
+    def _save_monitor_settings(self):
+        """安全 → 监控：只保存观察员/蜜罐相关键，不覆盖其它设置。"""
+        if self._busy_guard():
+            return
+        try:
+            current_vals = config_store.read_values(self.env_path)
+        except Exception:
+            current_vals = {}
+        new = {k: str(current_vals.get(k, config_store.DEFAULTS[k]))
+               for k in config_store.DEFAULTS}
+        for k in ("HARNESS_POISON_GUARD", "HARNESS_POISON_REVIEWER",
+                  "HARNESS_POISON_REVIEW_TIMEOUT", "HARNESS_POISON_ALLOW_CLOUD",
+                  "HARNESS_POISON_REVIEW_BASE_URL", "HARNESS_POISON_REVIEW_MODEL",
+                  "HARNESS_POISON_REVIEW_API_KEY", "HARNESS_POISON_CANARY"):
+            var = self.setting_vars.get(k)
+            if var is not None:
+                new[k] = var.get().strip()
+        if new.get("HARNESS_POISON_REVIEWER") not in (
+                "auto", "off", "local", "dedicated", "cloud"):
+            new["HARNESS_POISON_REVIEWER"] = "auto"
+        try:
+            path = config_store.save_values(new, self.env_path)
+            try:
+                self.agent.refresh_poison_sources()
+            except Exception as e2:
+                error_log.swallow("harness_gui._save_monitor_settings.poison_sources", e2)
+        except Exception as e:
+            self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"),
+                        error=True)
+            return
+        self._render_audit()
         self._toast(t("toast.config_ok", p=path))
 
     # ---------------- MCP 管理（默认关） ----------------

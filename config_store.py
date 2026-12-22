@@ -36,6 +36,7 @@ DEFAULTS = {
     "DATA_BASE_URL": "",
     "DATA_MODEL": "",
     "DASHSCOPE_API_KEY": "",
+    "CLOUD_TIMEOUT": "120",
     # ask_cloud 查询上限：达到该长度即拒绝；默认 20（即最多 19 字符）
     "HARNESS_CLOUD_QUERY_LIMIT": "20",
     # 高级权限开关（默认关闭；agent 无法修改本文件，见 harness_core 禁区）
@@ -45,16 +46,19 @@ DEFAULTS = {
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
     "HARNESS_ALLOW_DSH_PLUGINS": "0", # 1 = 启用 DSH/Cordis 插件兼容层（实验性；按 plugins.json 加载，需 Node.js）
-    # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（实验性；总开关默认关，避免额外算力/模型调用）
-    "HARNESS_POISON_GUARD": "0",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
+    # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（默认开启；云端观察员仍默认禁止）
+    "HARNESS_POISON_GUARD": "1",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
     "HARNESS_POISON_REVIEWER": "auto",    # auto | off | local | dedicated | cloud
     "HARNESS_POISON_REVIEW_TIMEOUT": "5", # 秒（1–30）
     "HARNESS_POISON_ALLOW_CLOUD": "0",    # 1 = 允许把截断片段发给云端模型评审（默认禁止）
     "HARNESS_POISON_REVIEW_BASE_URL": "", # 专用评审端点（OpenAI 兼容，可选）
     "HARNESS_POISON_REVIEW_MODEL": "",    # 专用评审模型名（可选）
     "HARNESS_POISON_REVIEW_API_KEY": "",  # 专用/云端评审 API key（按 secret 掩码，不记日志）
-    "HARNESS_POISON_CANARY": "1",         # 1 = 启用蜜罐诱饵文件（跟随总开关）
+    "HARNESS_POISON_CANARY": "1",         # 1 = 启用蜜罐诱饵文件（默认开启，跟随总开关）
     "HARNESS_AUTO_APPROVE_READONLY": "0",  # 1 = 自动放行只读 bash（ls/cat/grep 等，仅 workspace）
+    # 审批模式：manual = 每次 GUI 确认；observer = 观察员低风险自动放行（中/高/不可用回退手动）；
+    # allow_all = 跳过普通确认（不推荐；沙箱/关键词等闸门仍生效，观察员高危/蜜罐仍弹窗暂停）
+    "HARNESS_APPROVAL_MODE": "manual",
     # 上下文压缩（发送侧折叠旧消息；会话记录与 self.history 永不改动）+ 历史回查（只读）
     "HARNESS_CONTEXT_WINDOW": "16384",  # 模型上下文窗口（token，按估算）
     "HARNESS_CTX_COMPACT": "auto",      # auto = 超阈值自动折叠；off = 关闭
@@ -81,10 +85,10 @@ DEFAULTS = {
     # [{"path": "D:\\work", "read_only": false}]
     "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
     # 执行沙箱：off = 关闭；narrow = 默认放行、只拒绝读/写关键路径；
-    # strict = 仅允许工作区、专用临时目录与额外授权文件夹（macOS seatbelt / Linux bwrap 可选；
+    # strict = 仅允许工作区、专用临时目录与额外授权文件夹（默认；macOS seatbelt / Linux bwrap；
     # Windows AppContainer 始终为允许列表模式，narrow/strict 等效）
     # 沙箱不可用时：confirm = 退回逐条确认；fail = 直接拒绝执行
-    "HARNESS_EXEC_SANDBOX": "narrow",
+    "HARNESS_EXEC_SANDBOX": "strict",
     "HARNESS_SANDBOX_FALLBACK": "confirm",
     "HARNESS_SANDBOX_BWRAP": "",      # 手动指定 bwrap 路径
     # L0：执行类子进程的环境清洗（剔除 key/token/secret 等变量）
@@ -153,6 +157,16 @@ def enabled(values: dict[str, str], key: str) -> bool:
     return str(values.get(key, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
+APPROVAL_MODES = ("manual", "observer", "allow_all")
+
+
+def approval_mode(values: dict[str, str] | None = None) -> str:
+    """审批模式：manual（默认）/ observer（观察员审批）/ allow_all（放行所有）。"""
+    vals = values if values is not None else read_values()
+    mode = str(vals.get("HARNESS_APPROVAL_MODE", "manual") or "manual").strip().lower()
+    return mode if mode in APPROVAL_MODES else "manual"
+
+
 
 
 def deny_dirs(values: dict[str, str] | None = None) -> list[dict]:
@@ -194,8 +208,8 @@ def sandbox_extra_dirs(values: dict[str, str] | None = None) -> list[dict]:
     """解析沙箱额外授权文件夹（HARNESS_SANDBOX_EXTRA_DIRS）。
 
     支持字符串路径或 {"path": ..., "read_only": bool}；默认可读写。
-    Windows AppContainer 始终使用该列表；macOS/Linux 仅在 HARNESS_EXEC_SANDBOX=strict
-    时使用（narrow 模式默认放行家目录，不使用此列表）。
+    Windows AppContainer 始终使用该列表；macOS/Linux 默认 strict 模式使用此列表
+    （narrow 模式默认放行家目录，不使用此列表）。
     """
     vals = values if values is not None else read_values()
     raw = str(vals.get("HARNESS_SANDBOX_EXTRA_DIRS", "[]") or "[]").strip()
@@ -372,6 +386,17 @@ def cloud_query_limit(values: dict[str, str] | None = None) -> int:
     return max(1, min(100_000, n))
 
 
+def cloud_timeout(values: dict[str, str] | None = None) -> int:
+    """云模型请求超时（秒）。非法值回默认，限制在 1..3600。"""
+    vals = values if values is not None else read_values()
+    raw = str(vals.get("CLOUD_TIMEOUT", "")).strip()
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = int(DEFAULTS["CLOUD_TIMEOUT"])
+    return max(1, min(3600, n))
+
+
 def build_cloud(values: dict[str, str]):
     """按当前配置构建云模型；缺字段/失败返回 None（ask_cloud 自动禁用）。"""
     if not cloud_ready(values):
@@ -383,7 +408,7 @@ def build_cloud(values: dict[str, str]):
             model=values["DATA_MODEL"].strip(),
             api_key=values["DASHSCOPE_API_KEY"].strip(),
             base_url=values["DATA_BASE_URL"].strip(),
-            temperature=0.7, timeout=120, max_tokens=600,
+            temperature=0.7, timeout=cloud_timeout(values), max_tokens=600,
         )
         # 云端搜索始终开启（DashScope/Qwen 兼容参数；模型在云端自行联网）。
         # 同时准备一个不带动搜索参数的实例，仅在某端点拒绝该字段时降级重试。
