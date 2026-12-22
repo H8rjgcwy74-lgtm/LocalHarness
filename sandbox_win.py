@@ -50,6 +50,7 @@ INFINITE = 0xFFFFFFFF
 TOKEN_ALL_ACCESS = 0x000F01FF
 DISABLE_MAX_PRIVILEGE = 0x00000001
 SANDBOX_INERT = 0x00000002
+WRITE_RESTRICTED = 0x00000008
 USERS_SID = "S-1-5-32-545"
 EVERYONE_SID = "S-1-1-0"
 INTERACTIVE_SID = "S-1-5-4"
@@ -70,7 +71,14 @@ _RESTRICTED_STRATEGIES = {
                       "hidden"),
     "full_min": (("logon", "everyone", "rsid"), "hidden"),
     "full_min_nowindow": (("logon", "everyone", "rsid"), "nowindow"),
+    # 真实交互桌面上纯限制令牌无法初始化（rc=5）时的回退：WRITE_RESTRICTED 只让
+    # 限制 SID 参与写检查；同时把当前用户/Administrators 设为 deny-only，读访问
+    # 只能靠用户组/会话 SID（或被授予 logon SID 的 workspace/temp/runtime），
+    # 受保护路径已剥离这些 SID，因此 .env/源码/禁止目录/用户私有文件仍不可读。
+    "wr_denyuser": (("logon", "everyone", "rsid"), "hidden"),
 }
+_WRITE_RESTRICTED_STRATEGIES = {"wr_denyuser"}
+_DISABLE_USER_STRATEGIES = {"wr_denyuser"}
 
 
 def restricted_strategy_names() -> list[str]:
@@ -445,7 +453,8 @@ def _token_info_buf(adv, htok, cls: int, holders: list) -> ctypes.Array | None:
     return buf
 
 
-def _set_token_default_dacl(hres, htok, rsid: int, libs, holders: list) -> None:
+def _set_token_default_dacl(hres, htok, rsid: int, libs, holders: list,
+                            logon_sid: int = 0) -> None:
     """把当前用户 SID 与合成限制 SID 的 GENERIC_ALL 并入受限令牌默认 DACL。
 
     子进程新建的内核对象（管道、事件、conhost 等）使用令牌默认 DACL：
@@ -464,7 +473,7 @@ def _set_token_default_dacl(hres, htok, rsid: int, libs, holders: list) -> None:
         return
     user_sid = int(ctypes.cast(ubuf, ctypes.POINTER(SID_AND_ATTRIBUTES))[0].Sid or 0)
     old_dacl = int(ctypes.cast(dbuf, ctypes.POINTER(LPVOID))[0] or 0)
-    sids = [p for p in (user_sid, int(rsid or 0)) if p]
+    sids = [p for p in (user_sid, int(logon_sid or 0), int(rsid or 0)) if p]
     if not sids:
         return
     ea = (EXPLICIT_ACCESS_W * len(sids))()
@@ -547,6 +556,17 @@ def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
         sid_ptrs: list[int] = []
         if "logon" in names and logon:
             sid_ptrs.append(logon)
+        dis_ptrs: list[int] = []
+        if strategy in _DISABLE_USER_STRATEGIES:
+            ubuf = _token_info_buf(adv, htok, 1, holders)   # TokenUser
+            if ubuf is not None:
+                usid = int(ctypes.cast(
+                    ubuf, ctypes.POINTER(SID_AND_ATTRIBUTES))[0].Sid or 0)
+                if usid:
+                    dis_ptrs.append(usid)
+            admin_sid = _sid_from_string("S-1-5-32-544")
+            owned_sids.append(admin_sid)
+            dis_ptrs.append(admin_sid)
         sid_map = {
             "everyone": EVERYONE_SID,
             "users": USERS_SID,
@@ -570,13 +590,21 @@ def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
         for i, p in enumerate(sid_ptrs):
             arr[i].Sid = p
             arr[i].Attributes = 0
+        dis_arr = (SID_AND_ATTRIBUTES * len(dis_ptrs))()
+        for i, p in enumerate(dis_ptrs):
+            dis_arr[i].Sid = p
+            dis_arr[i].Attributes = 0
         flags = DISABLE_MAX_PRIVILEGE | SANDBOX_INERT
+        if strategy in _WRITE_RESTRICTED_STRATEGIES:
+            flags |= WRITE_RESTRICTED
         if not adv.CreateRestrictedToken(
-                htok, flags, 0, None, 0, None, len(sid_ptrs), arr, ctypes.byref(hres)):
+                htok, flags, len(dis_ptrs), dis_arr if dis_ptrs else None,
+                0, None, len(sid_ptrs), arr, ctypes.byref(hres)):
             err = ctypes.get_last_error()
             raise OSError(f"CreateRestrictedToken failed (flags=0x{flags:X}, "
                           f"sid={sid_str}): {ctypes.FormatError(err)} ({err})")
-        _set_token_default_dacl(hres, htok, rsid, libs, holders)
+        _set_token_default_dacl(hres, htok, rsid, libs, holders,
+                                logon_sid=logon)
         return int(hres.value)
     except Exception:
         if hres.value:

@@ -960,6 +960,29 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
             raise RuntimeError("TokenUser SID missing")
         user_len = int(adv.GetLengthSid(LPVOID(user_ptr)))
         user_sid_bytes = ctypes.string_at(user_ptr, user_len)
+        # 当前登录会话 SID（pass-1 用；wr_denyuser 策略下用户 SID 被设为 deny-only，
+        # 靠会话 SID / 通用组 SID 访问 workspace/temp/runtime 与系统目录）
+        logon_sid_bytes = b""
+        try:
+            size2 = wintypes.DWORD(0)
+            adv.GetTokenInformation(htok, 2, None, 0, ctypes.byref(size2))
+            if size2.value:
+                gbuf = ctypes.create_string_buffer(size2.value)
+                if adv.GetTokenInformation(htok, 2, gbuf, size2.value,
+                                           ctypes.byref(size2)):
+                    cnt = int(ctypes.cast(gbuf, ctypes.POINTER(wintypes.DWORD))[0])
+                    garr = ctypes.cast(
+                        ctypes.addressof(gbuf) + ctypes.sizeof(ctypes.c_void_p),
+                        ctypes.POINTER(SID_AND_ATTRIBUTES))
+                    for gi in range(cnt):
+                        if int(garr[gi].Attributes) & 0xC0000000:
+                            lp = int(garr[gi].Sid or 0)
+                            if lp:
+                                logon_sid_bytes = ctypes.string_at(
+                                    lp, int(adv.GetLengthSid(LPVOID(lp))))
+                                break
+        except Exception as e:
+            error_log.swallow("sandbox.windows_logon_sid", e)
     finally:
         k32.CloseHandle(htok)
 
@@ -984,6 +1007,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         _sid_bytes("S-1-2-1"),         # CONSOLE LOGON
     }
     deny_sids = {sid_bytes} | restricted_system_sids
+    if logon_sid_bytes:
+        deny_sids.add(logon_sid_bytes)
 
     deny_items: list[dict] = []
     seen_deny: set[str] = set()
@@ -1002,7 +1027,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
     grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
     grant_roots_r = [_real(g["path"]) for g in plan["grants"]]
-    key = ("rstr-acl", sid, user_sid_bytes, grant_sig, tuple(deny_sig))
+    key = ("rstr-acl", sid, user_sid_bytes, logon_sid_bytes, grant_sig,
+           tuple(deny_sig))
     if key in _WIN_ACL_CACHE:
         return
 
@@ -1079,7 +1105,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                 # ACCESS_ALLOWED_ACE(0) / ACCESS_DENIED_ACE(1): SID at offset 8
                 if ace_size >= 8 and ace_type in (0, 1):
                     ace_sid = raw[8:]
-                    if ace_sid == sid_bytes:
+                    if ace_sid == sid_bytes or (
+                            logon_sid_bytes and ace_sid == logon_sid_bytes):
                         continue
                     if (g.get("rights") == "M" and ace_type == 0
                             and ace_sid == user_sid_bytes):
@@ -1088,6 +1115,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                             user_has_write = True
                 keep.append(raw)
             keep.append(_make_ace(sid_bytes, mask))
+            if logon_sid_bytes:
+                keep.append(_make_ace(logon_sid_bytes, mask))
             if g.get("rights") == "M" and not user_has_write:
                 keep.append(_make_ace(user_sid_bytes, mask))
             _write_dacl(p, keep, protected=False)
@@ -1129,6 +1158,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                         keep.append(raw)
                     if not has_traverse:
                         keep.append(_make_ace(sid_bytes, 0x1200A0, flags=0))
+                        if logon_sid_bytes:
+                            keep.append(_make_ace(logon_sid_bytes, 0x1200A0, flags=0))
                         _write_dacl(p, keep, protected=False)
                 finally:
                     if p_sd.value:

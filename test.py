@@ -719,6 +719,8 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(names[0], "full")
         self.assertIn("full_nowindow", names)
         self.assertIn("full_detached", names)
+        self.assertIn("wr_denyuser", names)
+        self.assertEqual(names.index("wr_denyuser"), len(names) - 1)
         for nm in names:
             sids = sandbox_win.restricted_strategy_sids(nm)
             self.assertIn("rsid", sids)
@@ -1599,6 +1601,45 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         finally:
             shutil.rmtree(extra, ignore_errors=True)
             shutil.rmtree(ro, ignore_errors=True)
+
+    def test_wr_denyuser_strategy_enforces_read_isolation(self):
+        """WRITE_RESTRICTED + 用户 SID deny-only 策略：rc=0 且 .env/源码仍不可读。"""
+        import sandbox_win
+        self.assertIn("wr_denyuser", sandbox_win.restricted_strategy_names())
+        envp = self._ud.resolve() / ".env"
+        envp.write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+        source = pathlib.Path(self.sandbox.__file__).resolve().with_name("sandbox.py")
+        out_file = self.ws.resolve() / "workspace" / "wr_deny_out.txt"
+        st = self.sandbox.SandboxStatus(
+            "narrow", "restricted", "restricted", "wr_denyuser forced test",
+            win_strategy="wr_denyuser")
+        old = self.st
+        self.st = st
+        try:
+            code = (
+                "import pathlib\n"
+                "try:\n"
+                "    pathlib.Path(r'" + str(envp) + "').read_text(); print('ENV_LEAK')\n"
+                "except Exception as e:\n"
+                "    print('ENV_DENIED')\n"
+                "try:\n"
+                "    pathlib.Path(r'" + str(source) + "').read_text()[:20]; print('SRC_LEAK')\n"
+                "except Exception as e:\n"
+                "    print('SRC_DENIED')\n"
+                "pathlib.Path(r'" + str(out_file) + "').write_text('WR_DENY_OK')\n"
+                "print('WRITE_OK')\n"
+            )
+            r = self._run_restricted([sys.executable, "-c", code])
+        finally:
+            self.st = old
+        out = r.stdout + "\n" + r.stderr
+        self.assertEqual(r.returncode, 0, out[-800:])
+        self.assertIn("ENV_DENIED", out)
+        self.assertIn("SRC_DENIED", out)
+        self.assertIn("WRITE_OK", out)
+        self.assertNotIn("ENVSECRET", out)
+        self.assertNotIn("def protected_paths", out)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "WR_DENY_OK")
 
     def test_restricted_main_interpreter_runs(self):
         """主解释器/venv 的运行时目录必须在 restricted 计划里获得只读授权。"""
