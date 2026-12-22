@@ -22,12 +22,15 @@ build_app.py — 把 Local Harness 打包成【完全自包含】的 macOS .app
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import shutil
 import subprocess
 import time
 from pathlib import Path
+
+import app_meta
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "Local Harness"
@@ -65,7 +68,7 @@ HIDDEN_IMPORTS = [
     "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
     "backends", "backend_guide", "single_instance", "dsh_plugin_manager",
-    "poison_guard",
+    "poison_guard", "app_meta", "app_cleanup", "updater",
 ]
 
 
@@ -192,6 +195,57 @@ exec "$DIR/../Resources/Local Harness/Local Harness" "$@"
 '''
 
 
+def _git_value(*args: str) -> str:
+    if not (ROOT / ".git").exists():
+        return ""
+    try:
+        r = subprocess.run(["git", "-C", str(ROOT), *args],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def build_info() -> dict:
+    """写进 bundle 的构建元数据：让打包版知道自己来自哪个源码目录/提交，更新器才能重建。"""
+    ts = _git_value("log", "-1", "--format=%ct")
+    try:
+        ts_int = int(ts) if ts else 0
+    except ValueError:
+        ts_int = 0
+    commit = _git_value("rev-parse", "HEAD")
+    tree = _git_value("rev-parse", "HEAD^{tree}")
+    try:
+        # 更新器应用新源码后会在源码根写 build_info.json（工作区相对 git 变脏），
+        # 重新打包时要采用那份“已安装版本”的元数据，而不是旧 HEAD。
+        import updater
+        meta = updater.source_metadata(ROOT)
+        commit = meta.get("commit") or commit
+        tree = meta.get("tree") or tree
+        ts_int = int(meta.get("commit_ts") or ts_int)
+    except Exception as e:
+        print(f"⚠️ 读取源码构建元数据失败（回退 git）: {type(e).__name__}: {e}")
+    return {
+        "app_name": app_meta.APP_NAME,
+        "version": app_meta.APP_VERSION,
+        "channel": app_meta.APP_CHANNEL,
+        "commit": commit,
+        "tree": tree,
+        "commit_ts": ts_int,
+        "source_root": str(ROOT.resolve()),
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+
+
+def write_build_info(onedir: Path) -> Path:
+    """放到 PyInstaller 的 _MEIPASS 根（onedir 的 _internal，或旧版 onedir 根）。"""
+    base = onedir / "_internal" if (onedir / "_internal").is_dir() else onedir
+    target = base / "build_info.json"
+    target.write_text(json.dumps(build_info(), ensure_ascii=False, indent=2),
+                      encoding="utf-8")
+    return target
+
+
 def assemble_app(onedir: Path, app: Path):
     """
     把 onedir 放进 Contents/Resources，Contents/MacOS 放薄转发脚本。
@@ -293,12 +347,32 @@ def main():
         print(f"❌ 未生成 onedir: {onedir}")
         return 1
 
-    # 组装成 .app：输出到 dist 根目录
-    app = DIST / (APP_NAME + ".app")
-    if app.exists():
-        # 已存在则换名，避免删除保护
-        app = DIST / f"{APP_NAME} {tag}.app"
+    info_path = write_build_info(onedir)
+    print(f"已写入构建元数据: {info_path}")
+
+    # 组装成 .app：默认输出到 dist 根目录；更新器用 --output-app 指定临时目标
+    output_app = None
+    if "--output-app" in sys.argv:
+        i = sys.argv.index("--output-app")
+        if i + 1 >= len(sys.argv):
+            print("❌ --output-app 缺少路径参数")
+            return 2
+        output_app = Path(sys.argv[i + 1]).expanduser().resolve()
+        if output_app.exists():
+            print(f"❌ 输出路径已存在: {output_app}")
+            return 1
+        output_app.parent.mkdir(parents=True, exist_ok=True)
+        app = output_app
+    else:
+        app = DIST / (APP_NAME + ".app")
+        if app.exists():
+            # 已存在则换名，避免删除保护
+            app = DIST / f"{APP_NAME} {tag}.app"
     assemble_app(onedir, app)
+    if output_app is not None:
+        # 更新器的临时构建：.app 已组装完成，清掉本次 onedir/work 中间产物避免堆积
+        shutil.rmtree(out_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
 
     print(f"\n✅ 打包完成: {app}")
     size = sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
@@ -307,7 +381,7 @@ def main():
     print(f"   内含 Python 运行时: {'是' if inner_py else '否'}")
 
     installed: Path | None = None
-    if "--install" in sys.argv:
+    if "--install" in sys.argv and output_app is None:
         installed, backup = install_app(app)
         print(f"   已安装到 {installed}")
         if backup:
@@ -316,8 +390,9 @@ def main():
     target = installed or app
     print(f"\n双击 {target} 即可，无需 .venv / 无需系统 Python。")
     print("数据写在 ~/Library/Application Support/Local Harness/。")
-    # 把最终 app 路径写到文件，便于脚本读取
-    (DIST / "latest_app_path.txt").write_text(str(target), encoding="utf-8")
+    if output_app is None:
+        # 把最终 app 路径写到文件，便于脚本读取
+        (DIST / "latest_app_path.txt").write_text(str(target), encoding="utf-8")
     return 0
 
 

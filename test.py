@@ -38,6 +38,9 @@ import session_portability as sp
 import lh_db
 import build_app
 import make_app
+import app_meta
+import app_cleanup
+import updater
 import tts
 from atomic_write import atomic_write as atomic_write_text
 from proc_tree import kill_process_tree, popen_kwargs
@@ -4522,6 +4525,19 @@ class BuildAppTests(unittest.TestCase):
             self.assertEqual(
                 (dst2 / "marker").read_text(encoding="utf-8"), "new")
 
+    def test_build_info_is_written_into_meypass_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            onedir = pathlib.Path(td) / "Local Harness"
+            (onedir / "_internal").mkdir(parents=True)
+            out = build_app.write_build_info(onedir)
+            self.assertEqual(out, onedir / "_internal" / "build_info.json")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["version"], app_meta.APP_VERSION)
+            self.assertEqual(data["channel"], app_meta.APP_CHANNEL)
+            self.assertEqual(data["source_root"], str(build_app.ROOT.resolve()))
+            for key in ("commit", "tree", "commit_ts", "built_at", "app_name"):
+                self.assertIn(key, data)
+
 
 class SourceHygieneTests(unittest.TestCase):
     def test_no_bare_pass_on_generic_exception(self):
@@ -4555,6 +4571,900 @@ class SourceHygieneTests(unittest.TestCase):
                 if generic:
                     bad.append(f"{p.name}:{node.lineno}")
         self.assertEqual(bad, [], f"silent except-pass found: {bad[:10]}")
+
+
+
+
+class AppCleanupTests(unittest.TestCase):
+    """应用垃圾扫描只碰构建产物/旧版/可重建缓存，绝不碰源码、数据与当前应用。"""
+
+    def setUp(self):
+        self.td = pathlib.Path(tempfile.mkdtemp(prefix="lh_cleanup_case_"))
+        self.addCleanup(shutil.rmtree, self.td, ignore_errors=True)
+        self.root = self.td / "src"
+        self.root.mkdir()
+        for rel, text in (("harness_gui.py", "SRC"), ("build_app.py", "BUILD"),
+                          ("updater.py", "UPD"), ("app_meta.py", "META"),
+                          ("keep.txt", "KEEP"), (".env", "SECRET=1"),
+                          ("data/sessions/a.json", "{}"), (".venv/bin/python", "VENV")):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        # build / dist
+        (self.root / "build" / "work").mkdir(parents=True)
+        (self.root / "build" / "work" / "x").write_text("x" * 50, encoding="utf-8")
+        self.dist = self.root / "dist"
+        self.canonical = self.dist / "Local Harness.app"
+        (self.canonical / "Contents").mkdir(parents=True)
+        (self.canonical / "Contents" / "keep").write_text("canonical", encoding="utf-8")
+        (self.dist / "latest_app_path.txt").write_text(str(self.canonical), encoding="utf-8")
+        self.old_dist_app = self.dist / "Local Harness 123456.app"
+        (self.old_dist_app / "Contents").mkdir(parents=True)
+        (self.old_dist_app / "Contents" / "old").write_text("olddist", encoding="utf-8")
+        self.dist_build = self.dist / "build-123456"
+        (self.dist_build / "sub").mkdir(parents=True)
+        (self.dist_build / "sub" / "f").write_text("build", encoding="utf-8")
+        # 项目与本机 PyInstaller 缓存、pycache
+        (self.root / ".pyi_cache" / "a").mkdir(parents=True)
+        (self.root / ".pyi_cache" / "a" / "c").write_text("cache", encoding="utf-8")
+        (self.root / "__pycache__").mkdir()
+        (self.root / "__pycache__" / "x.pyc").write_text("pyc", encoding="utf-8")
+        (self.root / "pkg" / "__pycache__").mkdir(parents=True)
+        (self.root / "pkg" / "__pycache__" / "y.pyc").write_text("pyc", encoding="utf-8")
+        self.pyi = self.td / "pyi_user"
+        (self.pyi / "b").mkdir(parents=True)
+        (self.pyi / "b" / "cache").write_text("cache", encoding="utf-8")
+        # 临时目录（一旧一新）
+        self.temp = self.td / "tmp"
+        self.temp.mkdir()
+        self.temp_old = self.temp / "lh_test_old"
+        self.temp_old.mkdir()
+        (self.temp_old / "f").write_text("old", encoding="utf-8")
+        self.temp_new = self.temp / "lh_test_new"
+        self.temp_new.mkdir()
+        (self.temp_new / "f").write_text("new", encoding="utf-8")
+        self.temp_other = self.temp / "unrelated_old"
+        self.temp_other.mkdir()
+        # 用户目录里的更新器遗留
+        self.user = self.td / "user"
+        self.updates = self.user / "updates"
+        self.upd_old = self.updates / "staging" / "oldstage"
+        self.upd_old.mkdir(parents=True)
+        (self.upd_old / "x").write_text("staging", encoding="utf-8")
+        self.upd_new = self.updates / "staging" / "newstage"
+        self.upd_new.mkdir(parents=True)
+        (self.upd_new / "x").write_text("staging2", encoding="utf-8")
+        self.upd_backup = self.updates / "backups" / "backup-old"
+        self.upd_backup.mkdir(parents=True)
+        (self.updates / "last_update.json").write_text('{"ok": true}', encoding="utf-8")
+        (self.updates / "update.log").write_text("log", encoding="utf-8")
+        # 当前应用旁旧备份 / ~/Applications 旧版备份
+        self.desktop = self.td / "Desktop"
+        self.desktop.mkdir()
+        self.running_app = self.desktop / "Local Harness.app"
+        (self.running_app / "Contents").mkdir(parents=True)
+        (self.running_app / "Contents" / "run").write_text("run", encoding="utf-8")
+        self.app_backup = self.desktop / ".Local Harness.app.backup-20260101"
+        (self.app_backup / "Contents").mkdir(parents=True)
+        (self.app_backup / "Contents" / "old").write_text("old", encoding="utf-8")
+        self.install_dir = self.td / "Applications"
+        self.install_backup = self.install_dir / "Local Harness (backup 20260101-000000).app"
+        (self.install_backup / "Contents").mkdir(parents=True)
+        (self.install_backup / "Contents" / "old").write_text("oldinstall", encoding="utf-8")
+        self.canonical_install = self.install_dir / "Local Harness.app"
+        (self.canonical_install / "Contents").mkdir(parents=True)
+        self.now = time.time()
+        old = self.now - 3 * 86400
+        for p in (self.temp_old, self.upd_old, self.upd_backup):
+            try:
+                os.utime(p, (old, old))
+            except OSError:
+                pass
+        try:
+            for child in self.upd_backup.iterdir():
+                os.utime(child, (old, old))
+        except OSError:
+            pass
+
+    def _scan(self):
+        return app_cleanup.scan(
+            root=self.root, user_dir=self.user, app_path=self.running_app,
+            temp_root=self.temp, pyinstaller_cache=self.pyi,
+            install_dir=self.install_dir, now=self.now)
+
+    def test_scan_categorizes_and_excludes_protected(self):
+        items = {it.key: it for it in self._scan()}
+        for key in ("build", "dist_builds", "old_dist_apps", "pyi_cache", "pycache",
+                    "pyinstaller_cache", "temp_dirs", "update_artifacts",
+                    "app_backups", "old_install_backups"):
+            self.assertIn(key, items, key)
+        old_dist = [p.name for p in items["old_dist_apps"].paths]
+        self.assertEqual(old_dist, [self.old_dist_app.name])
+        self.assertNotIn(self.canonical, items["old_dist_apps"].paths)
+        self.assertNotIn(self.canonical_install, items["old_install_backups"].paths)
+        self.assertEqual([p.name for p in items["temp_dirs"].paths],
+                         [self.temp_old.name])
+        upd = [p.name for p in items["update_artifacts"].paths]
+        self.assertIn(self.upd_old.name, upd)
+        self.assertNotIn(self.upd_new.name, upd)
+        self.assertNotIn("last_update.json", upd)
+        self.assertGreater(items["build"].bytes, 0)
+
+    def test_clean_removes_only_junk_and_keeps_data_source_running_app(self):
+        items = self._scan()
+        res = app_cleanup.clean(items)
+        self.assertEqual(res.errors, [])
+        self.assertEqual(res.removed, sum(len(i.paths) for i in items))
+        self.assertGreater(res.bytes_freed, 0)
+        # 垃圾走了
+        for p in (self.root / "build", self.root / ".pyi_cache", self.old_dist_app,
+                  self.dist_build, self.pyi, self.temp_old, self.upd_old,
+                  self.upd_backup, self.app_backup, self.install_backup):
+            self.assertFalse(p.exists(), p)
+        self.assertFalse((self.root / "__pycache__").exists())
+        # 必须保留
+        for p in (self.root / "harness_gui.py", self.root / "keep.txt",
+                  self.root / ".env", self.root / "data" / "sessions" / "a.json",
+                  self.root / ".venv" / "bin" / "python", self.canonical,
+                  self.dist / "latest_app_path.txt", self.running_app,
+                  self.install_dir / "Local Harness.app", self.temp_new,
+                  self.upd_new, self.updates / "last_update.json",
+                  self.updates / "update.log"):
+            self.assertTrue(p.exists(), p)
+        self.assertEqual((self.root / ".env").read_text(encoding="utf-8"), "SECRET=1")
+
+    def test_default_source_root_in_source_mode_is_repo(self):
+        self.assertTrue((app_cleanup.default_source_root() / "harness_gui.py").is_file())
+
+
+
+
+class UpdaterTests(unittest.TestCase):
+    SHA_A = "a" * 40
+    SHA_B = "b" * 40
+    SHA_C = "c" * 40
+
+    def setUp(self):
+        self.td = pathlib.Path(tempfile.mkdtemp(prefix="lh_upd_case_"))
+        self.addCleanup(shutil.rmtree, self.td, ignore_errors=True)
+
+    def _make_zip(self, path: pathlib.Path, entries: dict[str, bytes | tuple[bytes, int]]):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, val in entries.items():
+                data, mode = val if isinstance(val, tuple) else (val, 0o644)
+                zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = (0o100000 | mode) << 16
+                zf.writestr(zi, data)
+
+    def _branch_json(self, sha: str, tree: str, date: str, msg: str = "commit"):
+        return {
+            "name": "beta",
+            "commit": {
+                "sha": sha,
+                "commit": {
+                    "message": msg + "\n\nbody",
+                    "committer": {"date": date},
+                    "author": {"date": date},
+                    "tree": {"sha": tree},
+                },
+                "html_url": f"https://github.com/{app_meta.REPO}/commit/{sha}",
+            },
+        }
+
+    def _info(self, **kw):
+        root = self.td / "source"
+        root.mkdir(exist_ok=True)
+        base = {
+            "version": app_meta.APP_VERSION, "channel": "beta", "frozen": False,
+            "app_path": "", "app_exe": "", "source_root": str(root),
+            "mode": "source", "updatable": True, "update_block_reason": "",
+            "worker_python": sys.executable, "python": sys.executable,
+            "commit": self.SHA_A, "tree": "1" * 40, "git_head_ts": 1000,
+            "dirty": False, "built_at": "",
+        }
+        base.update(kw)
+        return base
+
+    def test_compare_versions(self):
+        self.assertEqual(updater.compare_versions("1.0.6-BETA", "1.0.5"), 1)
+        self.assertEqual(updater.compare_versions("1.0.5", "1.0.6-BETA"), -1)
+        self.assertEqual(updater.compare_versions("1.0.6", "1.0.6-BETA"), 1)
+        self.assertEqual(updater.compare_versions("1.0.6-BETA", "1.0.6-BETA"), 0)
+        self.assertEqual(updater.compare_versions("v1.0.10", "1.0.9"), 1)
+        self.assertIsNone(updater.compare_versions("not-a-version", "1.0.0"))
+
+    def test_check_all_reports_both_branches_and_relations(self):
+        info = self._info()
+
+        def fj(url):
+            if url.endswith("/branches/main"):
+                return self._branch_json(self.SHA_C, "2" * 40, "2026-01-01T00:00:00Z", "stable")
+            return self._branch_json(self.SHA_B, "3" * 40, "2026-12-01T00:00:00Z", "beta fix")
+
+        def ft(url):
+            if self.SHA_B in url:
+                return 'APP_VERSION = "1.0.6-BETA"\n'
+            return 'APP_VERSION = "1.0.5"\n'
+
+        res = updater.check_all(info, fetch_json=fj, fetch_text=ft)
+        self.assertEqual(set(res["channels"]), {"main", "beta"})
+        beta = res["channels"]["beta"]
+        main = res["channels"]["main"]
+        self.assertEqual(beta["sha"], self.SHA_B)
+        self.assertEqual(beta["short_sha"], self.SHA_B[:7])
+        self.assertEqual(beta["version"], "1.0.6-BETA")
+        self.assertEqual(beta["message"], "beta fix")
+        self.assertEqual(beta["relation"], "newer")
+        self.assertEqual(main["version"], "1.0.5")
+        self.assertEqual(main["relation"], "older")
+        self.assertTrue(beta["is_current_channel"])
+        self.assertFalse(main["is_current_channel"])
+
+        # 同一提交 / 同一棵树 → 已是最新
+        same = updater.check_branch("beta", self._info(commit=self.SHA_B),
+                                    fetch_json=fj, fetch_text=ft)
+        self.assertEqual(same["relation"], "same")
+        same_tree = updater.check_branch(
+            "beta", self._info(commit="d" * 40, tree="3" * 40),
+            fetch_json=fj, fetch_text=ft)
+        self.assertEqual(same_tree["relation"], "same")
+
+        # 同版本但本地提交时间更新 → 本地较新（开发中不提示降级）
+        local_newer = updater.check_branch(
+            "beta", self._info(git_head_ts=2000000000),
+            fetch_json=fj, fetch_text=ft)
+        self.assertEqual(local_newer["relation"], "local_newer")
+
+        # 单分支失败不影响另一分支
+        def fj_bad(url):
+            if url.endswith("/branches/beta"):
+                raise updater.UpdateError("network", "offline")
+            return fj(url)
+        mixed = updater.check_all(info, fetch_json=fj_bad, fetch_text=ft)
+        self.assertEqual(mixed["channels"]["beta"]["error"], "network")
+        self.assertEqual(mixed["channels"]["main"]["error"], "")
+
+    def test_safe_extract_strips_top_dir_preserves_exec_and_rejects_unsafe(self):
+        z = self.td / "ok.zip"
+        self._make_zip(z, {
+            "LocalHarness-abc/start.command": (b"#!/bin/sh\necho ok\n", 0o755),
+            "LocalHarness-abc/app_meta.py": b"APP_VERSION = '1.0.6-BETA'\n",
+            "LocalHarness-abc/pkg/util.py": b"x = 1\n",
+        })
+        dest = self.td / "out"
+        root = updater.safe_extract_zip(z, dest)
+        self.assertEqual(root, dest / "LocalHarness-abc")
+        self.assertEqual((root / "pkg" / "util.py").read_text(), "x = 1\n")
+        if os.name != "nt":
+            self.assertTrue(os.access(root / "start.command", os.X_OK))
+
+        traversal = self.td / "bad_traversal.zip"
+        self._make_zip(traversal, {"LocalHarness/../evil.txt": b"no"})
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater.safe_extract_zip(traversal, self.td / "out2")
+        self.assertEqual(cm.exception.code, "unsafe_zip")
+        self.assertFalse((self.td / "evil.txt").exists())
+
+        env_zip = self.td / "bad_env.zip"
+        self._make_zip(env_zip, {"LocalHarness/.env": b"SECRET=1"})
+        with self.assertRaises(updater.UpdateError) as cm2:
+            updater.safe_extract_zip(env_zip, self.td / "out3")
+        self.assertEqual(cm2.exception.code, "unsafe_zip")
+
+        import stat as _stat
+        sym = self.td / "bad_sym.zip"
+        sym.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(sym, "w") as zf:
+            zi = zipfile.ZipInfo("LocalHarness/link", date_time=(2026, 1, 1, 0, 0, 0))
+            zi.external_attr = (_stat.S_IFLNK | 0o777) << 16
+            zf.writestr(zi, "../outside")
+        with self.assertRaises(updater.UpdateError) as cm3:
+            updater.safe_extract_zip(sym, self.td / "out4")
+        self.assertEqual(cm3.exception.code, "unsafe_zip")
+
+        dup = self.td / "dup.zip"
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(dup, "w") as zf:
+                for payload in (b"1", b"2"):
+                    zi = zipfile.ZipInfo("LocalHarness/a.txt", date_time=(2026, 1, 1, 0, 0, 0))
+                    zf.writestr(zi, payload)
+        with self.assertRaises(updater.UpdateError) as cm4:
+            updater.safe_extract_zip(dup, self.td / "out5")
+        self.assertEqual(cm4.exception.code, "unsafe_zip")
+
+    def test_download_to_checks_size_and_reports_progress(self):
+        import io
+
+        payload = b"x" * 4096
+
+        class Resp:
+            def __init__(self, data):
+                self._io = io.BytesIO(data)
+                self.headers = {"Content-Length": str(len(data))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return self._io.read(n)
+
+        dest = self.td / "dl" / "a.zip"
+        pcts = []
+        sha = updater._download_to("https://example.invalid/a.zip", dest,
+                                   progress=pcts.append,
+                                   opener=lambda req, timeout=60: Resp(payload))
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), sha)
+        self.assertEqual(dest.read_bytes(), payload)
+        self.assertEqual(pcts[-1], 100)
+        self.assertFalse(dest.with_name("a.zip.part").exists())
+
+        bad = self.td / "dl" / "b.zip"
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater._download_to("https://example.invalid/b.zip", bad,
+                                 opener=lambda req, timeout=60: Resp(payload),
+                                 max_bytes=100)
+        self.assertEqual(cm.exception.code, "too_large")
+        self.assertFalse(bad.exists())
+        self.assertFalse(bad.with_name("b.zip.part").exists())
+
+    def _archive_tree(self, prefix: str, entries: dict) -> str:
+        files = {}
+        for name, val in entries.items():
+            data, mode = val if isinstance(val, tuple) else (val, 0o644)
+            files[name[len(prefix):]] = (data, mode)
+        return updater.tree_sha_for_files(files)
+
+    def test_prepare_update_stages_verifies_and_rejects_version_mismatch(self):
+        root = self.td / "source"
+        root.mkdir(parents=True, exist_ok=True)
+        for name, text in (("updater.py", "U"), ("app_meta.py", "M"),
+                           ("harness_gui.py", "G"), ("splash.py", "S"),
+                           ("build_app.py", "B")):
+            (root / name).write_text(text, encoding="utf-8")
+        updates = self.td / "updates"
+        archive = updates / "downloads" / f"{self.SHA_B}.zip"
+        prefix = f"LocalHarness-{self.SHA_B}/"
+        entries = {
+            prefix + "app_meta.py": b'APP_VERSION = "1.0.6-BETA"\n',
+            prefix + "updater.py": b"# updater\n",
+            prefix + "harness_gui.py": b"# gui\n",
+            prefix + "splash.py": b"# splash\n",
+            prefix + "build_app.py": b"# build\n",
+            prefix + "start.command": (b"#!/bin/sh\n", 0o755),
+            prefix + "pkg/util.py": b"x = 1\n",
+        }
+        self._make_zip(archive, entries)
+        tree_sha = self._archive_tree(prefix, entries)
+        status = {"sha": self.SHA_B, "tree": tree_sha, "version": "1.0.6-BETA",
+                  "display_version": "v1.0.6-BETA", "message": "msg"}
+        info = self._info(commit=self.SHA_A)
+        plan = updater.prepare_update("beta", status, info, updates_dir=updates)
+        self.assertEqual(plan["kind"], "source")
+        self.assertEqual(plan["sha"], self.SHA_B)
+        self.assertEqual(plan["version"], "1.0.6-BETA")
+        self.assertEqual(plan["target"], str(root.resolve()))
+        self.assertTrue(pathlib.Path(plan["staging"], "harness_gui.py").is_file())
+        self.assertEqual(plan["archive_sha256"],
+                         hashlib.sha256(archive.read_bytes()).hexdigest())
+
+        # 版本不一致：校验失败并清理暂存
+        bad_status = dict(status, version="9.9.9")
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater.prepare_update("beta", bad_status, info, updates_dir=updates)
+        self.assertEqual(cm.exception.code, "verify_failed")
+        self.assertEqual(list((updates / "staging").glob("*")), [])
+
+        # tree 承诺不匹配：拒绝归档内容（供应链锚定）
+        bad_tree = dict(status, tree="f" * 40)
+        with self.assertRaises(updater.UpdateError) as cm_tree:
+            updater.prepare_update("beta", bad_tree, info, updates_dir=updates)
+        self.assertEqual(cm_tree.exception.code, "verify_failed")
+        self.assertEqual(list((updates / "staging").glob("*")), [])
+
+        # 不可更新的安装：在下载前就拒绝
+        with self.assertRaises(updater.UpdateError) as cm2:
+            updater.prepare_update("beta", status,
+                                   self._info(updatable=False,
+                                              update_block_reason="no_source_root"),
+                                   updates_dir=updates)
+        self.assertEqual(cm2.exception.code, "no_source_root")
+
+    def test_redirects_are_restricted_to_https_allowlist(self):
+        import urllib.request
+        req = urllib.request.Request(
+            "https://github.com/H8rjgcwy74-lgtm/LocalHarness/archive/x.zip")
+        handler = updater._RestrictedRedirectHandler(updater.ARCHIVE_HOSTS)
+        for bad in ("http://github.com/x",
+                    "https://evil.example/x",
+                    "https://github.com.evil.example/x",
+                    "https://github.com:8443/x",
+                    "https://user:pass@github.com/x"):
+            with self.assertRaises(updater.UpdateError, msg=bad):
+                handler.redirect_request(req, None, 302, "Found", {}, bad)
+        r = handler.redirect_request(
+            req, None, 302, "Found", {},
+            "https://codeload.github.com/H8rjgcwy74-lgtm/LocalHarness/zip/x")
+        self.assertTrue(r.full_url.startswith("https://codeload.github.com/"))
+        for bad_url in ("http://api.github.com/repos/x/y",
+                        "https://api.github.com.evil.example/repos/x/y",
+                        "https://raw.githubusercontent.com/x/y"):
+            with self.assertRaises(updater.UpdateError, msg=bad_url):
+                updater._check_url_host(bad_url, updater.API_HOSTS)
+        dest = self.td / "blocked.zip"
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater._download_to("http://github.com/a.zip", dest)
+        self.assertEqual(cm.exception.code, "network")
+        self.assertFalse(dest.exists())
+
+    def test_http_get_limits_response_size(self):
+        reads = []
+
+        class Resp:
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                reads.append(n)
+                return b"x" * (min(n, 100) if n and n > 0 else 100)
+
+        with mock.patch.object(updater, "MAX_API_BYTES", 16), \
+                mock.patch.object(updater, "_open_url", return_value=Resp()) as m:
+            with self.assertRaises(updater.UpdateError) as cm:
+                updater._http_get("https://api.github.com/repos/x/y")
+        self.assertEqual(cm.exception.code, "too_large")
+        self.assertTrue(m.called)
+        # 明确向底层 read 传了上限（16+1），而不是无限制 read()
+        self.assertEqual(reads, [17])
+        with mock.patch.object(updater, "MAX_API_BYTES", 4096), \
+                mock.patch.object(updater, "_open_url", return_value=Resp()):
+            data = updater._http_get("https://api.github.com/repos/x/y")
+        self.assertEqual(data, b"x" * 100)
+
+    def test_safe_extract_verifies_commit_tree_and_eol_normalization(self):
+        prefix = "LocalHarness-abc/"
+        files_lf = {
+            "a.txt": (b"hello\n", 0o644),
+            "start.bat": (b"echo hi\n", 0o644),
+            "run.command": (b"#!/bin/sh\n", 0o755),
+        }
+        expected = updater.tree_sha_for_files(files_lf)
+        archive = self.td / "tree_ok.zip"
+        self._make_zip(archive, {
+            prefix + "a.txt": b"hello\n",
+            prefix + "start.bat": b"echo hi\r\n",   # git archive eol=crlf
+            prefix + "run.command": (b"#!/bin/sh\n", 0o755),
+        })
+        root = updater.safe_extract_zip(archive, self.td / "tree_out",
+                                        expected_tree=expected)
+        self.assertEqual((root / "start.bat").read_bytes(), b"echo hi\r\n")
+        with self.assertRaises(updater.UpdateError) as cm_bad_sha:
+            updater.safe_extract_zip(archive, self.td / "tree_bad_sha",
+                                     expected_tree="0" * 40)
+        self.assertEqual(cm_bad_sha.exception.code, "verify_failed")
+
+        tampered = self.td / "tree_bad.zip"
+        self._make_zip(tampered, {
+            prefix + "a.txt": b"hello\n",
+            prefix + "start.bat": b"echo pwned\r\n",
+            prefix + "run.command": (b"#!/bin/sh\n", 0o755),
+        })
+        with self.assertRaises(updater.UpdateError) as cm_tamper:
+            updater.safe_extract_zip(tampered, self.td / "tree_bad",
+                                     expected_tree=expected)
+        self.assertEqual(cm_tamper.exception.code, "verify_failed")
+
+    def test_write_json_is_owner_only(self):
+        import stat as _stat
+        p = self.td / "meta" / "x.json"
+        updater._write_json(p, {"ok": True})
+        self.assertEqual(json.loads(p.read_text()), {"ok": True})
+        if os.name != "nt":
+            self.assertEqual(_stat.S_IMODE(p.stat().st_mode), 0o600)
+
+    def test_worker_rejects_insecure_or_invalid_config(self):
+        target = self.td / "target_cfg"
+        self._make_source_tree(target, {"harness_gui.py": "OLD"})
+        staging_base = self.td / "stage_cfg"
+        self._make_source_tree(staging_base / "extracted", {
+            "harness_gui.py": "NEW", "app_meta.py": "M", "updater.py": "U",
+            "splash.py": "S", "build_app.py": "B"})
+        updates = self.td / "updates_cfg"
+        runtime = updates / "runtime"
+        runtime.mkdir(parents=True)
+        here = pathlib.Path(__file__).resolve().parent
+        shutil.copy2(here / "updater.py", runtime / "updater.py")
+        shutil.copy2(here / "app_meta.py", runtime / "app_meta.py")
+        cfg = self._worker_config(kind="source", target=target,
+                                  staging_base=staging_base, updates=updates,
+                                  stamp="cfg")
+        # 非绝对路径的 target 被拒绝
+        bad = json.loads(json.dumps(cfg))
+        bad["plan"]["target"] = "relative/path"
+        with self.assertRaises(ValueError):
+            updater._validate_worker_config(bad)
+        bad2 = json.loads(json.dumps(cfg))
+        bad2["relaunch"] = {"argv": [], "cwd": str(self.td)}
+        with self.assertRaises(ValueError):
+            updater._validate_worker_config(bad2)
+        # POSIX：组/其他可写的运行时目录或配置文件 → 拒绝执行
+        if os.name != "nt":
+            cfg_path = runtime / "config.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            os.chmod(runtime, 0o777)
+            try:
+                r = subprocess.run([sys.executable, str(runtime / "updater.py"),
+                                    "--apply", str(cfg_path)],
+                                   capture_output=True, text=True, timeout=30)
+            finally:
+                os.chmod(runtime, 0o700)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertFalse((runtime / "ready").exists())
+            self.assertEqual((target / "harness_gui.py").read_text(), "OLD")
+
+    def test_app_swap_failure_with_failed_inner_rollback_restores_old_app(self):
+        source = self.td / "swap_src"
+        self._make_source_tree(source, {
+            "harness_gui.py": "OLD_GUI", "app_meta.py": "OLD_META",
+            "splash.py": "OLD_SPLASH", "updater.py": "OLD_UPDATER",
+            "build_app.py": "OLD_BUILD"})
+        app = self.td / "DesktopSwap" / "Local Harness.app"
+        (app / "Contents" / "MacOS").mkdir(parents=True)
+        (app / "Contents" / "MacOS" / app_meta.APP_NAME).write_text("OLD_EXE")
+        (app / "marker").write_text("OLD_APP")
+        staging_base = self.td / "swap_stage"
+        build_script = (
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[sys.argv.index('--output-app') + 1])\n"
+            "(out / 'Contents' / 'MacOS').mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'Contents' / 'MacOS' / " + repr(app_meta.APP_NAME) + ").write_text('NEW_EXE')\n"
+            "(out / 'marker').write_text('NEW_APP')\n")
+        self._make_source_tree(staging_base / "extracted", {
+            "harness_gui.py": "NEW_GUI", "app_meta.py": "NEW_META",
+            "splash.py": "NEW_SPLASH", "updater.py": "NEW_UPDATER",
+            "build_app.py": build_script})
+        updates = self.td / "updates_swap"
+        cfg = self._worker_config(kind="frozen_source", target=source,
+                                  staging_base=staging_base, app_path=app,
+                                  updates=updates, stamp="swap")
+        real_replace = os.replace
+        calls = []
+
+        def fake_replace(src, dst, attempts=12, delay=0.15):
+            calls.append((pathlib.Path(src), pathlib.Path(dst)))
+            n = len(calls)
+            if n == 1:
+                real_replace(src, dst)       # 旧 app -> backup
+            elif n == 2:
+                raise OSError("step2 swap failed")
+            elif n == 3:
+                raise OSError("inner rollback failed")
+            else:
+                real_replace(src, dst)       # 外层兜底：backup -> target
+
+        with mock.patch.object(updater, "_replace_dir_retry", side_effect=fake_replace):
+            res = updater.apply_config(cfg, relaunch=False)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "apply_failed")
+        self.assertTrue(app.is_dir(), "target app must be restored")
+        self.assertEqual((app / "marker").read_text(), "OLD_APP")
+        self.assertEqual((app / "Contents" / "MacOS" / app_meta.APP_NAME).read_text(),
+                         "OLD_EXE")
+        self.assertEqual(list(app.parent.glob(f".{app.name}.backup-*")), [])
+        self.assertEqual((source / "harness_gui.py").read_text(), "OLD_GUI")
+        self.assertGreaterEqual(len(calls), 4)
+        data = json.loads((updates / "last_update.json").read_text())
+        self.assertEqual(data["error"], "apply_failed")
+
+    def test_source_sync_backs_up_removes_obsolete_and_can_rollback(self):
+        target = self.td / "target"
+        (target / "data").mkdir(parents=True)
+        (target / "a.txt").write_text("OLD_A", encoding="utf-8")
+        (target / "obsolete.py").write_text("OLD_OBS", encoding="utf-8")
+        (target / ".env").write_text("SECRET=KEEP", encoding="utf-8")
+        (target / "data" / "x").write_text("DATA", encoding="utf-8")
+        staging = self.td / "staging"
+        staging.mkdir()
+        (staging / "a.txt").write_text("NEW_A", encoding="utf-8")
+        (staging / "new.py").write_text("NEW", encoding="utf-8")
+        (staging / ".env").write_text("SECRET=EVIL", encoding="utf-8")
+        manifest = self.td / "manifest.json"
+        manifest.write_text(json.dumps({
+            "target": str(target), "files": ["a.txt", "obsolete.py", ".env", "data/x"]}),
+            encoding="utf-8")
+        old_manifest = manifest.read_text(encoding="utf-8")
+        backup = self.td / "backup"
+        journal = updater.apply_source_sync(staging, target, backup, manifest, self.SHA_B)
+        self.assertEqual((target / "a.txt").read_text(), "NEW_A")
+        self.assertEqual((target / "new.py").read_text(), "NEW")
+        self.assertFalse((target / "obsolete.py").exists())
+        self.assertEqual((target / ".env").read_text(), "SECRET=KEEP")
+        self.assertEqual((target / "data" / "x").read_text(), "DATA")
+        self.assertEqual((backup / "a.txt").read_text(), "OLD_A")
+        self.assertEqual((backup / "obsolete.py").read_text(), "OLD_OBS")
+        self.assertEqual(set(json.loads(manifest.read_text())["files"]),
+                         {"a.txt", "new.py"})
+        updater.rollback_source_sync(journal, target, backup, manifest)
+        self.assertEqual((target / "a.txt").read_text(), "OLD_A")
+        self.assertEqual((target / "obsolete.py").read_text(), "OLD_OBS")
+        self.assertFalse((target / "new.py").exists())
+        self.assertEqual(manifest.read_text(encoding="utf-8"), old_manifest)
+
+        # 中途失败自动回滚：目标位置被目录占住
+        target2 = self.td / "target2"
+        target2.mkdir()
+        (target2 / "a.txt").write_text("OLD", encoding="utf-8")
+        (target2 / "blocked").mkdir()
+        staging2 = self.td / "staging2"
+        staging2.mkdir()
+        (staging2 / "a.txt").write_text("NEW", encoding="utf-8")
+        (staging2 / "blocked").write_text("FILE", encoding="utf-8")
+        manifest2 = self.td / "manifest2.json"
+        with self.assertRaises(updater.UpdateError) as cm:
+            updater.apply_source_sync(staging2, target2, self.td / "backup2",
+                                      manifest2, self.SHA_B)
+        self.assertEqual(cm.exception.code, "apply_failed")
+        self.assertEqual((target2 / "a.txt").read_text(), "OLD")
+        self.assertTrue((target2 / "blocked").is_dir())
+        self.assertFalse(manifest2.exists())
+
+    def _worker_config(self, *, kind, target, staging_base, app_path="",
+                       relaunch=None, updates=None, stamp="20260101-000000"):
+        updates = updates or (self.td / f"updates_{stamp}")
+        staging = staging_base / "extracted"
+        archive = updates / "downloads" / f"{self.SHA_B}.zip"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(b"zip")
+        return {
+            "plan": {
+                "kind": kind, "channel": "beta", "sha": self.SHA_B,
+                "version": "1.0.7-BETA", "from_version": "1.0.6-BETA",
+                "from_commit": self.SHA_A, "target": str(target),
+                "staging": str(staging), "staging_base": str(staging_base),
+                "archive": str(archive), "app_path": str(app_path),
+                "worker_python": sys.executable, "updates_dir": str(updates),
+            },
+            "wait_pid": 0, "wait_timeout": 5,
+            "updates_dir": str(updates),
+            "log_path": str(updates / "update.log"),
+            "ready_path": str(updates / "runtime" / "ready"),
+            "last_update_path": str(updates / "last_update.json"),
+            "manifest_path": str(updates / "installed_manifest.json"),
+            "backup_dir": str(updates / "backups" / "backup-test"),
+            "relaunch": relaunch or {"argv": [sys.executable, "-c", "pass"],
+                                     "cwd": str(self.td)},
+            "timestamp": stamp,
+        }
+
+    def _make_source_tree(self, root: pathlib.Path, files: dict[str, str]):
+        root.mkdir(parents=True, exist_ok=True)
+        for rel, text in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+    def test_worker_cli_applies_source_update_and_notifies_once(self):
+        here = pathlib.Path(__file__).resolve().parent
+        target = self.td / "target"
+        self._make_source_tree(target, {
+            "harness_gui.py": "OLD_GUI", "old_only.py": "OLD_ONLY",
+            "splash.py": "OLD_SPLASH", "build_app.py": "OLD_BUILD",
+            "app_meta.py": (here / "app_meta.py").read_text(encoding="utf-8"),
+            "updater.py": (here / "updater.py").read_text(encoding="utf-8"),
+            ".env": "SECRET=KEEP", "data/keep.txt": "USER_DATA",
+        })
+        updates = self.td / "updates_w"
+        manifest = updates / "installed_manifest.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({
+            "target": str(target), "files": ["harness_gui.py", "old_only.py"]}),
+            encoding="utf-8")
+        staging_base = self.td / "staging_base"
+        staging = staging_base / "extracted"
+        self._make_source_tree(staging, {
+            "harness_gui.py": "NEW_GUI", "new.py": "NEW_FILE",
+            "splash.py": "NEW_SPLASH", "build_app.py": "NEW_BUILD",
+            "app_meta.py": (here / "app_meta.py").read_text(encoding="utf-8"),
+            "updater.py": (here / "updater.py").read_text(encoding="utf-8"),
+            ".env": "SECRET=EVIL", "data/keep.txt": "EVIL",
+        })
+        runtime = updates / "runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(here / "updater.py", runtime / "updater.py")
+        shutil.copy2(here / "app_meta.py", runtime / "app_meta.py")
+        marker = self.td / "relaunched.txt"
+        relaunch = {"argv": [sys.executable, "-c",
+                             "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('ok')",
+                             str(marker)], "cwd": str(self.td)}
+        cfg = self._worker_config(kind="source", target=target,
+                                  staging_base=staging_base, relaunch=relaunch,
+                                  updates=updates)
+        cfg_path = runtime / "config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        r = subprocess.run([sys.executable, str(runtime / "updater.py"),
+                            "--apply", str(cfg_path)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((runtime / "ready").is_file())
+        self.assertEqual((target / "harness_gui.py").read_text(), "NEW_GUI")
+        self.assertEqual((target / "new.py").read_text(), "NEW_FILE")
+        self.assertFalse((target / "old_only.py").exists())
+        self.assertEqual((target / ".env").read_text(), "SECRET=KEEP")
+        self.assertEqual((target / "data" / "keep.txt").read_text(), "USER_DATA")
+        self.assertEqual((updates / "backups" / "backup-test" / "harness_gui.py").read_text(),
+                         "OLD_GUI")
+        bi = json.loads((target / "build_info.json").read_text(encoding="utf-8"))
+        self.assertEqual(bi["commit"], self.SHA_B)
+        self.assertEqual(bi["version"], "1.0.7-BETA")
+        self.assertFalse(staging_base.exists())
+        self.assertFalse((updates / "downloads" / f"{self.SHA_B}.zip").exists())
+        deadline = time.time() + 5
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "relaunch command was not started")
+        data = json.loads((updates / "last_update.json").read_text())
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["to_commit"], self.SHA_B)
+        self.assertEqual(data["to_version"], "1.0.7-BETA")
+        self.assertFalse(data["notified"])
+        notice = updater.consume_update_notice(updates)
+        self.assertIsNotNone(notice)
+        self.assertTrue(notice["ok"])
+        self.assertIsNone(updater.consume_update_notice(updates))
+        self.assertTrue(updater.last_update_info(updates)["notified"])
+
+    def test_worker_parent_timeout_does_not_touch_target(self):
+        target = self.td / "target_pt"
+        self._make_source_tree(target, {"harness_gui.py": "OLD"})
+        staging_base = self.td / "staging_pt"
+        self._make_source_tree(staging_base / "extracted", {
+            "harness_gui.py": "NEW", "app_meta.py": "M", "updater.py": "U",
+            "splash.py": "S", "build_app.py": "B"})
+        updates = self.td / "updates_pt"
+        runtime = updates / "runtime"
+        runtime.mkdir(parents=True)
+        here = pathlib.Path(__file__).resolve().parent
+        shutil.copy2(here / "updater.py", runtime / "updater.py")
+        shutil.copy2(here / "app_meta.py", runtime / "app_meta.py")
+        cfg = self._worker_config(kind="source", target=target,
+                                  staging_base=staging_base, updates=updates,
+                                  stamp="pt")
+        cfg["wait_pid"] = os.getpid()   # 测试进程一直活着 → 更新器必须超时退出
+        cfg["wait_timeout"] = 0.2
+        cfg["relaunch"] = {"argv": [sys.executable, "-c", "pass"], "cwd": str(self.td)}
+        cfg_path = runtime / "config.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        r = subprocess.run([sys.executable, str(runtime / "updater.py"),
+                            "--apply", str(cfg_path)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((target / "harness_gui.py").read_text(), "OLD")
+        data = json.loads((updates / "last_update.json").read_text())
+        self.assertEqual(data["error"], "parent_timeout")
+        self.assertTrue((runtime / "ready").is_file())
+
+    def test_frozen_source_rebuild_swaps_app_and_rolls_back_on_build_failure(self):
+        source = self.td / "frozen_src"
+        self._make_source_tree(source, {
+            "harness_gui.py": "OLD_GUI", "app_meta.py": "OLD_META",
+            "splash.py": "OLD_SPLASH", "updater.py": "OLD_UPDATER",
+            "build_app.py": "OLD_BUILD"})
+        app = self.td / "Desktop" / "Local Harness.app"
+        (app / "Contents" / "MacOS").mkdir(parents=True)
+        (app / "Contents" / "MacOS" / app_meta.APP_NAME).write_text("OLD_EXE")
+        (app / "marker").write_text("OLD_APP")
+        staging_base = self.td / "frozen_stage"
+        ok_build = (
+            "import pathlib, sys\n"
+            "out = pathlib.Path(sys.argv[sys.argv.index('--output-app') + 1])\n"
+            "(out / 'Contents' / 'MacOS').mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'Contents' / 'MacOS' / " + repr(app_meta.APP_NAME) + ").write_text('NEW_EXE')\n"
+            "(out / 'marker').write_text('NEW_APP')\n")
+        self._make_source_tree(staging_base / "extracted", {
+            "harness_gui.py": "NEW_GUI", "app_meta.py": "NEW_META",
+            "splash.py": "NEW_SPLASH", "updater.py": "NEW_UPDATER",
+            "build_app.py": ok_build})
+        updates = self.td / "updates_f"
+        cfg = self._worker_config(kind="frozen_source", target=source,
+                                  staging_base=staging_base, app_path=app,
+                                  updates=updates, stamp="ok")
+        res = updater.apply_config(cfg, relaunch=False)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((source / "harness_gui.py").read_text(), "NEW_GUI")
+        self.assertEqual((app / "marker").read_text(), "NEW_APP")
+        self.assertEqual((app / "Contents" / "MacOS" / app_meta.APP_NAME).read_text(),
+                         "NEW_EXE")
+        backups = list(app.parent.glob(f".{app.name}.backup-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "marker").read_text(), "OLD_APP")
+        self.assertFalse(staging_base.exists())
+
+        # 构建失败：源码回滚，旧 app 保持原样，记录 build_failed，不切换
+        source2 = self.td / "frozen_src2"
+        self._make_source_tree(source2, {
+            "harness_gui.py": "OLD2_GUI", "app_meta.py": "OLD2_META",
+            "splash.py": "OLD2_SPLASH", "updater.py": "OLD2_UPDATER",
+            "build_app.py": "OLD2_BUILD"})
+        app2 = self.td / "Desktop2" / "Local Harness.app"
+        (app2 / "Contents" / "MacOS").mkdir(parents=True)
+        (app2 / "Contents" / "MacOS" / app_meta.APP_NAME).write_text("OLD2_EXE")
+        (app2 / "marker").write_text("OLD2_APP")
+        staging2 = self.td / "frozen_stage2"
+        fail_build = "import sys\nsys.stderr.write('boom\\n')\nraise SystemExit(3)\n"
+        self._make_source_tree(staging2 / "extracted", {
+            "harness_gui.py": "NEW2_GUI", "app_meta.py": "NEW2_META",
+            "splash.py": "NEW2_SPLASH", "updater.py": "NEW2_UPDATER",
+            "build_app.py": fail_build, "new_only.py": "NEW2_ONLY"})
+        updates2 = self.td / "updates_f2"
+        cfg2 = self._worker_config(kind="frozen_source", target=source2,
+                                   staging_base=staging2, app_path=app2,
+                                   updates=updates2, stamp="bad")
+        res2 = updater.apply_config(cfg2, relaunch=False)
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["error"], "build_failed")
+        self.assertEqual((source2 / "harness_gui.py").read_text(), "OLD2_GUI")
+        self.assertFalse((source2 / "new_only.py").exists())
+        self.assertEqual((app2 / "marker").read_text(), "OLD2_APP")
+        self.assertEqual((app2 / "Contents" / "MacOS" / app_meta.APP_NAME).read_text(),
+                         "OLD2_EXE")
+        self.assertEqual(list(app2.parent.glob(f".{app2.name}.backup-*")), [])
+        data2 = json.loads((updates2 / "last_update.json").read_text())
+        self.assertEqual(data2["error"], "build_failed")
+
+
+    def test_check_branch_falls_back_to_gui_version_label(self):
+        info = self._info(version="1.0.5", channel="main")
+        sha = self.SHA_C
+
+        def fj(url):
+            return self._branch_json(sha, "2" * 40, "2026-01-01T00:00:00Z")
+
+        def ft(url):
+            if "app_meta.py" in url:
+                raise updater.UpdateError("not_found", "HTTP 404")
+            return 'tk.Label(txt, text="v1.0.6-BETA", bg=SIDE_BG)'
+
+        st = updater.check_branch("beta", info, fetch_json=fj, fetch_text=ft)
+        self.assertEqual(st["version"], "1.0.6-BETA")
+        self.assertEqual(st["relation"], "newer")
+
+    def test_dependency_install_failure_rolls_back_source(self):
+        source = self.td / "deps_src"
+        self._make_source_tree(source, {
+            "harness_gui.py": "OLD_GUI", "requirements.txt": "pkg==1\n",
+            "app_meta.py": "OLD_META", "updater.py": "OLD_UPDATER",
+            "splash.py": "OLD_SPLASH", "build_app.py": "OLD_BUILD"})
+        staging_base = self.td / "deps_stage"
+        self._make_source_tree(staging_base / "extracted", {
+            "harness_gui.py": "NEW_GUI", "requirements.txt": "pkg==2\n",
+            "app_meta.py": "NEW_META", "updater.py": "NEW_UPDATER",
+            "splash.py": "NEW_SPLASH", "build_app.py": "NEW_BUILD"})
+        updates = self.td / "updates_deps"
+        cfg = self._worker_config(kind="source", target=source,
+                                  staging_base=staging_base, updates=updates,
+                                  stamp="deps")
+        with mock.patch.object(updater, "_install_requirements",
+                               side_effect=updater.UpdateError("deps_failed", "pip rc=1")):
+            res = updater.apply_config(cfg, relaunch=False)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "deps_failed")
+        self.assertEqual((source / "harness_gui.py").read_text(), "OLD_GUI")
+        self.assertEqual((source / "requirements.txt").read_text(), "pkg==1\n")
+        self.assertFalse((source / "build_info.json").exists())
+        self.assertFalse((updates / "installed_manifest.json").exists())
+        data = json.loads((updates / "last_update.json").read_text())
+        self.assertEqual(data["error"], "deps_failed")
 
 
 class DSHPluginCompatTests(Base):
@@ -5860,6 +6770,129 @@ class GuiSmokeTests(unittest.TestCase):
                 root.destroy()
             except Exception as e:
                 error_log.swallow("test.GuiSmokeTests.test_entry_link_render_is_ime_safe", e)
+
+
+    def test_audit_badge_normal_when_legacy_backfill_ok(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+            import i18n
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_audit_badge_"))
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            with mock.patch.object(agent, "audit_events", return_value=[]), \
+                    mock.patch.object(agent, "verify_audit", return_value={
+                        "ok": True, "count": 1496,
+                        "legacy_backfilled": {"count": 3, "seq_first": 1, "seq_last": 3}}):
+                gui._render_audit()
+            self.assertEqual(gui.chain_lbl._text, i18n.t("chain.ok", n=1496))
+            self.assertNotIn("补签", gui.chain_lbl._text)
+            self.assertNotEqual(gui.chain_lbl._fill, hg.WARN_BG)
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_audit_badge_normal_when_legacy_backfill_ok", e)
+
+
+    def test_maintenance_page_update_status_and_install_gate(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+            import i18n
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ud = tempfile.mkdtemp(prefix="lh_gui_maint_home_")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_maint_ws_"))
+        old_env = os.environ.get("LOCAL_HARNESS_HOME")
+        os.environ["LOCAL_HARNESS_HOME"] = ud
+        old_lang = i18n.current()
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            gui = hg.HarnessGUI(root, agent, ws,
+                                env_path=str(pathlib.Path(ud) / ".env"))
+            root.update()
+            self.assertTrue(hasattr(gui, "_update_status_lbl"))
+            self.assertTrue(hasattr(gui, "_junk_btn"))
+            gui._update_info = {
+                "version": app_meta.APP_VERSION, "channel": "beta",
+                "frozen": False, "updatable": True, "update_block_reason": "",
+                "mode": "source", "source_root": str(ws),
+            }
+            base = {"sha": "b" * 40, "short_sha": "bbbbbbb", "tree": "t" * 40,
+                    "date": "2026-12-22T00:00:00Z", "message": "fix", "url": "",
+                    "error": "", "error_detail": ""}
+            gui._update_statuses = {
+                "main": dict(base, channel="main", version="1.0.5",
+                             display_version="v1.0.5", relation="older",
+                             is_current_channel=False),
+                "beta": dict(base, channel="beta", version=app_meta.APP_VERSION,
+                             display_version=app_meta.display_version(),
+                             relation="newer", is_current_channel=True),
+            }
+            gui._update_channel_var.set("beta")
+            gui._on_update_channel_change()
+            root.update()
+            txt = gui._update_status_lbl.cget("text")
+            self.assertIn("beta", txt)
+            self.assertIn("main", txt)
+            self.assertTrue(gui._update_install_btn._enabled_state)
+            # 切到更低版本的稳定通道：允许显式切换/回退
+            gui._update_channel_var.set("main")
+            gui._on_update_channel_change()
+            root.update()
+            self.assertTrue(gui._update_install_btn._enabled_state)
+            # 当前通道本地较新：不能安装（防止把开发版/更新的版本降级）
+            gui._update_channel_var.set("beta")
+            gui._update_statuses["beta"]["relation"] = "local_newer"
+            gui._on_update_channel_change()
+            root.update()
+            self.assertFalse(gui._update_install_btn._enabled_state)
+            # 整体检查失败（无任何分支结果）时，then_install 不得再次触发检查/安装循环
+            gui._update_info = dict(gui._update_info)
+            gui._update_then_install = True
+            calls = {"install": 0, "check": 0}
+            gui._install_update = lambda: calls.__setitem__("install", 1)
+            gui._check_updates = lambda then_install=False: calls.__setitem__("check", 1)
+            gui.q.put(("update_checked", {"current": gui._update_info,
+                                          "channels": {}, "error": "boom"}))
+            gui._poll(once=True)
+            root.update()
+            self.assertEqual(calls, {"install": 0, "check": 0})
+            self.assertFalse(gui._update_then_install)
+            # 英文错误文案不含中文
+            i18n.set_lang("en", None, persist=False)
+            msg = gui._format_update_error("rate_limit", "HTTP 403")
+            self.assertNotRegex(msg, r"[\u4e00-\u9fff]")
+            self.assertIn("HTTP 403", msg)
+        finally:
+            i18n.set_lang(old_lang, None, persist=False)
+            if old_env is None:
+                os.environ.pop("LOCAL_HARNESS_HOME", None)
+            else:
+                os.environ["LOCAL_HARNESS_HOME"] = old_env
+            for p in (ws, pathlib.Path(ud)):
+                shutil.rmtree(p, ignore_errors=True)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_maintenance_page_update_status_and_install_gate", e)
 
 
 class AlarmTests(Base):

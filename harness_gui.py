@@ -31,6 +31,9 @@ from harness_core import (
 import config_store
 import error_log
 import font_manager
+import app_meta
+import app_cleanup
+import updater
 import sandbox
 import backends as _backends
 import backend_guide
@@ -808,6 +811,7 @@ class HarnessGUI:
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
         # 闹钟调度：GUI/唤醒回调都就绪后再启动，重启后到期的闹钟此时补触发
         root.after(250, self._start_alarms)
+        root.after(700, self._maybe_show_update_notice)
         if self._font_fallback:
             root.after(800, self._maybe_prompt_font)
 
@@ -1072,11 +1076,11 @@ class HarnessGUI:
         # （不放大），未选中灰底深灰字、选中白底青色粗字。用按钮而非 Notebook
         # 是因为 Notebook 的标签宽度由文字决定，三个会宽窄不一。
         s.configure("Settings.Sub.TButton", background=TAB_BG, foreground=MUTED,
-                    font=(UI_FONT, 11), padding=(14, 7), borderwidth=1,
+                    font=(UI_FONT, 10), padding=(4, 7), borderwidth=1,
                     relief="flat")
         s.map("Settings.Sub.TButton", background=[("active", TAB_HOVER)])
         s.configure("Settings.SubActive.TButton", background=CARD, foreground=CYAN_DARK,
-                    font=(UI_FONT, 11, "bold"), padding=(14, 7), borderwidth=1,
+                    font=(UI_FONT, 10, "bold"), padding=(4, 7), borderwidth=1,
                     relief="flat")
         s.map("Settings.SubActive.TButton", background=[("active", CARD)])
         # 设置页输入框：分页后空间宽裕，padding 加大、字重正常，视觉更舒展
@@ -1230,7 +1234,7 @@ class HarnessGUI:
         tk.Label(txt, text=t("brand.sub"), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=(UI_FONT, 9)).pack(anchor="w", pady=(3, 0))
         # 版本号（logo 标题下方）
-        tk.Label(txt, text="v1.0.6-BETA", bg=SIDE_BG, fg=SIDE_MUTED,
+        tk.Label(txt, text=app_meta.display_version(), bg=SIDE_BG, fg=SIDE_MUTED,
                  font=(UI_FONT, 8)).pack(anchor="w", pady=(2, 0))
 
         tk.Frame(side, bg=CYAN, height=2).pack(side="top", fill="x", padx=20, pady=(0, 16))
@@ -1722,7 +1726,7 @@ class HarnessGUI:
                 self.agent.sessions, sids, dest)
         else:
             fn = lambda: session_portability.write_bundle_file(
-                self.agent.sessions, sids, dest, app_version="v1.0.6-BETA")
+                self.agent.sessions, sids, dest, app_version=app_meta.display_version())
 
         def done(res):
             if res.get("ok"):
@@ -3151,6 +3155,7 @@ class HarnessGUI:
         task_page = _scroll_page("task")
         tts_page = tk.Frame(body, bg=BG)
         backend_page = tk.Frame(body, bg=BG)
+        maint_page = _scroll_page("maint")
         for p in (tts_page, backend_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)
 
@@ -3158,7 +3163,7 @@ class HarnessGUI:
         sub_pages = {"model": scroll_pages["model"], "perm": scroll_pages["perm"],
                      "context": scroll_pages["context"], "media": scroll_pages["media"],
                      "task": scroll_pages["task"], "tts": tts_page,
-                     "backend": backend_page}
+                     "backend": backend_page, "maint": scroll_pages["maint"]}
         def show_sub(key):
             sub_pages[key].tkraise()
             self._settings_sub = key
@@ -3179,7 +3184,8 @@ class HarnessGUI:
                                           ("media", t("settings.sub.media")),
                                           ("task", t("settings.sub.task")),
                                           ("tts", t("settings.sub.tts")),
-                                          ("backend", t("settings.sub.backend")))):
+                                          ("backend", t("settings.sub.backend")),
+                                          ("maint", t("settings.sub.maint")))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sub(k))
             # 七个页签等宽平分：grid + uniform，避免「后端」这种短词只占一小截
@@ -3821,6 +3827,8 @@ class HarnessGUI:
 
         # 后端页：状态是探活出来的，切换/点击都会异步刷新
         self._build_backend_page(backend_page)
+        # 维护页：检查更新 + 清理应用垃圾（不随保存按钮落盘）
+        self._build_maintenance_page(maint_page)
 
         # 保存按钮：内容区下方的固定条，切到任何子页都可见可点
         save_bar = tk.Frame(tab, bg=BG)
@@ -3828,6 +3836,479 @@ class HarnessGUI:
         self._btn(save_bar, t("save.apply"), self._save_settings, kind="accent",
                   parent_bg=BG, radius=11, padx=20, pady=9,
                   font=(UI_FONT, 11, "bold")).pack(side="right")
+
+    # ---------------- 更新与维护（设置 → 维护） ----------------
+    def _updates_dir(self) -> Path:
+        return app_paths.user_dir() / "updates"
+
+    def _channel_label(self, ch: str) -> str:
+        return t("maint.channel.beta" if ch == "beta" else "maint.channel.stable")
+
+    def _format_update_error(self, code: str, detail: str = "") -> str:
+        key = f"update.err.{code or 'unknown'}"
+        base = t(key) if key in i18n.TEXT else t("update.err.unknown")
+        detail = str(detail or "").strip()
+        if detail:
+            return t("update.err.with_detail", base=base, detail=detail[:220])
+        return base
+
+    def _format_update_exception(self, exc: BaseException) -> str:
+        if isinstance(exc, updater.UpdateError):
+            return self._format_update_error(exc.code, exc.detail)
+        return self._format_update_error("unknown", f"{type(exc).__name__}: {exc}")
+
+    def _block_reason_text(self, reason: str) -> str:
+        key = f"maint.block.{reason or ''}"
+        return t(key) if key in i18n.TEXT else t("maint.block.generic")
+
+    def _build_maintenance_page(self, page: tk.Frame):
+        card = tk.Frame(page, bg=CARD)
+        card.pack(fill="x")
+        inner = tk.Frame(card, bg=CARD)
+        inner.pack(fill="x", padx=20, pady=(14, 12))
+
+        try:
+            info = updater.current_build_info()
+        except Exception as e:
+            error_log.swallow("harness_gui._build_maintenance_page.info", e)
+            info = {"version": app_meta.APP_VERSION, "channel": app_meta.APP_CHANNEL,
+                    "frozen": app_paths.is_frozen(), "updatable": False,
+                    "update_block_reason": "", "mode": "source"}
+        self._update_info = info
+        tk.Label(inner, text=t("maint.title"), bg=CARD, fg=CYAN_DARK,
+                 font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        ch = str(info.get("channel") or app_meta.APP_CHANNEL or "beta")
+        cur_line = t(
+            "maint.current",
+            version=app_meta.display_version(str(info.get("version") or app_meta.APP_VERSION)),
+            channel=self._channel_label(ch),
+            runtime=t("maint.runtime.app" if info.get("frozen") else "maint.runtime.source"))
+        self._update_current_lbl = tk.Label(
+            inner, text=cur_line, bg=CARD, fg=TEXT, font=(UI_FONT, 11),
+            anchor="w", justify="left", wraplength=780)
+        self._update_current_lbl.pack(fill="x", pady=(6, 2))
+        if not info.get("updatable"):
+            tk.Label(inner, text=self._block_reason_text(str(info.get("update_block_reason") or "")),
+                     bg=CARD, fg=WARN_FG, font=(UI_FONT, 10), anchor="w",
+                     justify="left", wraplength=780).pack(fill="x", pady=(2, 2))
+        tk.Label(inner, text=t("maint.hint"), bg=CARD, fg=MUTED, font=(UI_FONT, 9),
+                 anchor="w", justify="left", wraplength=780).pack(fill="x", pady=(4, 10))
+
+        # 更新目标：stable main / beta（检查时两个分支都会看，安装用选中的分支）
+        ch_row = tk.Frame(inner, bg=CARD)
+        ch_row.pack(fill="x", pady=(0, 8))
+        tk.Label(ch_row, text=t("maint.channel_row"), bg=CARD, fg=TEXT,
+                 font=(UI_FONT, 10)).pack(side="left")
+        initial = getattr(self, "_update_channel_choice", None)
+        if initial not in app_meta.BRANCHES:
+            initial = ch if ch in app_meta.BRANCHES else "beta"
+        self._update_channel_var = tk.StringVar(value=initial)
+        for val, label_key in (("main", "maint.channel.stable"),
+                               ("beta", "maint.channel.beta")):
+            tk.Radiobutton(ch_row, text=t(label_key), variable=self._update_channel_var,
+                           value=val, command=self._on_update_channel_change,
+                           bg=CARD, fg=TEXT, selectcolor=CARD, activebackground=CARD,
+                           activeforeground=TEXT, highlightthickness=0, bd=0,
+                           font=(UI_FONT, 10)).pack(side="left", padx=(12, 0))
+
+        btn_row = tk.Frame(inner, bg=CARD)
+        btn_row.pack(fill="x", pady=(0, 8))
+        updatable = bool(info.get("updatable"))
+        self._update_check_btn = self._btn(
+            btn_row, t("update.check"), self._check_updates,
+            parent_bg=CARD, radius=9, padx=12, pady=6)
+        self._update_check_btn.pack(side="left")
+        self._update_install_btn = self._btn(
+            btn_row, t("update.install"), self._install_update, kind="accent",
+            parent_bg=CARD, radius=9, padx=12, pady=6)
+        self._update_install_btn.pack(side="left", padx=(8, 0))
+        self._btn(btn_row, t("update.release_page"),
+                  lambda: webbrowser.open(app_meta.RELEASES_URL),
+                  parent_bg=CARD, radius=9, padx=12, pady=6).pack(side="left", padx=(8, 0))
+
+        self._update_status_lbl = tk.Label(
+            inner, text="", bg=CARD, fg=TEXT, font=(UI_FONT, 10),
+            anchor="w", justify="left", wraplength=780)
+        self._update_status_lbl.pack(fill="x", pady=(2, 2))
+        self._update_last_lbl = tk.Label(
+            inner, text="", bg=CARD, fg=MUTED, font=(UI_FONT, 9),
+            anchor="w", justify="left", wraplength=780)
+        self._update_last_lbl.pack(fill="x", pady=(2, 0))
+        self._render_update_status()
+
+        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=(14, 10))
+        tk.Label(inner, text=t("maint.clean_section"), bg=CARD, fg=CYAN_DARK,
+                 font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        tk.Label(inner, text=t("maint.clean_hint"), bg=CARD, fg=MUTED, font=(UI_FONT, 9),
+                 anchor="w", justify="left", wraplength=780).pack(fill="x", pady=(6, 8))
+        junk_row = tk.Frame(inner, bg=CARD)
+        junk_row.pack(fill="x")
+        self._junk_btn = self._btn(junk_row, t("maint.clean_btn"), self._clean_app_junk,
+                                   parent_bg=CARD, radius=9, padx=12, pady=6)
+        self._junk_btn.pack(side="left")
+        self._junk_status_lbl = tk.Label(junk_row, text="", bg=CARD, fg=MUTED,
+                                         font=(UI_FONT, 9), anchor="w")
+        self._junk_status_lbl.pack(side="left", padx=(10, 0))
+        if getattr(self, "_junk_busy", False):
+            try:
+                self._junk_btn.set_enabled(False)
+            except Exception as e:
+                error_log.swallow("harness_gui._build_maintenance_page.junk_btn", e)
+
+    def _can_install_update(self, channel: str, status: dict | None) -> bool:
+        if not isinstance(status, dict) or status.get("error"):
+            return False
+        rel = str(status.get("relation") or "")
+        current_ch = str((getattr(self, "_update_info", {}) or {}).get("channel") or "")
+        if rel == "newer":
+            return True
+        # 跨通道切换允许（包括显式回退到更低的稳定版）；当前通道内只有更新才可安装
+        if channel != current_ch and rel in ("older", "same", "local_newer", "unknown"):
+            return True
+        return False
+
+    def _on_update_channel_change(self):
+        try:
+            self._update_channel_choice = self._update_channel_var.get()
+        except Exception as e:
+            error_log.swallow("harness_gui._on_update_channel_change", e)
+        self._render_update_status()
+
+    def _render_update_status(self):
+        lbl = getattr(self, "_update_status_lbl", None)
+        if lbl is None:
+            return
+        try:
+            if not lbl.winfo_exists():
+                return
+        except Exception as e:
+            error_log.swallow("harness_gui._render_update_status.exists", e)
+            return
+        checking = bool(getattr(self, "_update_checking", False))
+        statuses = getattr(self, "_update_statuses", None) or {}
+        if checking:
+            text = t("update.checking")
+            fg = MUTED
+        elif statuses:
+            lines = []
+            for branch in app_meta.BRANCHES:
+                st = statuses.get(branch) or {}
+                label = self._channel_label(branch)
+                if st.get("error"):
+                    lines.append(t("update.branch_err", label=label,
+                                   err=self._format_update_error(st.get("error"),
+                                                                 st.get("error_detail", ""))))
+                    continue
+                ver = st.get("display_version") or (
+                    app_meta.display_version(st.get("version")) if st.get("version") else "—")
+                rel_key = str(st.get("relation") or "unknown")
+                rel_key = rel_key if f"update.rel.{rel_key}" in i18n.TEXT else "unknown"
+                lines.append(t(
+                    "update.branch_item", label=label, version=ver,
+                    sha=st.get("short_sha") or "—",
+                    date=(st.get("date") or "")[:10] or "—",
+                    relation=t(f"update.rel.{rel_key}")))
+                if st.get("message"):
+                    lines.append("    " + t("update.branch_msg", msg=str(st["message"])[:110]))
+            text = "\n".join(lines)
+            fg = TEXT
+        else:
+            text = ""
+            fg = TEXT
+        try:
+            lbl.configure(text=text, fg=fg)
+        except Exception as e:
+            error_log.swallow("harness_gui._render_update_status.label", e)
+
+        # 上次更新结果
+        last_lbl = getattr(self, "_update_last_lbl", None)
+        if last_lbl is not None:
+            try:
+                last = updater.last_update_info(self._updates_dir())
+                if not isinstance(last, dict):
+                    last_text = t("update.last_none")
+                else:
+                    raw_when = str(last.get("finished_at") or "")
+                    when = raw_when[:16].replace("T", " ")
+                    try:
+                        import datetime as _dt
+                        when = _dt.datetime.fromisoformat(
+                            raw_when.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+                    except (ValueError, TypeError, OSError) as e:
+                        error_log.swallow("harness_gui._render_update_status.time", e)
+                    if last.get("ok"):
+                        last_text = t("update.last_ok", time=when,
+                                      version=last.get("to_version") or "—",
+                                      sha=str(last.get("to_commit") or "")[:7] or "—")
+                    else:
+                        last_text = t("update.last_fail", time=when,
+                                      err=self._format_update_error(
+                                          str(last.get("error") or "unknown"),
+                                          str(last.get("error_detail") or "")))
+                last_lbl.configure(text=last_text)
+            except Exception as e:
+                error_log.swallow("harness_gui._render_update_status.last", e)
+
+        install_btn = getattr(self, "_update_install_btn", None)
+        if install_btn is not None:
+            info = getattr(self, "_update_info", {}) or {}
+            sel = ""
+            try:
+                sel = self._update_channel_var.get()
+            except Exception as e:
+                error_log.swallow("harness_gui._render_update_status.channel", e)
+            ok = (not checking and bool(info.get("updatable"))
+                  and self._can_install_update(sel, statuses.get(sel)))
+            try:
+                install_btn.set_enabled(bool(ok))
+            except Exception as e:
+                error_log.swallow("harness_gui._render_update_status.install", e)
+
+    def _check_updates(self, then_install: bool = False):
+        if getattr(self, "_update_checking", False):
+            return
+        if getattr(self, "_update_progress_win", None) is not None:
+            return
+        info = getattr(self, "_update_info", None) or updater.current_build_info()
+        self._update_info = info
+        self._update_checking = True
+        self._update_then_install = bool(then_install)
+        self._render_update_status()
+
+        def worker():
+            try:
+                res = updater.check_all(info)
+            except Exception as e:
+                res = {"current": info, "channels": {}, "error": f"{type(e).__name__}: {e}"}
+            try:
+                self.q.put(("update_checked", res))
+            except Exception as e:
+                error_log.swallow("harness_gui._check_updates.worker.put", e)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_update(self):
+        statuses = getattr(self, "_update_statuses", None) or {}
+        if getattr(self, "_update_checking", False):
+            return
+        try:
+            ch = self._update_channel_var.get()
+        except Exception as e:
+            error_log.swallow("harness_gui._install_update.channel", e)
+            return
+        if not statuses:
+            self._toast(t("update.need_check"))
+            self._check_updates(then_install=True)
+            return
+        st = statuses.get(ch) or {}
+        if st.get("error"):
+            messagebox.showerror(
+                t("update.error_title"),
+                self._format_update_error(str(st.get("error")), str(st.get("error_detail") or "")),
+                parent=self.root)
+            return
+        if not self._can_install_update(ch, st):
+            messagebox.showinfo(t("update.uptodate_title"),
+                                t("update.uptodate", channel=self._channel_label(ch)),
+                                parent=self.root)
+            return
+        info = getattr(self, "_update_info", None) or updater.current_build_info()
+        if not info.get("updatable"):
+            messagebox.showerror(
+                t("update.error_title"),
+                self._block_reason_text(str(info.get("update_block_reason") or "")),
+                parent=self.root)
+            return
+        if self._busy_guard():
+            return
+        active, _n = self._has_active_work()
+        method = t("update.confirm_method.frozen" if info.get("mode") == "frozen_source"
+                   else "update.confirm_method.source")
+        if info.get("dirty"):
+            method += "\n" + t("update.confirm_dirty")
+        ver = st.get("display_version") or app_meta.display_version(str(st.get("version") or ""))
+        body = t("update.confirm_body",
+                 channel=self._channel_label(ch), version=ver or "—",
+                 sha=st.get("short_sha") or "—", method=method,
+                 active=t("update.confirm_active") if active else t("update.confirm_active_none"))
+        if getattr(self, "_update_progress_win", None) is not None:
+            return
+        if not messagebox.askyesno(t("update.confirm_title"), body, parent=self.root):
+            return
+        self._open_update_progress(ch, st, info)
+
+    def _close_update_progress(self):
+        win = getattr(self, "_update_progress_win", None)
+        self._update_progress_win = None
+        self._update_progress_lbl = None
+        self._update_progress_bar = None
+        self._update_cancel_btn = None
+        self._update_launched = False
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui._close_update_progress", e)
+
+    def _cancel_update_progress(self):
+        if getattr(self, "_update_launched", False):
+            return
+        ev = getattr(self, "_update_cancel", None)
+        if ev is not None:
+            ev.set()
+        self._close_update_progress()
+        self._toast(t("update.err.cancelled"))
+
+    def _open_update_progress(self, channel: str, status: dict, info: dict):
+        win = tk.Toplevel(self.root)
+        win.title(t("update.window_title"))
+        win.transient(self.root)
+        win.resizable(False, False)
+        frame = tk.Frame(win, bg=CARD)
+        frame.pack(fill="both", expand=True, padx=18, pady=16)
+        lbl = tk.Label(frame, text=t("update.preparing"), bg=CARD, fg=TEXT,
+                       font=(UI_FONT, 11), justify="left", wraplength=420)
+        lbl.pack(anchor="w")
+        bar = ttk.Progressbar(frame, maximum=100, length=420, mode="determinate")
+        bar.pack(fill="x", pady=(10, 8))
+        cancel_btn = self._btn(frame, t("cancel"), self._cancel_update_progress,
+                               parent_bg=CARD, radius=8, padx=12, pady=5)
+        cancel_btn.pack(side="right")
+        self._update_progress_win = win
+        self._update_progress_lbl = lbl
+        self._update_progress_bar = bar
+        self._update_cancel_btn = cancel_btn
+        self._update_launched = False
+        cancel = threading.Event()
+        self._update_cancel = cancel
+        win.protocol("WM_DELETE_WINDOW", self._cancel_update_progress)
+
+        def progress_cb(pct):
+            try:
+                self.q.put(("update_progress", int(pct)))
+            except Exception as e:
+                error_log.swallow("harness_gui._open_update_progress.progress", e)
+
+        def worker():
+            try:
+                plan = updater.prepare_update(
+                    channel, status, info, updates_dir=self._updates_dir(),
+                    progress=progress_cb, cancel=cancel)
+                if cancel.is_set():
+                    raise updater.UpdateError("cancelled", "")
+                self.q.put(("update_phase", "launching"))
+                handle = updater.start_updater(plan, info, updates_dir=self._updates_dir())
+                ok, err = updater.wait_updater_ready(handle, timeout=15.0)
+                if cancel.is_set():
+                    raise updater.UpdateError("cancelled", "")
+                if not ok:
+                    raise updater.UpdateError("worker_failed", err)
+                self.q.put(("update_ready", handle))
+            except Exception as e:
+                try:
+                    self.q.put(("update_error", e))
+                except Exception as e2:
+                    error_log.swallow("harness_gui._open_update_progress.worker", e2)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _clean_app_junk(self):
+        if getattr(self, "_junk_busy", False):
+            return
+        self._junk_busy = True
+        btn = getattr(self, "_junk_btn", None)
+        if btn is not None:
+            try:
+                btn.set_enabled(False)
+            except Exception as e:
+                error_log.swallow("harness_gui._clean_app_junk.btn", e)
+        lbl = getattr(self, "_junk_status_lbl", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text=t("maint.clean_scanning"))
+            except Exception as e:
+                error_log.swallow("harness_gui._clean_app_junk.lbl", e)
+
+        def worker():
+            try:
+                info = getattr(self, "_update_info", None) or updater.current_build_info()
+                items = app_cleanup.scan(
+                    root=info.get("source_root") or None,
+                    user_dir=app_paths.user_dir(),
+                    app_path=(info.get("app_path") or None))
+                self.q.put(("junk_scanned", items))
+            except Exception as e:
+                self.q.put(("junk_error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_junk_ui(self):
+        self._junk_busy = False
+        btn = getattr(self, "_junk_btn", None)
+        if btn is not None:
+            try:
+                if btn.winfo_exists():
+                    btn.set_enabled(True)
+            except Exception as e:
+                error_log.swallow("harness_gui._finish_junk_ui", e)
+
+    def _handle_junk_scanned(self, items):
+        lbl = getattr(self, "_junk_status_lbl", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text="")
+            except Exception as e:
+                error_log.swallow("harness_gui._handle_junk_scanned.lbl", e)
+        if not items:
+            self._finish_junk_ui()
+            messagebox.showinfo(t("maint.clean_confirm_title"), t("maint.clean_none"),
+                                parent=self.root)
+            return
+        total = app_cleanup.total_size(items)
+        details = []
+        for it in items:
+            key = f"junk.{it.key}"
+            label = t(key) if key in i18n.TEXT else it.key
+            details.append(t("maint.clean_item", label=label, n=it.entries,
+                             size=app_cleanup.format_bytes(it.bytes)))
+        body = t("maint.clean_confirm", size=app_cleanup.format_bytes(total),
+                 details="\n".join(details))
+        if not messagebox.askyesno(t("maint.clean_confirm_title"), body, parent=self.root):
+            self._finish_junk_ui()
+            return
+        if lbl is not None:
+            try:
+                lbl.configure(text=t("maint.clean_scanning"))
+            except Exception as e:
+                error_log.swallow("harness_gui._handle_junk_scanned.cleaning", e)
+
+        def worker():
+            try:
+                res = app_cleanup.clean(items)
+                self.q.put(("junk_cleaned", res))
+            except Exception as e:
+                self.q.put(("junk_error", f"{type(e).__name__}: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _maybe_show_update_notice(self):
+        if getattr(self, "_update_notice_checked", False):
+            return
+        self._update_notice_checked = True
+        try:
+            notice = updater.consume_update_notice(self._updates_dir())
+        except Exception as e:
+            error_log.swallow("harness_gui._maybe_show_update_notice", e)
+            return
+        if not notice:
+            return
+        if notice.get("ok"):
+            self._toast(t("update.done_toast",
+                          version=app_meta.display_version(str(notice.get("to_version") or ""))))
+        else:
+            err = self._format_update_error(str(notice.get("error") or "unknown"),
+                                            str(notice.get("error_detail") or ""))
+            self._toast(t("update.failed_toast", err=err), error=True, ms=9000)
 
     # ---------------- 后端控制台（设置 → 后端） ----------------
     def _build_backend_page(self, page: tk.Frame):
@@ -6861,15 +7342,13 @@ class HarnessGUI:
         except Exception:
             lb_count, lb_first, lb_last = 0, 0, 0
         if ok:
-            if lb_count > 0:
-                self.chain_lbl.set_text(t("chain.ok_backfilled",
-                                          n=v.get("count", 0), m=lb_count))
-            else:
-                self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
+            # 历史补签只保留在锚点/审计事件里，首次补签时已提示过；
+            # 校验通过后恢复正常绿色徽标，不再永久标黄或展示“含补签”。
+            self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
         else:
             self.chain_lbl.set_text(t("chain.fail_detail", e=err[:60])
                                     if err else t("chain.fail"))
-        warn_chain = (not ok) or lb_count > 0
+        warn_chain = not ok
         self.chain_lbl.set_colors(fill=WARN_BG if warn_chain else OK_BG,
                                   fg=WARN_FG if warn_chain else CYAN_DARK)
         if ok and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
@@ -8580,6 +9059,119 @@ class HarnessGUI:
                                 self._start_auto_turn(sid)
                         except Exception as e:
                             error_log.swallow("harness_gui.HarnessGUI._poll.done", e)
+                elif kind == "update_checked":
+                    try:
+                        self._update_checking = False
+                        res = payload if isinstance(payload, dict) else {}
+                        info = res.get("current")
+                        if isinstance(info, dict):
+                            self._update_info = info
+                        self._update_statuses = res.get("channels") or {}
+                        self._render_update_status()
+                        then_install = bool(getattr(self, "_update_then_install", False))
+                        self._update_then_install = False
+                        fatal = str(res.get("error") or "")
+                        # 整体检查失败（没有拿到任何分支结果）时绝不再次触发安装检查，
+                        # 避免 then_install 在持续异常时形成重试循环。
+                        if then_install and self._update_statuses and not fatal:
+                            self._install_update()
+                        elif fatal:
+                            self._toast(t("update.err.with_detail",
+                                          base=t("update.err.unknown"),
+                                          detail=fatal[:160]), error=True)
+                        elif any(not (st or {}).get("error")
+                                 for st in self._update_statuses.values()):
+                            self._toast(t("update.checked"))
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.update_checked", e)
+                elif kind == "update_progress":
+                    try:
+                        if getattr(self, "_update_progress_win", None) is not None:
+                            pct = int(payload)
+                            lbl = getattr(self, "_update_progress_lbl", None)
+                            bar = getattr(self, "_update_progress_bar", None)
+                            if pct == -2:
+                                if lbl is not None:
+                                    lbl.configure(text=t("update.verifying"))
+                            elif pct >= 0:
+                                if bar is not None:
+                                    bar["value"] = max(0, min(100, pct))
+                                if lbl is not None:
+                                    lbl.configure(text=t("update.downloading", pct=pct)
+                                                  if pct < 100 else t("update.verifying"))
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.update_progress", e)
+                elif kind == "update_phase":
+                    try:
+                        if payload == "launching" and getattr(self, "_update_progress_win", None) is not None:
+                            self._update_launched = True
+                            lbl = getattr(self, "_update_progress_lbl", None)
+                            bar = getattr(self, "_update_progress_bar", None)
+                            btn = getattr(self, "_update_cancel_btn", None)
+                            if lbl is not None:
+                                lbl.configure(text=t("update.launching"))
+                            if bar is not None:
+                                bar["value"] = 100
+                            if btn is not None:
+                                btn.set_enabled(False)
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.update_phase", e)
+                elif kind == "update_ready":
+                    try:
+                        self._update_launched = True
+                        self._close_update_progress()
+                        self.request_quit(ask=False)
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.update_ready", e)
+                elif kind == "update_error":
+                    try:
+                        exc = payload
+                        was_cancelled = bool(getattr(self, "_update_cancel", None) is not None
+                                             and self._update_cancel.is_set())
+                        if not (getattr(self, "_update_progress_win", None) is None and was_cancelled):
+                            self._close_update_progress()
+                            if isinstance(exc, updater.UpdateError) and exc.code == "cancelled":
+                                self._toast(t("update.err.cancelled"))
+                            else:
+                                messagebox.showerror(t("update.error_title"),
+                                                     self._format_update_exception(exc),
+                                                     parent=self.root)
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.update_error", e)
+                elif kind == "junk_scanned":
+                    try:
+                        self._handle_junk_scanned(payload or [])
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.junk_scanned", e)
+                        self._finish_junk_ui()
+                elif kind == "junk_cleaned":
+                    try:
+                        res = payload
+                        self._finish_junk_ui()
+                        lbl = getattr(self, "_junk_status_lbl", None)
+                        summary = t("maint.clean_done",
+                                    size=app_cleanup.format_bytes(res.bytes_freed),
+                                    n=res.removed)
+                        if res.errors:
+                            summary = t("maint.clean_partial",
+                                        size=app_cleanup.format_bytes(res.bytes_freed),
+                                        n=res.removed, e=len(res.errors))
+                            self._toast(summary, error=True)
+                        else:
+                            self._toast(summary)
+                        if lbl is not None:
+                            lbl.configure(text="")
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.junk_cleaned", e)
+                elif kind == "junk_error":
+                    try:
+                        self._finish_junk_ui()
+                        lbl = getattr(self, "_junk_status_lbl", None)
+                        if lbl is not None:
+                            lbl.configure(text="")
+                        self._toast(t("cache.fail", err=str(payload)[:160]), error=True)
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.junk_error", e)
         except queue.Empty:
             pass
         if once or getattr(self, "_quitting", False):

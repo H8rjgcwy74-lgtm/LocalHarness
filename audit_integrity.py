@@ -328,7 +328,8 @@ def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
 
     legacy_backfill：一次性旧版补签的持久标记（含 count/seq_first/seq_last/at）。
     只要它出现在签名锚点里，后续启动就不再允许自动补签（避免长期信任
-    任意新增的无签名记录）；该标记同时用于 GUI 持续提示“含升级时补签记录”。
+    任意新增的无签名记录）；该标记用于保留补签历史与一次性提示，校验通过后
+    GUI 不再持续显示“含补签”。
     """
     p = anchor_path(ws)
     _ensure_dir(p.parent)

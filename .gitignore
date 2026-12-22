@@ -44,6 +44,9 @@ launcher_error.log
 # - 系统 skill 从 seed_skills/ 随仓库分发，首次启动自动装到 data/skills/；
 #   data/skills/ 是运行时生成目录（含用户自行导入的 skill），不入库；SKILL_AUDIT.md 同理。
 
+# 更新器/打包生成的本机版本元数据（不入库；发布 zip 可另行附带）
+build_info.json
+
 # PyInstaller 打包缓存与产物（本机生成，不入库）
 .pyi_cache/
 build/

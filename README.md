@@ -259,6 +259,13 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 「任务」tab 的「清理缓存」按钮可删除 `data/doc_cache/`（文档解析与视频抽帧缓存）、旧版遗留的系统临时缩略图目录（`lh_thumb_*`）以及内存中的图片缓存；确认后执行，缓存会在下次需要时自动重建。会话记录、审计日志、长期记忆、任务记录不受影响。缩略图改用内存生成，不再新建临时目录；内存图片缓存设 100 项上限以防缓慢膨胀。
 
+## 更新与清理
+
+设置 →「维护」提供「检查更新」与「清理应用垃圾」：
+
+- **检查更新**：同时查看 GitHub 的 `main`（稳定版）与 `beta`（测试版）分支，显示版本、提交和提交说明；安装前固定到选中的 commit，只从 GitHub/codeload 的 HTTPS 地址下载源码归档，校验压缩包结构、必要文件和版本号，并重建 git tree SHA 与固定提交的 tree 比对后暂存。确认后主程序优雅退出，独立更新器等待其退出后再替换并重启。源码模式直接更新源码并重启；macOS 打包应用（保留了构建时的源码目录与 `.venv`）会先更新源码、按需安装变化后的依赖，再用 PyInstaller 重新打包并原子切换 `.app`，保留上一版可回滚；失败会自动回滚并重新启动旧版。`.env`、`data/` 与个人配置不会被覆盖。打包应用找不到源码目录或缺少重新打包环境时，会直接说明原因，不会静默降级。
+- **清理应用垃圾**：「设置 → 维护」里的「清理应用垃圾」会先扫描并列出可清理项与体积，确认后仅删除源码目录下的 `build/`、`dist/build-*`、旧 `*.app`、`.pyi_cache`、`__pycache__`，用户级 PyInstaller 缓存，超过 24 小时的 `lh_*` 临时目录，以及更新器暂存、旧备份和旧版应用备份；不会碰源码、`.venv`、`.env`、`data/`、当前运行的应用和最新打包产物。
+
 ## 会话专属文件夹
 
 每个会话自动获得 `workspace/sessions/<sid>/`（内含 `workspace/` 自由读写区与 `uploads/` 上传落点），新建与切换会话时自动创建，老会话首次切到时补建。上传的文件默认进入当前会话的 uploads。这是**组织约定，不是权限隔离**：agent 每轮被提示默认使用本会话目录，但仍可自由读写其它会话的文件夹（路径仍在 workspace 内，权限层不做限制）。已有旧文件不迁移，留在原处。
@@ -358,7 +365,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
-- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。若旧版本（无 HMAC，如 v1.0.5 与 BETA 共用数据目录）在锚点之后追加了未签名记录，且哈希链、SQLite 镜像与锚点均自洽，**首次**升级启动时会自动用当前密钥补签（HMAC 不参与哈希，链不变）、推进锚点并在签名锚点里写入一次性的 `legacy_backfill` 标记，同时记审计事件 `audit.hmac_backfill`，避免旧用户升级后卡在 `missing hmac`。补签是一次性的：此后再次出现的无签名记录一律按异常告警、绝不代签；日志页链状态会以警示色持续显示“含 N 条升级补签”，首次补签时弹出一次提示——这些记录并非当时签名，仅作旧版兼容标记。锚点覆盖范围内（seq ≤ anchor.seq）缺签或任何链/镜像不一致仍按异常告警，绝不代签。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
+- 所有写入 `flush + fsync`，进程崩溃也能留痕；同一 workspace 复用一个 logger，seq 不会冲突。启动时与日志页都会核对审计链，异常或写入降级（JSONL / SQLite / 锚点写失败）会在界面告警；已有旧日志首次启动自动迁移（旧记录保持纯哈希可读，新事件开始带 HMAC 并写入锚点）。若旧版本（无 HMAC，如 v1.0.5 与 BETA 共用数据目录）在锚点之后追加了未签名记录，且哈希链、SQLite 镜像与锚点均自洽，**首次**升级启动时会自动用当前密钥补签（HMAC 不参与哈希，链不变）、推进锚点并在签名锚点里写入一次性的 `legacy_backfill` 标记，同时记审计事件 `audit.hmac_backfill`，避免旧用户升级后卡在 `missing hmac`。补签是一次性的：此后再次出现的无签名记录一律按异常告警、绝不代签；首次补签时会弹出一次提示；历史补签仅保留在签名锚点与审计事件中，日志页链状态在校验通过后恢复正常绿色“链校验通过”，不再持续标黄或显示“含补签”。锚点覆盖范围内（seq ≤ anchor.seq）缺签或任何链/镜像不一致仍按异常告警，绝不代签。剩余边界：同时完全控制当前用户、`data/`、状态目录与密钥/钥匙串的攻击者仍可重算整条链，这是本机完整性自检的上限。
 
 ## read_document：读 PDF / Word / PPT / Excel
 
