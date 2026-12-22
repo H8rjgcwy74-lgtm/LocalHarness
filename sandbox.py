@@ -712,6 +712,23 @@ def _icacls(args: list[str]) -> tuple[bool, str]:
     return False, (msg[:300] or f"icacls rc={r.returncode}")
 
 
+def _grant_ancestor_dirs(grants: list[dict]) -> list[Path]:
+    """授权根目录的祖先目录（不含授权根本身及其子目录），由深到浅去重。"""
+    roots = [_real(g["path"]) for g in grants]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        p = root.parent
+        while p != p.parent:
+            if not any(p == r or _under(p, r) for r in roots):
+                k = str(p)
+                if k not in seen:
+                    seen.add(k)
+                    out.append(p)
+            p = p.parent
+    return out
+
+
 def _apply_windows_acl(plan: dict, sid: str) -> None:
     deny_sig = []
     for d in plan["denies"]:
@@ -748,6 +765,16 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         ok, msg = _icacls(args)
         if not ok:
             raise RuntimeError(f"icacls grant failed for {p}: {msg}")
+    # 祖先目录只补“仅遍历”(X) 非继承 ACE：不依赖 SeChangeNotifyPrivilege 也能
+    # 穿过 %TEMP%/用户目录到达授权根；不授予列出目录或读文件内容。无权限修改的
+    # 祖先（如 C:\Users）跳过，通常已对 Users/ALL APPLICATION PACKAGES 开放遍历。
+    for anc in _grant_ancestor_dirs(plan["grants"]):
+        if not anc.is_dir():
+            continue
+        ok, msg = _icacls([str(anc), "/grant:r", f"*{sid}:(X)", "/Q"])
+        if not ok:
+            error_log.swallow("sandbox.windows_traverse_ace",
+                              RuntimeError(f"{anc}: {msg}"))
     # 禁止子目录：Windows 的 AppContainer 访问检查不认针对 AppContainer SID 的
     # 显式 DENY ACE（内核只在受限 SID 集合里找匹配，deny ACE 会被忽略），所以
     # 这里改为“不给它任何 allow ACE”：
@@ -904,11 +931,11 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     if key in _WIN_ACL_CACHE:
         return
 
-    def _make_ace(sb: bytes, mask: int) -> bytes:
+    def _make_ace(sb: bytes, mask: int, flags: int = 3) -> bytes:
         n = 8 + len(sb)
         b = bytearray(n)
         b[0] = 0                    # ACCESS_ALLOWED_ACE_TYPE
-        b[1] = 3                    # OI | CI
+        b[1] = flags                # 默认 OI | CI；祖先遍历 ACE 用 0（不继承）
         b[2:4] = n.to_bytes(2, "little")
         b[4:8] = mask.to_bytes(4, "little")
         b[8:] = sb
@@ -993,6 +1020,46 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
             if p_sd.value:
                 k32.LocalFree(p_sd)
 
+    # 1b) 祖先目录：给合成 SID 添加仅遍历 (0x1200A0) 的非继承 allow ACE。
+    #     受限令牌可能没有可用的 SeChangeNotifyPrivilege（例如父进程本身受限），
+    #     不做这一步时子进程无法穿过 C:\Users\A\AppData\... 到达 workspace/
+    #     运行时，会在启动阶段 rc=5；只遍历不授予列出或读取文件内容。
+    for anc in _grant_ancestor_dirs(plan["grants"]):
+        p = str(anc)
+        if not os.path.isdir(p):
+            continue
+        try:
+            p_dacl, p_sd, err = _read_dacl(p)
+            if err:
+                continue
+            try:
+                hdr = ACL_HEADER.from_address(p_dacl.value)
+                keep: list[bytes] = []
+                has_traverse = False
+                for idx in range(int(hdr.AceCount)):
+                    pa = LPVOID()
+                    if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                        raise RuntimeError(f"GetAce failed for {p}[{idx}]")
+                    hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+                    ace_type = int(hb[0])
+                    ace_size = int(hb[2]) | (int(hb[3]) << 8)
+                    if ace_size < 4:
+                        raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
+                    raw = ctypes.string_at(pa.value, ace_size)
+                    if (ace_size >= 8 and ace_type == 0 and raw[8:] == sid_bytes
+                            and (int.from_bytes(raw[4:8], "little") & 0x20)):
+                        has_traverse = True
+                    keep.append(raw)
+                if not has_traverse:
+                    keep.append(_make_ace(sid_bytes, 0x1200A0, flags=0))
+                    _write_dacl(p, keep, protected=False)
+            finally:
+                if p_sd.value:
+                    k32.LocalFree(p_sd)
+        except Exception as e:
+            # 常见于 C:\Users 等非当前用户可改 DACL 的祖先：跳过，不影响探测判定
+            error_log.swallow("sandbox.windows_traverse_ace", e)
+
     # 2) 受保护路径 / 用户禁止文件夹 / 程序源码：移除全部限制 SID allow ACE。
     #    未命中任何限制 SID 的路径保持原 DACL 不动（不改 .env / 源码的继承设置）；
     #    位于授权根内且暂不存在的路径不写缓存，等出现后下次执行重新套用保护。
@@ -1023,6 +1090,12 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                 raw = ctypes.string_at(pa.value, ace_size)
                 if ace_size >= 8 and ace_type in (0, 1):
                     if raw[8:] in deny_sids:
+                        # 仅遍历 (0x1200A0) 的 allow ACE 不授予读取/列出，保留它以免
+                        # 破坏作为运行时/临时目录祖先的受保护目录的路径穿越。
+                        if (ace_type == 0
+                                and (int.from_bytes(raw[4:8], "little") & ~0x1200A0) == 0):
+                            keep.append(raw)
+                            continue
                         changed = True
                         continue
                 # 关闭继承时把 ACE 转为显式，避免继承标志残留导致保护失效

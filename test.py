@@ -1536,6 +1536,19 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         self.assertEqual(secret_file.read_text(encoding="utf-8"), "WS_OK")
         self.assertFalse((blocked / "w.txt").exists())
 
+    def test_token_grants_add_ancestor_traverse_ace(self):
+        """授权根祖先目录应补合成 SID 的仅遍历 ACE，避免无 SeChangeNotify 时启动 rc=5。"""
+        ws_base = self.ws / "anc_case"
+        ws_dir = ws_base / "workspace"
+        ws_dir.mkdir(parents=True)
+        plan = self.sandbox.windows_launch_plan(
+            [sys.executable, "-c", "pass"], ws_base)
+        sid = self.sandbox.windows_restricted_sid(plan["profile_name"])
+        self.sandbox._apply_windows_token_grants(plan, sid)
+        out = subprocess.check_output(
+            ["icacls", str(ws_base)], text=True, errors="replace", timeout=30)
+        self.assertIn(sid, out)
+
     def test_status_probe_falls_back_to_restricted(self):
         """AppContainer 授权失败时，_win_probe 必须走受限令牌自检并选中 restricted。"""
         with mock.patch.object(self.sandbox, "_apply_windows_acl",
