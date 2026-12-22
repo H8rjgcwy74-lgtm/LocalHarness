@@ -315,6 +315,9 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
             diag = sandbox_win.current_token_restricted_info()
         except Exception as e:
             diag = {"error": f"{type(e).__name__}: {str(e)[:80]}"}
+        if isinstance(diag, dict):
+            diag = dict(diag)
+            diag["change_notify"] = _windows_token_has_change_notify()
         return None, ("restricted probe failed (" + "; ".join(errors)
                       + f"); parent_token={diag}")
     except Exception as e:
@@ -717,6 +720,72 @@ def _icacls(args: list[str]) -> tuple[bool, str]:
     return False, (msg[:300] or f"icacls rc={r.returncode}")
 
 
+def _windows_token_has_change_notify() -> bool:
+    """当前进程令牌是否启用了 SeChangeNotifyPrivilege（绕过路径遍历检查）。
+
+    启用时受限令牌子进程不需要祖先目录的显式遍历 ACE；正常桌面/CI 都启用，
+    缺少该特权（外层受限环境）时才给祖先补仅遍历 ACE。
+    """
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", ctypes.c_long)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        LPVOID = ctypes.c_void_p
+        adv.OpenProcessToken.argtypes = [LPVOID, wintypes.DWORD,
+                                         ctypes.POINTER(LPVOID)]
+        adv.OpenProcessToken.restype = wintypes.BOOL
+        adv.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                              ctypes.POINTER(LUID)]
+        adv.LookupPrivilegeValueW.restype = wintypes.BOOL
+        adv.GetTokenInformation.argtypes = [
+            LPVOID, ctypes.c_int, LPVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD)]
+        adv.GetTokenInformation.restype = wintypes.BOOL
+        k32.GetCurrentProcess.restype = LPVOID
+        k32.CloseHandle.argtypes = [LPVOID]
+        htok = LPVOID()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008,
+                                    ctypes.byref(htok)):
+            return True
+        try:
+            luid = LUID()
+            if not adv.LookupPrivilegeValueW(
+                    None, "SeChangeNotifyPrivilege", ctypes.byref(luid)):
+                return True
+            size = wintypes.DWORD(0)
+            adv.GetTokenInformation(htok, 3, None, 0, ctypes.byref(size))
+            if not size.value:
+                return True
+            buf = ctypes.create_string_buffer(size.value)
+            if not adv.GetTokenInformation(htok, 3, buf, size.value,
+                                           ctypes.byref(size)):
+                return True
+            count = int(ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0])
+            arr = ctypes.cast(ctypes.addressof(buf) + 4,
+                              ctypes.POINTER(LUID_AND_ATTRIBUTES))
+            for i in range(count):
+                if (arr[i].Luid.LowPart == luid.LowPart
+                        and arr[i].Luid.HighPart == luid.HighPart
+                        and (int(arr[i].Attributes) & 0x2)):
+                    return True
+            return False
+        finally:
+            k32.CloseHandle(htok)
+    except Exception as e:
+        error_log.swallow("sandbox.change_notify", e)
+        return True
+
+
 def _grant_ancestor_dirs(grants: list[dict]) -> list[Path]:
     """授权根目录的祖先目录（不含授权根本身及其子目录），由深到浅去重。"""
     roots = [_real(g["path"]) for g in grants]
@@ -773,13 +842,14 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
     # 祖先目录只补“仅遍历”(X) 非继承 ACE：不依赖 SeChangeNotifyPrivilege 也能
     # 穿过 %TEMP%/用户目录到达授权根；不授予列出目录或读文件内容。无权限修改的
     # 祖先（如 C:\Users）跳过，通常已对 Users/ALL APPLICATION PACKAGES 开放遍历。
-    for anc in _grant_ancestor_dirs(plan["grants"]):
-        if not anc.is_dir():
-            continue
-        ok, msg = _icacls([str(anc), "/grant:r", f"*{sid}:(X)", "/Q"])
-        if not ok:
-            error_log.swallow("sandbox.windows_traverse_ace",
-                              RuntimeError(f"{anc}: {msg}"))
+    if not _windows_token_has_change_notify():
+        for anc in _grant_ancestor_dirs(plan["grants"]):
+            if not anc.is_dir():
+                continue
+            ok, msg = _icacls([str(anc), "/grant:r", f"*{sid}:(X)", "/Q"])
+            if not ok:
+                error_log.swallow("sandbox.windows_traverse_ace",
+                                  RuntimeError(f"{anc}: {msg}"))
     # 禁止子目录：Windows 的 AppContainer 访问检查不认针对 AppContainer SID 的
     # 显式 DENY ACE（内核只在受限 SID 集合里找匹配，deny ACE 会被忽略），所以
     # 这里改为“不给它任何 allow ACE”：
@@ -1029,41 +1099,43 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
     #     受限令牌可能没有可用的 SeChangeNotifyPrivilege（例如父进程本身受限），
     #     不做这一步时子进程无法穿过 C:\Users\A\AppData\... 到达 workspace/
     #     运行时，会在启动阶段 rc=5；只遍历不授予列出或读取文件内容。
-    for anc in _grant_ancestor_dirs(plan["grants"]):
-        p = str(anc)
-        if not os.path.isdir(p):
-            continue
-        try:
-            p_dacl, p_sd, err = _read_dacl(p)
-            if err:
+    if not _windows_token_has_change_notify():
+        for anc in _grant_ancestor_dirs(plan["grants"]):
+            p = str(anc)
+            if not os.path.isdir(p):
                 continue
             try:
-                hdr = ACL_HEADER.from_address(p_dacl.value)
-                keep: list[bytes] = []
-                has_traverse = False
-                for idx in range(int(hdr.AceCount)):
-                    pa = LPVOID()
-                    if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
-                        raise RuntimeError(f"GetAce failed for {p}[{idx}]")
-                    hb = (ctypes.c_ubyte * 4).from_address(pa.value)
-                    ace_type = int(hb[0])
-                    ace_size = int(hb[2]) | (int(hb[3]) << 8)
-                    if ace_size < 4:
-                        raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
-                    raw = ctypes.string_at(pa.value, ace_size)
-                    if (ace_size >= 8 and ace_type == 0 and raw[8:] == sid_bytes
-                            and (int.from_bytes(raw[4:8], "little") & 0x20)):
-                        has_traverse = True
-                    keep.append(raw)
-                if not has_traverse:
-                    keep.append(_make_ace(sid_bytes, 0x1200A0, flags=0))
-                    _write_dacl(p, keep, protected=False)
-            finally:
-                if p_sd.value:
-                    k32.LocalFree(p_sd)
-        except Exception as e:
-            # 常见于 C:\Users 等非当前用户可改 DACL 的祖先：跳过，不影响探测判定
-            error_log.swallow("sandbox.windows_traverse_ace", e)
+                p_dacl, p_sd, err = _read_dacl(p)
+                if err:
+                    continue
+                try:
+                    hdr = ACL_HEADER.from_address(p_dacl.value)
+                    keep: list[bytes] = []
+                    has_traverse = False
+                    for idx in range(int(hdr.AceCount)):
+                        pa = LPVOID()
+                        if not adv.GetAce(p_dacl, idx, ctypes.byref(pa)) or not pa.value:
+                            raise RuntimeError(f"GetAce failed for {p}[{idx}]")
+                        hb = (ctypes.c_ubyte * 4).from_address(pa.value)
+                        ace_type = int(hb[0])
+                        ace_size = int(hb[2]) | (int(hb[3]) << 8)
+                        if ace_size < 4:
+                            raise RuntimeError(f"invalid ACE size in {p}[{idx}]")
+                        raw = ctypes.string_at(pa.value, ace_size)
+                        if (ace_size >= 8 and ace_type == 0
+                                and (int.from_bytes(raw[4:8], "little") & 0x20)):
+                            if raw[8:] == sid_bytes or raw[8:] in deny_sids:
+                                has_traverse = True
+                        keep.append(raw)
+                    if not has_traverse:
+                        keep.append(_make_ace(sid_bytes, 0x1200A0, flags=0))
+                        _write_dacl(p, keep, protected=False)
+                finally:
+                    if p_sd.value:
+                        k32.LocalFree(p_sd)
+            except Exception as e:
+                # 常见于 C:\Users 等非当前用户可改 DACL 的祖先：跳过，不影响探测判定
+                error_log.swallow("sandbox.windows_traverse_ace", e)
 
     # 2) 受保护路径 / 用户禁止文件夹 / 程序源码：移除全部限制 SID allow ACE。
     #    未命中任何限制 SID 的路径保持原 DACL 不动（不改 .env / 源码的继承设置）；
