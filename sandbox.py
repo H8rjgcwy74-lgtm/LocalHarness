@@ -311,7 +311,12 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
             msg = (raw.decode("utf-8", "replace").strip().replace("\r", " ")
                    .replace("\n", " ")[:100])
             errors.append(f"{strat}: rc={r.returncode}" + (f" {msg}" if msg else ""))
-        return None, "restricted probe failed (" + "; ".join(errors) + ")"
+        try:
+            diag = sandbox_win.current_token_restricted_info()
+        except Exception as e:
+            diag = {"error": f"{type(e).__name__}: {str(e)[:80]}"}
+        return None, ("restricted probe failed (" + "; ".join(errors)
+                      + f"); parent_token={diag}")
     except Exception as e:
         return None, f"restricted probe error: {type(e).__name__}: {str(e)[:160]}"
 

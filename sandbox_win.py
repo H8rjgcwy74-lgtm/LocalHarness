@@ -335,6 +335,8 @@ def _load():
     adv.ConvertStringSidToSidW.restype = BOOL
     adv.ConvertSidToStringSidW.argtypes = [LPVOID, ctypes.POINTER(LPVOID)]
     adv.ConvertSidToStringSidW.restype = BOOL
+    adv.IsTokenRestricted.argtypes = [HANDLE]
+    adv.IsTokenRestricted.restype = BOOL
 
     uenv.CreateAppContainerProfile.argtypes = [
         LPCWSTR, LPCWSTR, LPCWSTR, LPVOID, DWORD, ctypes.POINTER(LPVOID)]
@@ -369,6 +371,42 @@ def _sid_to_string(psid: int) -> str:
         return ctypes.wstring_at(out.value)
     finally:
         libs["k32"].LocalFree(out.value)
+
+
+def current_token_restricted_info() -> dict:
+    """诊断：当前进程令牌本身是否受限，以及其限制 SID 列表。
+
+    如果调用者（如外层 agent 沙箱）已用受限令牌运行，CreateRestrictedToken 会
+    把新的限制列表与父令牌求交集，导致子沙箱拿不到自己的合成 SID。
+    """
+    libs = _load()
+    adv = libs["adv"]
+    k32 = libs["k32"]
+    htok = HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(htok)):
+        return {"error": ctypes.get_last_error()}
+    holders: list = []
+    try:
+        is_r = bool(adv.IsTokenRestricted(htok))
+        sids: list[str] = []
+        try:
+            buf = _token_info_buf(adv, htok, 11, holders)   # TokenRestrictedSids
+        except OSError:
+            buf = None
+        if buf is not None:
+            count = ctypes.cast(buf, ctypes.POINTER(DWORD))[0]
+            ptr_size = ctypes.sizeof(ctypes.c_void_p)
+            arr = ctypes.cast(ctypes.addressof(buf) + ptr_size,
+                              ctypes.POINTER(SID_AND_ATTRIBUTES))
+            for i in range(int(count)):
+                if arr[i].Sid:
+                    try:
+                        sids.append(_sid_to_string(int(arr[i].Sid)))
+                    except Exception as e:
+                        sids.append(f"<{type(e).__name__}>")
+        return {"is_restricted": is_r, "restricted_sids": sids}
+    finally:
+        k32.CloseHandle(htok)
 
 
 def ensure_profile(name: str) -> str:
