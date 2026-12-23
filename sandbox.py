@@ -615,7 +615,8 @@ def sandbox_env_overrides(st: SandboxStatus) -> dict[str, str]:
 def windows_launch_plan(argv: list[str], ws: Path,
                         env_path: str | Path | None = None,
                         extra_entries: list[dict] | None = None,
-                        include_runtime: bool = True) -> dict:
+                        include_runtime: bool = True,
+                        extra_read_paths: list[str | Path] | None = None) -> dict:
     """生成 Windows 沙箱启动计划（纯函数，不触碰系统；供测试与 materialize_launch 使用）。
 
     授权口径：
@@ -638,15 +639,18 @@ def windows_launch_plan(argv: list[str], ws: Path,
     paths = protected_paths(ws_r, env_path)
 
     grants: list[dict] = []
-    seen_grant: set[tuple[str, str]] = set()
+    seen_grant: set[tuple[str, str, str]] = set()
 
-    def add_grant(p: Path, rights: str, why: str) -> None:
+    def add_grant(p: Path, rights: str, why: str, kind: str = "") -> None:
         rp = _real(p)
-        k = (str(rp), rights)
+        k = (str(rp), rights, kind)
         if k in seen_grant:
             return
         seen_grant.add(k)
-        grants.append({"path": str(rp), "rights": rights, "why": why})
+        ent = {"path": str(rp), "rights": rights, "why": why}
+        if kind:
+            ent["kind"] = kind
+        grants.append(ent)
 
     add_grant(workspace, "M", "workspace")
     add_grant(temp, "M", "temp")
@@ -666,6 +670,22 @@ def windows_launch_plan(argv: list[str], ws: Path,
     if include_runtime:
         for r in _runtime_roots():
             add_grant(r, "RX", "runtime")
+
+    # 扩展自动只读路径（DSH 插件目录 / dsh_host / Node / MCP 脚本与命令目录）：
+    # 目录按 RX 授权，文件只授权文件本身；受保护路径永不放行。
+    protected_ext = [_real(p) for p in list(paths["read_deny"]) + list(paths["write_deny"])]
+    for raw in extra_read_paths or []:
+        raw_s = str(raw or "").strip()
+        if not raw_s:
+            continue
+        p = _real(raw_s)
+        if not p.exists():
+            continue
+        if any(p == dp or _under(p, dp) for dp in protected_ext):
+            continue
+        if any(p == Path(g["path"]) or _under(p, Path(g["path"])) for g in grants):
+            continue
+        add_grant(p, "RX", "ext_read", kind="" if p.is_dir() else "file")
 
     grant_roots = [Path(g["path"]) for g in grants]
     denies: list[dict] = []
@@ -857,23 +877,28 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         except OSError:
             ctime = 0
         deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
-    key = (sid, tuple((g["path"], g["rights"]) for g in plan["grants"]),
+    key = (sid, tuple((g["path"], g["rights"], g.get("kind", "")) for g in plan["grants"]),
            tuple(deny_sig))
     if key in _WIN_ACL_CACHE:
         return
     for g in plan["grants"]:
-        if g["why"] != "runtime":
+        if g["why"] != "runtime" and g.get("kind") != "file":
             try:
                 Path(g["path"]).mkdir(parents=True, exist_ok=True)
             except OSError as e:
                 raise RuntimeError(f"sandbox mkdir failed for {g['path']}: {e}") from e
     for g in plan["grants"]:
         p = g["path"]
-        if not os.path.exists(p):
-            if g["why"] == "runtime":
-                continue
-            raise RuntimeError(f"sandbox path missing: {p}")
-        spec = f"*{sid}:(OI)(CI){g['rights']}"
+        if g.get("kind") == "file":
+            if not os.path.isfile(p):
+                raise RuntimeError(f"sandbox file missing: {p}")
+            spec = f"*{sid}:{g['rights']}"
+        else:
+            if not os.path.exists(p):
+                if g["why"] == "runtime":
+                    continue
+                raise RuntimeError(f"sandbox path missing: {p}")
+            spec = f"*{sid}:(OI)(CI){g['rights']}"
         # 只给根目录加可继承 ACE（不加 /T）：Windows 会把可继承 ACE 传播到
         # 已有子项（同时避免遍历大目录慢）。子项只拿到“继承”allow ACE，
         # 后面的显式 deny 才不会被 icacls 误当成显式 grant 直接改写成 (N)。
@@ -1071,7 +1096,7 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         except OSError:
             ctime = 0
         deny_sig.append((d["path"], bool(d.get("recursive", True)), ctime))
-    grant_sig = tuple((g["path"], g["rights"]) for g in plan["grants"])
+    grant_sig = tuple((g["path"], g["rights"], g.get("kind", "")) for g in plan["grants"])
     grant_roots_r = [_real(g["path"]) for g in plan["grants"]]
     key = ("rstr-acl", sid, user_sid_bytes, logon_sid_bytes, grant_sig,
            tuple(deny_sig))
@@ -1121,15 +1146,20 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         if rc != 0:
             raise RuntimeError(f"SetNamedSecurityInfoW failed for {path}: winerror {rc}")
 
-    # 1) 授权目录：合成 SID allow ACE + 可写目录的用户写 ACE
+    # 1) 授权目录/文件：合成 SID allow ACE + 可写目录的用户写 ACE
     for g in plan["grants"]:
         p = g["path"]
-        try:
-            Path(p).mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
-        if not os.path.isdir(p):
-            raise RuntimeError(f"sandbox grant path is not a directory: {p}")
+        file_grant = g.get("kind") == "file"
+        if file_grant:
+            if not os.path.isfile(p):
+                raise RuntimeError(f"sandbox grant file missing: {p}")
+        else:
+            try:
+                Path(p).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise RuntimeError(f"sandbox mkdir failed for {p}: {e}") from e
+            if not os.path.isdir(p):
+                raise RuntimeError(f"sandbox grant path is not a directory: {p}")
         p_dacl, p_sd, err = _read_dacl(p)
         if err:
             raise RuntimeError(err)
@@ -1160,9 +1190,10 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                         if (amask & 0x1301BF) == 0x1301BF:
                             user_has_write = True
                 keep.append(raw)
-            keep.append(_make_ace(sid_bytes, mask))
+            ace_flags = 0 if file_grant else 3
+            keep.append(_make_ace(sid_bytes, mask, flags=ace_flags))
             if logon_sid_bytes:
-                keep.append(_make_ace(logon_sid_bytes, mask))
+                keep.append(_make_ace(logon_sid_bytes, mask, flags=ace_flags))
             if g.get("rights") == "M" and not user_has_write:
                 keep.append(_make_ace(user_sid_bytes, mask))
             _write_dacl(p, keep, protected=False)
@@ -1266,7 +1297,8 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
         _WIN_ACL_CACHE.add(key)
 
 def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
-                       env_path: str | Path | None = None):
+                       env_path: str | Path | None = None,
+                       extra_read_paths: list[str | Path] | None = None):
     """返回 (实际要执行的 argv, 清理函数|None)。
 
     POSIX（seatbelt/bwrap）与沙箱关闭时原样返回：argv 已在 wrap_argv 包装好。
@@ -1278,7 +1310,8 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
         return list(argv), None
     # 运行时只读授权对 AppContainer 与受限令牌都必需：解释器/venv 需要读取
     # 自己的运行时目录（pyvenv.cfg、stdlib、DLL）；写权限仍只给 workspace/temp。
-    plan = windows_launch_plan(argv, ws, env_path)
+    plan = windows_launch_plan(argv, ws, env_path,
+                               extra_read_paths=extra_read_paths)
     if plan.get("extra_errors"):
         raise RuntimeError("Windows sandbox extra folders: "
                            + "; ".join(plan["extra_errors"]))
@@ -1363,12 +1396,29 @@ def extension_sandbox(ws: Path, env_path: str | Path | None = None,
     mode = str(mode or "follow").strip().lower()
     if mode not in EXT_FS_MODES:
         mode = "follow"
-    if sys.platform.startswith("win"):
-        return SandboxStatus(mode, "off", "none",
-                             "not implemented on Windows for MCP/DSH yet")
     if mode == "off":
         return SandboxStatus("off", "off", "none",
                              "MCP/DSH read-write restriction disabled by user")
+    if sys.platform.startswith("win"):
+        # Windows 上没有 Unix 的“只拒绝敏感子路径”模式：strict / narrow 均使用
+        # AppContainer / 受限令牌的允许列表（工作区 + 专用临时目录 + 额外授权文件夹 +
+        # 运行时，扩展自身需要的只读路径自动加入），与主 agent Windows 沙箱一致。
+        if mode == "follow":
+            main = status(ws, _ext_exec_values(values))
+            if main.effective in ("appcontainer", "restricted"):
+                return SandboxStatus(
+                    "follow", main.effective, main.provider,
+                    f"follow main agent ({main.effective}: {main.detail})",
+                    win_strategy=main.win_strategy)
+            if main.effective == "off" and main.requested == "off":
+                return SandboxStatus("follow", "off", "none",
+                                     "follow main agent (main exec sandbox is off)")
+            return SandboxStatus("follow", "off", "none",
+                                 f"follow main agent unavailable: {main.detail}")
+        st = _windows_status(ws, mode)
+        if st.effective in ("appcontainer", "restricted"):
+            return st
+        return SandboxStatus(mode, "off", "none", st.detail)
     if mode == "follow":
         main = status(ws, _ext_exec_values(values))
         if main.effective in ("strict", "narrow") and main.provider in ("seatbelt", "bwrap"):
@@ -1411,8 +1461,25 @@ def wrap_extension_argv(argv: list[str], ws: Path, env_path: str | Path | None =
                         ) -> tuple[list[str], SandboxStatus]:
     """按 MCP/DSH 读写模式包装进程 argv；返回 (argv, 状态)。"""
     raw = [str(a) for a in argv]
-    st = extension_sandbox(ws, env_path, values, mode)
-    if st.effective == "off" or st.provider not in ("seatbelt", "bwrap"):
+    mode_n = str(mode or "follow").strip().lower()
+    if mode_n not in EXT_FS_MODES:
+        mode_n = "follow"
+    st = extension_sandbox(ws, env_path, values, mode_n)
+    if sys.platform.startswith("win") and st.effective == "off":
+        # Windows：显式 strict/narrow，或主沙箱未关闭时的 follow，若 Windows 沙箱
+        # 不可用则 fail-closed；用户必须显式选择 off 才能以无隔离方式启动。
+        required = mode_n != "off"
+        if mode_n == "follow":
+            main_req = _ext_raw(values, "HARNESS_EXEC_SANDBOX", "strict").strip().lower()
+            required = main_req != "off"
+        if required:
+            raise SandboxConfigError(
+                f"Windows sandbox unavailable for MCP/DSH: {st.detail}; "
+                f"set the extension scope to off explicitly to run without isolation")
+    if st.effective == "off" or st.provider not in (
+            "seatbelt", "bwrap", "appcontainer", "restricted"):
+        return raw, st
+    if st.provider in ("appcontainer", "restricted"):
         return raw, st
     return wrap_argv(raw, ws, st, env_path,
                      extra_read_paths=extra_read_paths), st

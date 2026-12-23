@@ -172,6 +172,7 @@ class _HostProcess:
         self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._sandbox: Any = None
+        self._launch_cleanup: Callable[[], None] | None = None
         self.fs_mode = ""
         self.fs_isolation = ""
         self.sandbox_provider = ""
@@ -200,6 +201,10 @@ class _HostProcess:
             raise DSHPluginError(f"dsh host script not found: {self.script}")
         raw_argv = [self.node, str(self.script)]
         cmd_argv = raw_argv
+        launch_cleanup = None
+        extra_read = [str(self.script.parent), str(self.node)] + [
+            str(p) for p in self.extra_read_paths
+        ]
         try:
             import sandbox
             mode = self.fs_mode_override
@@ -207,14 +212,25 @@ class _HostProcess:
                 mode = sandbox.extension_fs_mode("HARNESS_DSH_FS_MODE")
             cmd_argv, sbx = sandbox.wrap_extension_argv(
                 raw_argv, self.sandbox_ws, mode=mode,
-                extra_read_paths=[str(self.script.parent), str(self.node)]
-                + [str(p) for p in self.extra_read_paths])
+                extra_read_paths=extra_read)
+            if sbx.provider in ("appcontainer", "restricted"):
+                # Windows AppContainer/受限令牌需要 Node 安装目录（如 DLL/依赖）可读；
+                # Unix strict 保持只读放行 node 文件本身，不扩大为整个父目录。
+                win_extra_read = extra_read + [str(Path(self.node).parent)]
+                cmd_argv, launch_cleanup = sandbox.materialize_launch(
+                    cmd_argv, self.sandbox_ws, sbx, extra_read_paths=win_extra_read)
             self._sandbox = sbx
+            self._launch_cleanup = launch_cleanup
             self.fs_mode = sbx.requested
             self.fs_isolation = sbx.effective
             self.sandbox_provider = sbx.provider
             self.sandbox_detail = sbx.detail
         except Exception as e:
+            if launch_cleanup is not None:
+                try:
+                    launch_cleanup()
+                except Exception as e2:
+                    error_log.swallow("dsh_plugin_manager._HostProcess.start.cleanup", e2)
             raise DSHPluginError(
                 f"DSH path sandbox setup failed: {type(e).__name__}: {str(e)[:200]}. "
                 f"Adjust the DSH read/write mode in Security → Plugins to retry.") from e
@@ -227,8 +243,10 @@ class _HostProcess:
                 **popen_kwargs(),
             )
         except FileNotFoundError as e:
+            self._run_launch_cleanup()
             raise DSHPluginError(f"Node.js not found: {self.node}") from e
         except Exception as e:
+            self._run_launch_cleanup()
             raise DSHPluginError(f"failed to start DSH plugin host: {e}") from e
         sbx_note = (f" mode={self.fs_mode} sandbox={self.fs_isolation}/{self.sandbox_provider}"
                     if self.fs_isolation and self.fs_isolation != "off" else
@@ -341,9 +359,19 @@ class _HostProcess:
                 return False
             return True
 
+    def _run_launch_cleanup(self):
+        cb = self._launch_cleanup
+        self._launch_cleanup = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:
+                error_log.swallow("dsh_plugin_manager._HostProcess.launch_cleanup", e)
+
     def stop(self, timeout: float = 3.0):
         proc = self._proc
         if proc is None:
+            self._run_launch_cleanup()
             return
         try:
             if proc.poll() is None:
@@ -368,6 +396,7 @@ class _HostProcess:
                     error_log.swallow("dsh_plugin_manager._HostProcess.stop.close", e)
             self._fail_pending("DSH plugin host stopped")
             self._proc = None
+            self._run_launch_cleanup()
 
 
 class DSHPluginManager:

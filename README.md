@@ -155,9 +155,9 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 - 侧栏选择或新建会话后开始输入；Enter 发送，Shift+Enter 换行。生成中可点「停止」立即中断。
 - 输入框上方可上传/拖入文件；勾选「直接生成媒体」会跳过语言模型，把内容作为后台任务提交给已配置的媒体后端。
 - 一次粘贴超过 200 字时，会自动保存为当前会话 `uploads/paste_*.txt`，输入框只保留文件链接。
-- 五个页签：对话 / 任务 / 技能 / 设置 / 安全（安全内含「日志」与「监控」子页）。
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
+- 对话区 Markdown 支持数学公式：行内 `$...$` / `\(...\)`，独立块 `$$...$$` / `\[...\]`；使用 matplotlib mathtext 离线渲染为图片，右键公式图片可复制 LaTeX 原文，解析/渲染失败自动回退为原始 LaTeX。
 - 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」。
 
 ## 4. 设置
@@ -449,7 +449,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 **依赖**：零新增依赖——客户端是自带的极简 stdio 实现（`mcp_client.py` / `mcp_manager.py`），不引入官方 `mcp` SDK（它会拖进 starlette / uvicorn / pyjwt 等一串服务端依赖，且进程 pid 藏在 anyio task group 里不好强杀）。server 自己需要它的运行时：`npx` 要 Node、`uvx` 要 uv，找不到可执行文件时给出明确报错。打包成 app 从 Finder 启动时 PATH 很短，程序会自动补一次登录 shell 的 PATH + 常见 bin 目录。
 
-**读写范围与用户选择**：MCP 与 DSH 各自有 `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE`，可选 `follow | strict | narrow | off`，**默认 `follow`**：跟随主 agent 的执行沙箱（`HARNESS_EXEC_SANDBOX` 的实际生效模式）。`narrow` 在 macOS（seatbelt）/ Linux（bubblewrap）上只拒绝 `.env`、审计/会话/日志、`mcp.json`/`plugins.json`、程序源码写入等应用敏感路径，普通用户文件、家目录、缓存与工作区仍可读写；`strict` 仅允许工作区、专用临时目录、额外授权文件夹与运行时（DSH 插件目录、`dsh_host` 等应用脚本目录会自动只读放行；MCP 本地脚本文件会自动只读放行，外部项目、依赖目录或缓存请加入「安全 → 权限 → 沙箱额外授权文件夹」）；`off` 完全放开。环境清洗默认剔除密钥类变量，显式变量走 `env` / `env_allow` / `HARNESS_EXT_ENV_ALLOW`。单个 MCP server 可在 `mcp.json` 里用 `"fs_mode": "follow|strict|narrow|off"` 覆盖全局模式。修改在「安全 → 插件」保存，对之后启动/重启的 server/sidecar 生效。Windows 暂未接入扩展路径模式（环境清洗、逐次确认与审计仍生效）。
+**读写范围与用户选择**：MCP 与 DSH 各自有 `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE`，可选 `follow | strict | narrow | off`，**默认 `follow`**：跟随主 agent 的执行沙箱（`HARNESS_EXEC_SANDBOX` 的实际生效模式）。`narrow` 在 macOS（seatbelt）/ Linux（bubblewrap）上只拒绝 `.env`、审计/会话/日志、`mcp.json`/`plugins.json`、程序源码写入等应用敏感路径，普通用户文件、家目录、缓存与工作区仍可读写；`strict` 仅允许工作区、专用临时目录、额外授权文件夹与运行时（DSH 插件目录、`dsh_host` 等应用脚本目录会自动只读放行；MCP 本地脚本文件会自动只读放行，外部项目、依赖目录或缓存请加入「安全 → 权限 → 沙箱额外授权文件夹」）；`off` 完全放开。环境清洗默认剔除密钥类变量，显式变量走 `env` / `env_allow` / `HARNESS_EXT_ENV_ALLOW`。单个 MCP server 可在 `mcp.json` 里用 `"fs_mode": "follow|strict|narrow|off"` 覆盖全局模式。修改在「安全 → 插件」保存，对之后启动/重启的 server/sidecar 生效。Windows 上 `narrow` 与 `strict` 均使用 AppContainer/受限令牌允许列表（工作区、专用临时目录、额外授权文件夹与运行时）；沙箱不可用时按 fail-closed 拒绝启动，需显式选择 `off`。
 
 **局限**：MCP server 仍是以你的账户权限运行的外部进程。窄口径路径保护不是完整沙箱（不拦网络、不拦普通家目录文件）；本项目保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到，并默认加上敏感路径拒绝与环境清洗。
 
@@ -489,7 +489,7 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 
 **超时与取消**：单次插件调用默认 120 秒超时；`execute(args, options)` 会收到真实的 `AbortSignal`（`options.signal` / `options.callId`）。超时返回 `[DSH_PLUGIN_TIMEOUT]`，用户点「停止」或调用方取消时向 sidecar 发 `cancel` 并返回 `[DSH_PLUGIN_CANCELLED]`；即使插件不理会 `signal`，sidecar 的调用包装也会按时返回，不会卡住对话回合。若插件同步阻塞事件循环导致 sidecar 无法响应（超时后探活失败），会自动回收并重启 sidecar（内存态 `storage` 会丢失）。
 
-**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护（普通用户文件可读写，只屏蔽 `.env`、审计/会话/日志、配置与程序源码写入等应用敏感路径）+ 环境清洗，且 `ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 会自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 暂未接入扩展路径模式。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
+**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护（普通用户文件可读写，只屏蔽 `.env`、审计/会话/日志、配置与程序源码写入等应用敏感路径）+ 环境清洗，且 `ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 会自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 上同样使用 AppContainer/受限令牌允许列表（`strict` 与 `narrow` 等效）；沙箱不可用时拒绝启动，需显式选择 `off`。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
 ## 疑似被投毒警告（默认开启）
 

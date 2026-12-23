@@ -150,6 +150,7 @@ class MCPServer:
         self.env_allow = [str(x) for x in (env_allow or [])]
         self.fs_mode_override = str(fs_mode).strip().lower() if fs_mode else ""
         self._sandbox: Any = None
+        self._launch_cleanup: Callable[[], None] | None = None
 
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -216,14 +217,15 @@ class MCPServer:
         raw_argv = [self.command] + self.args
         cmd_argv = raw_argv
         sbx: Any = None
+        launch_cleanup = None
         child_env = augmented_env(self.env, allow=self.env_allow)
         if self.ws is not None:
+            extra_read: list[Path] = []
             try:
                 import sandbox
                 mode = self.fs_mode_override
                 if mode not in sandbox.EXT_FS_MODES:
                     mode = sandbox.extension_fs_mode("HARNESS_MCP_FS_MODE")
-                extra_read: list[Path] = []
                 cmd_path = Path(self.command).expanduser()
                 resolved = str(cmd_path) if cmd_path.is_absolute() else ""
                 if not resolved:
@@ -261,13 +263,23 @@ class MCPServer:
                         extra_read.append(arp)
                 cmd_argv, sbx = sandbox.wrap_extension_argv(
                     raw_argv, self.ws, mode=mode, extra_read_paths=extra_read)
+                if sbx.provider in ("appcontainer", "restricted"):
+                    cmd_argv, launch_cleanup = sandbox.materialize_launch(
+                        cmd_argv, self.ws, sbx, extra_read_paths=extra_read)
             except Exception as e:
+                if launch_cleanup is not None:
+                    try:
+                        launch_cleanup()
+                    except Exception as e2:
+                        error_log.swallow("mcp_client.MCPServer.start.cleanup", e2)
+                    launch_cleanup = None
                 msg = (f"MCP 路径保护初始化失败：{type(e).__name__}: {str(e)[:200]}。"
                        f"可在「安全 → 插件」调整 MCP 读写范围后重试。")
                 self._set_error(msg)
                 raise MCPError(msg) from e
         with self._lock:
             self._sandbox = sbx
+            self._launch_cleanup = launch_cleanup
         sbx_note = (f" [sandbox={sbx.effective}/{sbx.provider}]"
                     if sbx is not None and sbx.effective != "off" else "")
         self._log(f"starting: {self.command} {' '.join(self.args)}{sbx_note}")
@@ -279,10 +291,12 @@ class MCPServer:
                 cwd=self.cwd or None, env=child_env,
                 **popen_kwargs())   # 独立进程组/会话 → 可精确杀整棵树
         except FileNotFoundError as e:
+            self._run_launch_cleanup()
             self._set_error(f"找不到可执行文件 {self.command!r}（{e}）。"
                             f"npx 需要 Node、uvx 需要 uv；请确认已安装且路径正确。")
             raise MCPError(self._last_error) from e
         except Exception as e:
+            self._run_launch_cleanup()
             self._set_error(f"启动失败：{type(e).__name__}: {str(e)[:200]}")
             raise MCPError(self._last_error) from e
 
@@ -324,6 +338,16 @@ class MCPServer:
             self.kill(reason="startup-failed", by_user=False, final_state=_STATE_ERROR)
             raise MCPError(msg) from e
 
+    def _run_launch_cleanup(self):
+        with self._lock:
+            cb = self._launch_cleanup
+            self._launch_cleanup = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception as e:
+                error_log.swallow("mcp_client.MCPServer.launch_cleanup", e)
+
     def kill(self, reason: str = "user", by_user: bool = True,
              final_state: str | None = None):
         """SIGKILL 整个进程组（等价 pkill -9 <pgid>，不靠名字匹配、不误伤）。"""
@@ -337,6 +361,7 @@ class MCPServer:
                         stream.close()
                 except Exception as e:
                     error_log.swallow("mcp_client.MCPServer.kill", e)
+        self._run_launch_cleanup()
         self._fail_pending(MCPServerKilled(f"server '{self.name}' was killed ({reason})"))
         with self._lock:
             self._proc = None

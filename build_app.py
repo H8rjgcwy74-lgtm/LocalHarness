@@ -61,11 +61,12 @@ HIDDEN_IMPORTS = [
     "pdfminer", "pdfplumber", "pypdfium2", "mammoth", "markdownify",
     "docx", "pptx", "openpyxl", "reportlab",
     "PIL", "numpy", "imageio_ffmpeg", "lxml",
+    "matplotlib", "matplotlib.mathtext", "matplotlib.backends.backend_agg",
     "minicpm_compat", "skills_catalog", "audit_log", "audit_integrity", "session_store",
     "config_store", "file_bridge", "vision_bridge", "frame_sampler",
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
     "session_portability",
-    "md_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
+    "md_render", "math_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
     "backends", "backend_guide", "single_instance", "dsh_plugin_manager",
     "poison_guard", "app_meta", "app_cleanup", "updater",
@@ -81,6 +82,13 @@ def check_env():
     py = ROOT / ".venv" / "bin" / "python"
     if not py.exists():
         print("❌ 缺少 .venv。请先运行 bootstrap.py 安装依赖。")
+        raise SystemExit(1)
+    try:
+        in_venv = Path(sys.prefix).resolve() == (ROOT / ".venv").resolve()
+    except OSError:
+        in_venv = False
+    if not in_venv:
+        print(f"❌ 请用项目 .venv 的 Python 运行 build_app.py（当前解释器: {sys.executable}）")
         raise SystemExit(1)
     if sys.platform != "darwin":
         print("⚠️ 本脚本生成 macOS .app，当前不是 macOS。")
@@ -126,7 +134,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={{}},
     runtime_hooks=[],
-    excludes=['matplotlib', 'torch', 'tensorflow'],
+    excludes=['torch', 'tensorflow'],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
@@ -335,8 +343,9 @@ def main():
     env = dict(os.environ)
     env["PYINSTALLER_CONFIG_DIR"] = str(cache)
 
-    pyinstaller = ROOT / ".venv" / "bin" / "pyinstaller"
-    cmd = [str(pyinstaller), "--noconfirm",
+    # 用当前解释器运行 PyInstaller，确保分析依赖的 Python 环境与 build_app.py 一致
+    # （不受 .venv/bin/pyinstaller 脚本 shebang 指向其他路径的影响）。
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm",
            "--distpath", str(out_dir), "--workpath", str(work_dir), str(SPEC)]
     print("运行:", " ".join(cmd))
     ret = subprocess.call(cmd, cwd=str(ROOT), env=env)

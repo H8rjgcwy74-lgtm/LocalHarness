@@ -91,9 +91,9 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 - 侧栏选择或新建会话后开始输入；Enter 发送，Shift+Enter 换行。生成中可点「停止」立即中断。
 - 输入框上方可上传/拖入文件；勾选「直接生成媒体」会跳过语言模型，把内容作为后台任务提交给已配置的媒体后端。
 - 一次粘贴超过 200 字时，会自动保存为当前会话 `uploads/paste_*.txt`，输入框只保留文件链接。
-- 五个页签：对话 / 任务 / 技能 / 设置 / 安全（安全内含「日志」与「监控」子页）。
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
+- 对话区 Markdown 支持数学公式（`$...$` / `\(...\)` 行内，`$$...$$` / `\[...\]` 块级），matplotlib mathtext 离线渲染图片；右键公式可复制 LaTeX，失败自动回退原始文本。
 - 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」。
 
 ## 4. 设置
@@ -377,7 +377,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 **依赖**：零新增依赖——客户端是自带的极简 stdio 实现（`mcp_client.py` / `mcp_manager.py`），不引入官方 `mcp` SDK（它会拖进 starlette / uvicorn / pyjwt 等一串服务端依赖，且进程 pid 藏在 anyio task group 里不好强杀）。server 自己需要它的运行时：`npx` 要 Node、`uvx` 要 uv，找不到可执行文件时给出明确报错。打包成 app 从 Finder 启动时 PATH 很短，程序会自动补一次登录 shell 的 PATH + 常见 bin 目录。
 
-**读写范围与用户选择**：MCP / DSH 分别由 `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` 控制，可选 `follow | strict | narrow | off`，**默认 `follow`**：跟随主 agent 执行沙箱。`narrow` 普通用户文件、家目录与工作区仍可读写，只屏蔽 `.env`、审计/会话/日志、`mcp.json`/`plugins.json`、程序源码写入等敏感路径；`strict` 仅允许工作区、临时目录与额外授权文件夹（自动只读放行 DSH 插件目录、应用脚本目录和 MCP 本地脚本文件；外部依赖/缓存需加入额外授权文件夹），`off` 全放开。环境清洗默认剔除密钥类变量。单个 MCP server 可在 `mcp.json` 用 `fs_mode` 覆盖。Windows 暂未接入扩展路径模式。
+**读写范围与用户选择**：MCP / DSH 分别由 `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` 控制，可选 `follow | strict | narrow | off`，**默认 `follow`**：跟随主 agent 执行沙箱。`narrow` 普通用户文件、家目录与工作区仍可读写，只屏蔽 `.env`、审计/会话/日志、`mcp.json`/`plugins.json`、程序源码写入等敏感路径；`strict` 仅允许工作区、临时目录与额外授权文件夹（自动只读放行 DSH 插件目录、应用脚本目录和 MCP 本地脚本文件；外部依赖/缓存需加入额外授权文件夹），`off` 全放开。环境清洗默认剔除密钥类变量。单个 MCP server 可在 `mcp.json` 用 `fs_mode` 覆盖。Windows 上 `strict` 与 `narrow` 均使用 AppContainer/受限令牌允许列表；沙箱不可用时拒绝启动，需显式选择 `off`。
 
 **局限**：MCP server 仍是以你的账户权限运行的外部进程；窄口径路径保护不是完整沙箱（不拦网络与普通家目录文件）。本项目保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到，并默认加敏感路径拒绝与环境清洗。
 
@@ -415,7 +415,7 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 4. 工具对模型暴露名为 `dsh_<plugin>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
 5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error`（入参与结果只记长度 + SHA256）
 
-**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护 + 环境清洗，`ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 暂未接入扩展路径模式。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
+**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护 + 环境清洗，`ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 上 `strict` 与 `narrow` 均使用 AppContainer/受限令牌允许列表；沙箱不可用时拒绝启动，需显式选择 `off`。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
 ## 配置参考（媒体 / 语音 / 权限 / 任务）
 

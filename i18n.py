@@ -120,10 +120,10 @@ TEXT: dict[str, dict[str, str]] = {
     "perm.ext_fs_mode_hint": {"zh": "默认 follow：跟随主 agent 的执行沙箱（HARNESS_EXEC_SANDBOX）。可改为 narrow（普通用户文件与工作区仍可读写，只拦截 .env、审计/会话/日志、MCP/DSH 配置和程序源码写入等敏感路径）、"
                                       "strict（仅工作区、专用临时目录与额外授权文件夹；需要访问外部项目或缓存的 MCP/DSH 可在权限页添加额外授权文件夹）或 off（完全放开）。"
                                       "修改对之后启动或重启的 MCP server / DSH sidecar 生效；单独 server 可在 mcp.json 用 fs_mode 覆盖。"
-                                      "Windows 暂未接入扩展路径模式。",
+                                      "Windows 上 strict/narrow 均使用 AppContainer/受限令牌允许列表（工作区、专用临时目录、额外授权文件夹与运行时）；沙箱不可用时拒绝启动，需显式选择 off。",
                                     "en": "Default follow: follow the main agent's exec sandbox (HARNESS_EXEC_SANDBOX). You can switch to narrow (ordinary user files and the workspace remain accessible; only app-sensitive paths such as .env, audit/sessions/logs, "
                                       "MCP/DSH configs and program source writes are denied), strict (workspace, dedicated temp folder and extra allowed folders only; add extra folders on the Permissions page when an MCP/DSH tool needs external projects or caches) "
-                                      "or off (unrestricted). Changes apply to MCP servers / DSH sidecars started or restarted afterward; a single MCP server can override with fs_mode in mcp.json. Extension path modes are not wired up on Windows yet."},
+                                      "or off (unrestricted). Changes apply to MCP servers / DSH sidecars started or restarted afterward; a single MCP server can override with fs_mode in mcp.json. On Windows both strict and narrow use the AppContainer / restricted-token allowlist (workspace, dedicated temp, extra allowed folders and runtime); if the sandbox is unavailable launch fails closed unless off is selected explicitly."},
     "mcp.path_hint": {"zh": "server 定义在 {p}（agent 写不到这里）。",
                       "en": "Servers are defined in {p} (the agent cannot write there)."},
     "mcp.none": {"zh": "mcp.json 里还没有 server。先按 README 的格式加一个，再点「刷新」。",
@@ -1120,6 +1120,7 @@ TEXT: dict[str, dict[str, str]] = {
     "toast.no_files": {"zh": "没有可上传的文件", "en": "No files to upload"},
     "toast.upload_fail": {"zh": "上传失败：{e}", "en": "Upload failed: {e}"},
     "toast.saved": {"zh": "已另存", "en": "Saved"},
+    "toast.math_copied": {"zh": "已复制公式 LaTeX", "en": "Formula LaTeX copied"},
     "toast.save_fail": {"zh": "另存失败：{e}", "en": "Save failed: {e}"},
     "toast.no_artifacts": {"zh": "workspace/ 里还没有产物文件",
                            "en": "No artifact files in workspace/ yet"},

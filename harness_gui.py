@@ -707,6 +707,12 @@ class HarnessGUI:
         self.ws = ws
         self.env_path = env_path
         self.q: queue.Queue = queue.Queue()
+        self._math_jobs: queue.Queue = queue.Queue()
+        self._math_results: queue.Queue = queue.Queue()
+        self._math_worker_thread: threading.Thread | None = None
+        self._math_poll_job = None
+        self._math_pending_keys: set = set()
+        self._math_waiters: dict = {}
         self.busy = False
         self._wake_pending = False
         self._wake_alarm_pending = False
@@ -809,6 +815,7 @@ class HarnessGUI:
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
         root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+        self._ensure_math_worker()    # 后台预热 matplotlib 字体缓存，不阻塞主线程
         # 闹钟调度：GUI/唤醒回调都就绪后再启动，重启后到期的闹钟此时补触发
         root.after(250, self._start_alarms)
         root.after(700, self._maybe_show_update_notice)
@@ -1458,9 +1465,12 @@ class HarnessGUI:
             return
         # 清空 GUI 内存图片缓存（下一次渲染会按需重建）
         n_mem = (len(getattr(self, "_thumb_cache", {})) +
-                 len(getattr(self, "_chip_img_cache", {})))
+                 len(getattr(self, "_chip_img_cache", {})) +
+                 len(getattr(self, "_math_cache", {})))
         self._thumb_cache.clear()
         self._chip_img_cache.clear()
+        self._math_cache.clear()
+        self._math_img_refs = {}
         self._chip_img_refs = []
         # 重建当前对话（缩略图/胶囊图会重新生成），并刷新任务列表
         try:
@@ -2888,6 +2898,10 @@ class HarnessGUI:
         self._chip_img_refs: list = []   # 保活内联胶囊 PhotoImage（防 GC）
         self._chip_img_cache: dict = {}  # 胶囊 PNG 缓存
         self._thumb_cache: dict = {}     # 图片缩略图缓存（PhotoImage 防 GC）
+        self._math_cache: dict = {}      # 公式 PhotoImage 缓存
+        self._math_img_refs: dict = {}   # id(photo) -> PhotoImage（保活，带上限）
+        self._math_seq = 0
+        self._math_waiters = {}
         self.chat.configure(state="disabled")
 
         inp = tk.Frame(tab, bg=CARD)
@@ -6276,8 +6290,11 @@ class HarnessGUI:
         self.chat_wrap.place(relx=0, rely=0, relwidth=1, relheight=1)
 
     def _clear_chat_chips(self):
-        """清空对话区内联胶囊图片引用（重建消息前调用；缓存保留复用）。"""
+        """清空对话区内联图片引用（重建消息前调用；缓存保留复用）。"""
         self._chip_img_refs = []
+        self._math_img_refs = {}
+        self._math_waiters = {}
+        self._math_seq = 0
 
     def _show_welcome_home(self):
         """启动时没有打开会话：只显示欢迎页，不渲染任何历史。"""
@@ -6291,6 +6308,8 @@ class HarnessGUI:
         self._chat_tables = []
         self._tool_blocks = {}
         self._tool_group = None
+        self._math_img_refs = {}
+        self._math_waiters = {}
         self.chat.configure(state="disabled")
         self._nav_reset()
         self.chat_wrap.place_forget()
@@ -6713,9 +6732,14 @@ class HarnessGUI:
         for i, snip in enumerate(code_snips):
             text = text.replace(f"\x00CODE{i}\x00", snip)
         for seg, style in md_render.parse(text):
-            if isinstance(style, tuple) and style and style[0] == "table":
-                self._insert_table(style[1], lazy=lazy_media)
-                continue
+            if isinstance(style, tuple) and style:
+                if style[0] == "table":
+                    self._insert_table(style[1], lazy=lazy_media)
+                    continue
+                if style[0] in ("math_inline", "math_block"):
+                    self._insert_math(str(style[1]), style[0] == "math_block",
+                                      bubble_tag, base_font_tag, bg_tag)
+                    continue
             if not seg:
                 continue
             tags = [bubble_tag, base_font_tag]
@@ -6776,6 +6800,268 @@ class HarnessGUI:
                 if style in mapping:
                     tags.append(mapping[style])
             self.chat.insert("end", seg, tuple(tags))
+
+    _MATH_IMG_REF_CAP = 200
+
+    def _ensure_math_worker(self):
+        """启动后台数学渲染线程（首次会预热 matplotlib 字体缓存）。"""
+        t = getattr(self, "_math_worker_thread", None)
+        if t is not None and t.is_alive():
+            return
+        def _worker():
+            try:
+                import math_render
+                math_render.warmup()
+            except Exception as e:
+                error_log.swallow("harness_gui.math_worker.warmup", e)
+            while True:
+                try:
+                    item = self._math_jobs.get()
+                except Exception:
+                    return
+                if item is None:
+                    return
+                key, params = item
+                try:
+                    import math_render
+                    res = math_render.render(**params)
+                except Exception as e:
+                    try:
+                        import math_render
+                        res = math_render.MathRender(
+                            error=f"{type(e).__name__}: {str(e)[:120]}")
+                    except Exception:
+                        res = None
+                try:
+                    self._math_results.put((key, res))
+                except Exception as e:
+                    error_log.swallow("harness_gui.math_worker.result", e)
+        t = threading.Thread(target=_worker, name="math-render", daemon=True)
+        self._math_worker_thread = t
+        t.start()
+
+    def _schedule_math_poll(self):
+        if getattr(self, "_math_poll_job", None) is not None:
+            return
+        try:
+            self._math_poll_job = self.root.after(80, self._poll_math_results)
+        except Exception as e:
+            error_log.swallow("harness_gui._schedule_math_poll", e)
+
+    def _keep_math_ref(self, photo):
+        refs = getattr(self, "_math_img_refs", None)
+        if not isinstance(refs, dict):
+            refs = self._math_img_refs = {}
+        refs[id(photo)] = photo
+        while len(refs) > self._MATH_IMG_REF_CAP:
+            refs.pop(next(iter(refs)))
+
+    def _insert_math_photo(self, photo, tex: str, display: bool, tags: list[str]):
+        self.chat.image_create(
+            "end", image=photo,
+            align=("center" if display else "baseline"),
+            padx=0, pady=(4 if display else 0))
+        for tg in tags:
+            self.chat.tag_add(tg, "end-2c", "end-1c")
+        self._math_seq = getattr(self, "_math_seq", 0) + 1
+        mtag = f"mathimg_{self._math_seq}"
+        self.chat.tag_add(mtag, "end-2c", "end-1c")
+        self.chat.tag_bind(mtag, "<Button-3>",
+                           lambda e, raw=tex: self._copy_math_tex(raw))
+        self._keep_math_ref(photo)
+
+    def _insert_math_fallback(self, tex: str, display: bool, tags: list[str]):
+        raw = f"$${tex}$$" if display else f"${tex}$"
+        fb_tags = list(tags)
+        fb_tags.append("md_codeblock" if display else "md_code")
+        self.chat.insert("end", raw, tuple(fb_tags))
+
+    def _math_key_params(self, tex: str, display: bool):
+        try:
+            dpi = float(self.root.winfo_fpixels("1i") or 96.0)
+        except Exception:
+            dpi = 96.0
+        try:
+            rgb16 = self.root.winfo_rgb(TEXT)
+            rgb = tuple(max(0, min(255, int(c) >> 8)) for c in rgb16)
+        except Exception:
+            rgb = (30, 30, 30)
+        key = (str(tex), bool(display), theme.is_dark(), round(dpi, 1), str(TEXT))
+        params = {
+            "tex": str(tex),
+            "font_size": (14.0 if display else 12.0),
+            "color": rgb,
+            "dpi": dpi,
+            "max_width": (760 if display else 680),
+            "max_height": 420,
+        }
+        return key, params
+
+    def _copy_math_tex(self, tex: str):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(tex))
+            self._toast(t("toast.math_copied"))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._copy_math_tex", e)
+
+    def _replace_math_placeholder(self, tag: str, info: dict, photo):
+        if photo is None:
+            return
+        try:
+            ranges = self.chat.tag_ranges(tag)
+        except Exception:
+            return
+        if not ranges:
+            return
+        prev_state = "disabled"
+        try:
+            prev_state = self.chat.cget("state")
+        except Exception as e:
+            error_log.swallow("harness_gui._replace_math_placeholder.state", e)
+        try:
+            at = ranges[0]
+            end_range = ranges[1] if len(ranges) > 1 else ranges[-1]
+            self.chat.configure(state="normal")
+            self.chat.delete(ranges[0], end_range)
+            display = bool(info.get("display"))
+            tex = str(info.get("tex") or "")
+            tags = list(info.get("tags") or [])
+            self.chat.image_create(
+                at, image=photo,
+                align=("center" if display else "baseline"),
+                padx=0, pady=(4 if display else 0))
+            end_idx = f"{at}+1c"
+            for tg in tags:
+                self.chat.tag_add(tg, at, end_idx)
+            self._math_seq = getattr(self, "_math_seq", 0) + 1
+            mtag = f"mathimg_{self._math_seq}"
+            self.chat.tag_add(mtag, at, end_idx)
+            self.chat.tag_bind(mtag, "<Button-3>",
+                               lambda e, raw=tex: self._copy_math_tex(raw))
+            self._keep_math_ref(photo)
+        except Exception as e:
+            error_log.swallow("harness_gui._replace_math_placeholder", e)
+        finally:
+            try:
+                self.chat.configure(state=prev_state)
+            except Exception as e:
+                error_log.swallow("harness_gui._replace_math_placeholder.state", e)
+
+    def _poll_math_results(self):
+        self._math_poll_job = None
+        try:
+            while True:
+                try:
+                    key, res = self._math_results.get_nowait()
+                except queue.Empty:
+                    break
+                self._math_pending_keys.discard(key)
+                try:
+                    self._handle_math_result(key, res)
+                except Exception as e:
+                    error_log.swallow("harness_gui._poll_math_results.item", e)
+        except Exception as e:
+            error_log.swallow("harness_gui._poll_math_results", e)
+        finally:
+            if getattr(self, "_math_pending_keys", None):
+                self._schedule_math_poll()
+
+    def _handle_math_result(self, key, res):
+        photo = None
+        err = ""
+        if res is None:
+            err = "render failed"
+        elif getattr(res, "error", ""):
+            err = str(getattr(res, "error"))
+        elif getattr(res, "png", b""):
+            try:
+                photo = tk.PhotoImage(data=res.png)
+            except Exception as e:
+                err = str(e)[:120]
+        else:
+            err = "render failed"
+        cache = getattr(self, "_math_cache", None)
+        if cache is None:
+            cache = self._math_cache = {}
+        self._cache_put(cache, key, (photo, err))
+        waiters = getattr(self, "_math_waiters", {}) or {}
+        for tag, info in list(waiters.items()):
+            if info.get("key") != key:
+                continue
+            waiters.pop(tag, None)
+            if photo is not None:
+                self._replace_math_placeholder(tag, info, photo)
+            else:
+                # 渲染失败：保留原文占位，只清掉临时占位 tag
+                try:
+                    self.chat.tag_remove(tag, "1.0", "end")
+                except Exception as e:
+                    error_log.swallow("harness_gui._handle_math_result.tag_remove", e)
+
+    def _insert_math(self, tex: str, display: bool, bubble_tag: str,
+                     base_font_tag: str, bg_tag: str = ""):
+        """把行内/块级公式渲染成内联图片；首次冷启动先显示原文并在后台替换。"""
+        tex = str(tex or "").strip()
+        tags = [bubble_tag, base_font_tag]
+        if bg_tag:
+            tags.append(bg_tag)
+        try:
+            import math_render
+        except Exception as e:
+            error_log.swallow("harness_gui._insert_math.import", e)
+            self._insert_math_fallback(tex, display, tags)
+            return
+        key, params = self._math_key_params(tex, display)
+        cache = getattr(self, "_math_cache", None)
+        if cache is None:
+            cache = self._math_cache = {}
+        if key in cache:
+            photo, _err = cache[key]
+            if photo is not None:
+                self._insert_math_photo(photo, tex, display, tags)
+            else:
+                self._insert_math_fallback(tex, display, tags)
+            return
+        if math_render.is_ready():
+            try:
+                res = math_render.render(**params)
+            except Exception as e:
+                res = math_render.MathRender(
+                    error=f"{type(e).__name__}: {str(e)[:120]}")
+            photo = None
+            err = getattr(res, "error", "") or ""
+            if not err and getattr(res, "png", b""):
+                try:
+                    photo = tk.PhotoImage(data=res.png)
+                except Exception as e:
+                    err = str(e)[:120]
+            self._cache_put(cache, key, (photo, err))
+            if photo is not None:
+                self._insert_math_photo(photo, tex, display, tags)
+            else:
+                self._insert_math_fallback(tex, display, tags)
+            return
+        # 后台预热/渲染尚未完成：先插入原文占位，完成后由 poll 替换成图片
+        self._ensure_math_worker()
+        pending = getattr(self, "_math_pending_keys", None)
+        if pending is None:
+            pending = self._math_pending_keys = set()
+        if key not in pending:
+            pending.add(key)
+            self._math_jobs.put((key, params))
+        raw = f"$${tex}$$" if display else f"${tex}$"
+        fb_tags = list(tags)
+        fb_tags.append("md_codeblock" if display else "md_code")
+        self._math_seq = getattr(self, "_math_seq", 0) + 1
+        tag = f"mathph_{id(self)}_{self._math_seq}"
+        self.chat.insert("end", raw, tuple(fb_tags + [tag]))
+        waiters = getattr(self, "_math_waiters", None)
+        if waiters is None:
+            waiters = self._math_waiters = {}
+        waiters[tag] = {"key": key, "tex": tex, "display": display,
+                        "tags": list(tags)}
+        self._schedule_math_poll()
 
     def _file_chip_image(self, name: str, kind: str = "file"):
         """自绘整张附件胶囊 PNG：圆角浅灰底 + 蓝色方形图标 + 文件名。

@@ -706,6 +706,47 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(plan["extra_env"]["TMP"], str(ud / "sandbox_tmp"))
         self.assertEqual(plan["config"]["argv"], ["cmd.exe", "/c", "echo", "hi"])
 
+    def test_extension_extra_read_paths_are_readonly_and_files_stay_single(self):
+        """Windows 扩展只读路径：目录 RX、文件只授权文件本身、受保护路径跳过。"""
+        import sandbox
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir()
+        (ws / "audit").mkdir()
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_ext_")).resolve()
+        self.addCleanup(shutil.rmtree, outside, True)
+        entry = outside / "entry.js"
+        entry.write_text("export default 1\n", encoding="utf-8")
+        plugin_dir = outside / "plugin"
+        plugin_dir.mkdir()
+        (plugin_dir / "index.mjs").write_text("export default 2\n", encoding="utf-8")
+        protected = ws / "audit" / "secret.txt"
+        protected.write_text("SECRET", encoding="utf-8")
+        plan = sandbox.windows_launch_plan(
+            ["cmd.exe", "/c", "exit", "0"], ws, include_runtime=False,
+            extra_read_paths=[entry, plugin_dir, protected, outside / "missing.js"])
+        ext = {g["path"]: g for g in plan["grants"] if g.get("why") == "ext_read"}
+        self.assertEqual(ext[str(entry)]["rights"], "RX")
+        self.assertEqual(ext[str(entry)].get("kind"), "file")
+        self.assertEqual(ext[str(plugin_dir)]["rights"], "RX")
+        self.assertNotIn("kind", ext[str(plugin_dir)])
+        self.assertNotIn(str(protected), ext)
+        self.assertNotIn(str(outside), ext)
+        self.assertFalse(any(g["path"] == str(entry.parent) for g in plan["grants"]))
+        # 确认 icacls 对文件用单文件 RX（不带 OI/CI），目录仍用可继承 RX。
+        sandbox.clear_cache()
+        calls = []
+        with mock.patch.object(sandbox, "_icacls",
+                               side_effect=lambda args: (calls.append(list(args)) or True, "")), \
+                mock.patch.object(sandbox, "_windows_token_has_change_notify",
+                                  return_value=True):
+            sandbox._apply_windows_acl(plan, "S-1-15-2-9-9-9")
+        file_calls = [c for c in calls if c[0] == str(entry)]
+        self.assertEqual(len(file_calls), 1, calls)
+        self.assertIn("*S-1-15-2-9-9-9:RX", file_calls[0])
+        self.assertNotIn("(OI)(CI)RX", " ".join(file_calls[0]))
+        dir_calls = [c for c in calls if c[0] == str(plugin_dir)]
+        self.assertTrue(any("*S-1-15-2-9-9-9:(OI)(CI)RX" in c for c in dir_calls), dir_calls)
+
     def test_token_denies_cover_protected_source_and_blocked_paths(self):
         """受限令牌降级需额外保护全部受保护路径、用户禁止文件夹与程序源码。"""
         import sandbox
@@ -5594,11 +5635,16 @@ class ExtensionSandboxTests(Base):
             self.assertNotEqual(argv_s, ["/bin/true"])
             plan = sandbox.strict_sandbox_plan(self.ws)
             self.assertTrue(plan["workspace"])
-        # follow：跟随主 agent 执行沙箱的实际模式（Windows 扩展隔离尚未接入）
+        # follow：跟随主 agent 执行沙箱的实际模式
         if sys.platform.startswith("win"):
             st_follow = sandbox.extension_sandbox(self.ws, mode="follow")
-            self.assertEqual(st_follow.effective, "off")
-            self.assertIn("not implemented", st_follow.detail)
+            if st_narrow.effective in ("appcontainer", "restricted"):
+                self.assertEqual(st_follow.effective, st_narrow.effective)
+                self.assertIn(st_follow.provider, ("appcontainer", "restricted"))
+                self.assertIn("follow main agent", st_follow.detail)
+            else:
+                self.assertEqual(st_follow.effective, "off")
+                self.assertIn("unavailable", st_follow.detail)
         else:
             with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "off"}, clear=False):
                 st_follow_off = sandbox.extension_sandbox(self.ws, mode="follow")
@@ -5620,6 +5666,41 @@ class ExtensionSandboxTests(Base):
                                  for g in plan2["grants"]))
         finally:
             shutil.rmtree(plugin_dir, ignore_errors=True)
+
+    def test_extension_windows_modes_and_fail_closed(self):
+        """Windows：strict/narrow 走 Windows 沙箱；沙箱不可用时 fail-closed。"""
+        import sandbox
+        active = sandbox.SandboxStatus(
+            "strict", "appcontainer", "appcontainer", "Windows AppContainer")
+        with mock.patch.object(sandbox.sys, "platform", "win32"), \
+                mock.patch.object(sandbox, "_windows_status", return_value=active):
+            st = sandbox.extension_sandbox(self.ws, mode="strict")
+            self.assertEqual(st.effective, "appcontainer")
+            argv, st2 = sandbox.wrap_extension_argv(
+                ["cmd.exe", "/c", "exit", "0"], self.ws, mode="strict")
+            self.assertEqual(argv, ["cmd.exe", "/c", "exit", "0"])
+            self.assertEqual(st2.provider, "appcontainer")
+            argv_off, st_off = sandbox.wrap_extension_argv(
+                ["cmd.exe"], self.ws, mode="off")
+            self.assertEqual(argv_off, ["cmd.exe"])
+            self.assertEqual(st_off.effective, "off")
+        unavailable = sandbox.SandboxStatus("strict", "off", "none", "probe failed")
+        with mock.patch.object(sandbox.sys, "platform", "win32"), \
+                mock.patch.object(sandbox, "_windows_status", return_value=unavailable):
+            with self.assertRaises(sandbox.SandboxConfigError):
+                sandbox.wrap_extension_argv(["cmd.exe"], self.ws, mode="strict")
+            with self.assertRaises(sandbox.SandboxConfigError):
+                sandbox.wrap_extension_argv(["cmd.exe"], self.ws, mode="narrow")
+        main_off = sandbox.SandboxStatus("off", "off", "none", "disabled")
+        with mock.patch.object(sandbox.sys, "platform", "win32"), \
+                mock.patch.object(sandbox, "status", return_value=main_off):
+            st_follow = sandbox.extension_sandbox(
+                self.ws, mode="follow", values={"HARNESS_EXEC_SANDBOX": "off"})
+            self.assertEqual(st_follow.effective, "off")
+            argv_f, _ = sandbox.wrap_extension_argv(
+                ["cmd.exe"], self.ws, mode="follow",
+                values={"HARNESS_EXEC_SANDBOX": "off"})
+            self.assertEqual(argv_f, ["cmd.exe"])
 
     def test_mcp_env_is_scrubbed_but_explicit_env_and_allow_work(self):
         import mcp_client
@@ -5643,6 +5724,8 @@ class ExtensionSandboxTests(Base):
         import mcp_client
         import sandbox
         st = sandbox.extension_sandbox(self.ws, mode="narrow")
+        if sys.platform.startswith("win") and st.effective == "off":
+            self.skipTest("Windows sandbox unavailable; strict/narrow fail closed")
         wdir = self.ws / "workspace"
         wdir.mkdir(parents=True, exist_ok=True)
         d = self.ws / "audit"
@@ -5697,15 +5780,21 @@ for raw in sys.stdin:
         st_ok = srv.status()
         self.assertEqual(st_ok["state"], "ready")
         self.assertEqual(st_ok["fs_isolation"], st.effective)
+        win_allowlist = st.provider in ("appcontainer", "restricted")
         normal_res = srv.call_tool("read_text", {"path": str(normal)})
-        self.assertTrue(normal_res["ok"], normal_res)
-        self.assertIn("NORMAL_OK", normal_res["text"])
+        if win_allowlist:
+            # Windows 为允许列表：工作区外普通文件也不可读
+            self.assertTrue(normal_res["is_error"], normal_res)
+            self.assertNotIn("NORMAL_OK", normal_res["text"])
+        else:
+            self.assertTrue(normal_res["ok"], normal_res)
+            self.assertIn("NORMAL_OK", normal_res["text"])
         blocked = srv.call_tool("read_text", {"path": str(secret)})
-        if st.effective == "narrow":
+        if st.effective in ("narrow", "strict", "appcontainer", "restricted"):
             self.assertTrue(blocked["is_error"])
             self.assertNotIn("AUDIT_SECRET", blocked["text"])
         else:
-            # Windows/无可用沙箱时记录为 off，但环境清洗/确认/审计仍生效
+            # 无可用沙箱时记录为 off，但环境清洗/确认/审计仍生效
             self.assertTrue(blocked["text"])
         srv.shutdown()
         # 用户显式取消读写区域限制后，同一 server 可以读取受保护路径
@@ -5723,14 +5812,14 @@ for raw in sys.stdin:
             srv2.shutdown()
         # strict 模式：工作区内可读，外部普通文件与敏感路径都被拒
         st_strict = sandbox.extension_sandbox(self.ws, mode="strict")
-        if st_strict.effective == "strict":
+        if st_strict.effective != "off":
             with mock.patch.dict(os.environ, {"HARNESS_MCP_FS_MODE": "strict"}, clear=False):
                 srv3 = mcp_client.MCPServer(
                     "fake3", sys.executable, [str(script)], ws=self.ws,
                     log_dir=self.ws / "mcp_logs", startup_timeout=20.0, request_timeout=20.0)
                 self.addCleanup(srv3.shutdown)
                 srv3.start()
-                self.assertEqual(srv3.status()["fs_isolation"], "strict")
+                self.assertEqual(srv3.status()["fs_isolation"], st_strict.effective)
                 ok_in = srv3.call_tool("read_text", {"path": str(inside)})
                 self.assertTrue(ok_in["ok"], ok_in)
                 self.assertIn("WORKSPACE_OK", ok_in["text"])
@@ -7199,6 +7288,183 @@ class MediaSleepTests(Base):
         ag.runner.shutdown_now(0.5)
 
 
+class MarkdownMathRenderTests(unittest.TestCase):
+    """对话区 Markdown 数学公式：解析节点、渲染与降级。"""
+
+    def test_md_render_math_nodes_and_guards(self):
+        import md_render
+        nodes = md_render.parse("前 $x_1 + y_1$ 后")
+        self.assertIn(("x_1 + y_1", ("math_inline", "x_1 + y_1")), nodes)
+        self.assertFalse(any(st == "italic" for _seg, st in nodes))
+        self.assertIn(("", ("math_block", "\\frac{1}{3}")),
+                      md_render.parse("$$\n\\frac{1}{3}\n$$"))
+        self.assertIn(("", ("math_block", "E=mc^2")),
+                      md_render.parse("$$E=mc^2$$"))
+        self.assertIn(("a+b", ("math_inline", "a+b")),
+                      md_render.parse(r"\(a+b\)"))
+        self.assertIn(("", ("math_block", "a^2+b^2")),
+                      md_render.parse(r"\[a^2+b^2\]"))
+        self.assertIn(("$x$\n", "codeblock"),
+                      md_render.parse("```\n$x$\n```"))
+        self.assertIn(("$x$", "code"), md_render.parse("`$x$`"))
+        # P0：公式不能吞掉既有链接/代码；代码优先于公式
+        link_nodes = md_render.parse(
+            "price $5 [link](https://x.com/$var$) end")
+        self.assertIn(("link", ("link", "https://x.com/$var$")), link_nodes)
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_inline" for _s, st in link_nodes))
+        code_nodes = md_render.parse("`` `$x$` ``")
+        self.assertIn((" `$x$` ", "code"), code_nodes)
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0].startswith("math") for _s, st in code_nodes))
+        mixed = md_render.parse("$a `code` b$")
+        self.assertIn(("code", "code"), mixed)
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0].startswith("math") for _s, st in mixed))
+        # 同行块公式 / 未闭合 $$ 不跨段吞并正文
+        self.assertIn(("", ("math_block", "E=mc^2")),
+                      md_render.parse("公式 $$E=mc^2$$ 成立"))
+        self.assertIn(("", ("math_block", "E=mc^2")),
+                      md_render.parse(r"公式 \[E=mc^2\] 成立"))
+        unclosed = md_render.parse("$$a\n\n$$\n\ncost $$5?\n\n$$\n\nend")
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_block" for _s, st in unclosed))
+        # 货币 / 转义 / HTML 实体
+        for text in ("cost $5 and $6", "$5-$6", "$5,$6", "$5/$6",
+                     r"escaped \$x\$"):
+            parsed = md_render.parse(text)
+            m_nodes = [st for _seg, st in parsed
+                       if isinstance(st, tuple) and st[0].startswith("math")]
+            self.assertEqual(m_nodes, [], text)
+        for text, tex in (
+            ("USD $5, $x+y$", "x+y"),
+            ("price $5 and $6, formula $x$", "x"),
+            ("$5-$6 and $x+y$", "x+y"),
+            ("$x$2", "x"),
+        ):
+            parsed = md_render.parse(text)
+            self.assertIn(("math_inline", tex), [st for _s, st in parsed], text)
+        for expr in ("2+2", "42", "3.14", "2!", "5^2", "x + y", r"\frac{1}{2}"):
+            text = f"${expr} $" if expr in ("x + y", r"\frac{1}{2}") else f"${expr}$"
+            parsed = md_render.parse(text)
+            self.assertIn(("math_inline", expr.strip()), [st for _s, st in parsed], text)
+        self.assertIn(("math_inline", "f[x](y)"),
+                      [st for _s, st in md_render.parse("$f[x](y)$")])
+        self.assertIn(("math_inline", "a[i](j) + b"),
+                      [st for _s, st in md_render.parse("$a[i](j) + b$")])
+        self.assertIn(("math_inline", r"\text{a}[x](y)"),
+                      [st for _s, st in md_render.parse(r"$\text{a}[x](y)$")])
+        esc_formula = md_render.parse(r"\\$x+y$")
+        self.assertIn(("x+y", ("math_inline", "x+y")), esc_formula)
+        html_nodes = md_render.parse("$a &lt; b$")
+        self.assertIn(("a < b", ("math_inline", "a < b")), html_nodes)
+        # 行首单行块公式也统一走扫描器：代码/链接保护与多块拆分
+        code_block = md_render.parse("$$a `code` b$$")
+        self.assertIn(("code", "code"), code_block)
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_block" for _s, st in code_block))
+        two_blocks = md_render.parse("$$a$$ and $$b$$")
+        self.assertEqual([st[1] for _s, st in two_blocks
+                          if isinstance(st, tuple) and st[0] == "math_block"],
+                         ["a", "b"])
+        escaped_link = md_render.parse(
+            r"\[not a link\](https://x.com) and $x$")
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_block"
+                             for _s, st in escaped_link))
+        self.assertNotIn(("link", ("link", "https://x.com")), escaped_link)
+        # 多行围栏不吞代码/链接，并解码 HTML 实体、保留长公式
+        multi_code = md_render.parse("$$\nprice `$5` and $x+y$\n$$")
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_block" for _s, st in multi_code))
+        self.assertIn(("$5", "code"), multi_code)
+        self.assertIn(("", ("math_block", "E > 0")),
+                      md_render.parse("$$\nE &gt; 0\n$$"))
+        long_tex = "a" * 4095 + "+b"
+        self.assertIn((long_tex, ("math_inline", long_tex)),
+                      md_render.parse("$" + long_tex + "$"))
+        # $$ 块同样不接受货币串
+        bad_block = md_render.parse("USD $$5, $x+y$$")
+        self.assertFalse(any(isinstance(st, tuple)
+                             and st[0] == "math_block" for _s, st in bad_block))
+        # 性能：大量 $ / 反引号 / 链接文本不退化为 O(n²)
+        for payload in ("$a " * 6666, "$a " + "`" * 20000, "[" * 20000,
+                        "\\" * 20000):
+            t0 = time.monotonic()
+            md_render.parse(payload)
+            self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_math_render_png_and_fallbacks(self):
+        import io
+        import math_render
+        from PIL import Image
+        r = math_render.render(r"\frac{1}{3}", font_size=12,
+                               color=(10, 20, 30), dpi=96)
+        self.assertEqual(r.error, "")
+        self.assertTrue(r.png.startswith(b"\x89PNG"))
+        im = Image.open(io.BytesIO(r.png)).convert("RGBA")
+        self.assertEqual(im.size, (r.width, r.height))
+        colors = im.getcolors(maxcolors=100000) or []
+        self.assertTrue(any(px[3] == 0 for _n, px in colors))
+        self.assertTrue(any(px[3] > 0 and px[:3] == (10, 20, 30)
+                            for _n, px in colors))
+        # 常见简写归一化 + 公式内转义美元符号
+        ok = math_render.render(r"a \le b \ge c \ne d")
+        self.assertEqual(ok.error, "")
+        ok_dollar = math_render.render(r"a \$ b")
+        self.assertEqual(ok_dollar.error, "")
+        self.assertTrue(ok_dollar.png.startswith(b"\x89PNG"))
+        # 不支持的公式 / 缺字形（含 emoji、全角）/ 空公式都返回 error，不抛异常
+        for bad in (r"\begin{matrix}a&b\end{matrix}", r"\text{中文}",
+                    "a 😀", "Ａ＜＞", r"\text{😀}", r"\mathrm{😀}", ""):
+            for _ in range(2):
+                rr = math_render.render(bad)
+                self.assertTrue(rr.error, bad)
+                self.assertEqual(rr.png, b"")
+        # 多线程并发渲染不丢失缺字形错误
+        import concurrent.futures
+        def _one(i):
+            tex = ["a 😀", r"\frac{1}{3}", r"\text{😀}", "x_1"][i % 4]
+            return tex, math_render.render(tex).error
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            res = list(ex.map(_one, range(80)))
+        self.assertFalse([x for x in res if x[0] in ("a 😀", r"\text{😀}") and not x[1]])
+        self.assertFalse([x for x in res if x[0] in (r"\frac{1}{3}", "x_1") and x[1]])
+
+
+class RenderingGuardTests(unittest.TestCase):
+    def test_math_img_ref_cap_evicts_oldest(self):
+        import harness_gui as hg
+        class Dummy:
+            _MATH_IMG_REF_CAP = 3
+        d = Dummy()
+        d._math_img_refs = {}
+        objs = [object() for _ in range(5)]
+        for o in objs:
+            hg.HarnessGUI._keep_math_ref(d, o)
+        self.assertEqual(len(d._math_img_refs), 3)
+        self.assertNotIn(id(objs[0]), d._math_img_refs)
+        self.assertNotIn(id(objs[1]), d._math_img_refs)
+        self.assertIn(id(objs[4]), d._math_img_refs)
+
+    def test_build_app_check_env_rejects_non_venv(self):
+        import build_app
+        td = pathlib.Path(tempfile.mkdtemp(prefix="lh_build_env_"))
+        try:
+            (td / ".venv" / "bin").mkdir(parents=True)
+            (td / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+            import contextlib
+            import io
+            with mock.patch.object(build_app, "ROOT", td), \
+                    mock.patch.object(build_app.sys, "prefix",
+                                      str(td / "other")):
+                with self.assertRaises(SystemExit), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    build_app.check_env()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 class GuiSmokeTests(unittest.TestCase):
     def test_english_fallback_when_no_cjk_font(self):
         if _SKIP_GUI:
@@ -7229,6 +7495,106 @@ class GuiSmokeTests(unittest.TestCase):
                 root.destroy()
             except Exception as e:
                 error_log.swallow("test.GuiSmokeTests.test_english_fallback_when_no_cjk_font", e)
+
+    def test_chat_math_rendering(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+            import math_render
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_math_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        try:
+            math_render.warmup()
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            gui._ui_no_session = False
+            gui._append_chat_msg(
+                "agent",
+                "行内 $E=mc^2$ 与 $x_1$。\n\n$$\\frac{1}{3}$$\n\n结束")
+            root.update()
+            tags = [tg for tg in gui.chat.tag_names()
+                    if str(tg).startswith("mathimg_")]
+            self.assertGreaterEqual(len(tags), 3)
+            self.assertGreaterEqual(len(gui._math_img_refs), 3)
+            self.assertTrue(all(gui.chat.tag_ranges(tg) for tg in tags))
+            self.assertIn("行内", gui.chat.get("1.0", "end"))
+            # 再插入一次相同公式应复用 PhotoImage 缓存与保活引用
+            before = len(gui._math_cache)
+            refs_before = len(gui._math_img_refs)
+            gui._append_chat_msg("agent", "复用 $E=mc^2$")
+            root.update()
+            self.assertEqual(len(gui._math_cache), before)
+            self.assertEqual(len(gui._math_img_refs), refs_before)
+            # 不支持的公式回退为原始 LaTeX 文本
+            gui._append_chat_msg(
+                "agent", "坏公式 $\\begin{matrix}a&b\\end{matrix}$ 和 $\\text{中文}$")
+            root.update()
+            shown = gui.chat.get("1.0", "end")
+            self.assertIn("\\begin{matrix}", shown)
+            self.assertIn("$\\text{中文}$", shown)
+            # 右键复制 LaTeX
+            gui._copy_math_tex("E=mc^2")
+            root.update()
+            self.assertEqual(root.clipboard_get(), "E=mc^2")
+            # 主题参与缓存键
+            k1, _ = gui._math_key_params("x", False)
+            with mock.patch.object(hg.theme, "is_dark", return_value=not hg.theme.is_dark()):
+                k2, _ = gui._math_key_params("x", False)
+            self.assertNotEqual(k1, k2)
+        finally:
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_chat_math_rendering", e)
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def test_chat_math_async_placeholder_replacement(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+            import math_render
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_math_async_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        try:
+            math_render.warmup()
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            gui._ui_no_session = False
+            with mock.patch.object(math_render, "is_ready", return_value=False):
+                gui._append_chat_msg("agent", "异步 $E=mc^2$ 测试")
+                root.update()
+                self.assertTrue(any(t.startswith("mathph_")
+                                    for t in gui.chat.tag_names()))
+                deadline = time.time() + 3
+                while time.time() < deadline:
+                    root.update()
+                    if any(t.startswith("mathimg_")
+                           for t in gui.chat.tag_names()):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(any(t.startswith("mathimg_")
+                                    for t in gui.chat.tag_names()))
+                self.assertGreaterEqual(len(gui._math_img_refs), 1)
+        finally:
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.math_async", e)
+            shutil.rmtree(ws, ignore_errors=True)
 
     def test_windowed_chat_and_toggle_geometry(self):
         if _SKIP_GUI:
