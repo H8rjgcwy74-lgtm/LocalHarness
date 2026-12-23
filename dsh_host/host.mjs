@@ -301,6 +301,47 @@ function makeWorkspaceService(workspace) {
     if (!inside(p)) throw new Error(`workspace path escapes workspace: ${rel}`);
     return p;
   };
+  // Windows AppContainer 下 Node 的 realpathSync 会 lstat 盘符根并 EPERM。
+  // realpath 失败时用逐级 lstat 回退：拒绝任何符号链接组件（fail-closed），
+  // 目标不存在则校验到的最后一级祖先为真实路径后返回解析路径。
+  const noSymlinkCheck = async (rel, p) => {
+    let cur = base;
+    const relPath = path.relative(base, p);
+    for (const part of relPath.split(path.sep)) {
+      if (!part) continue;
+      cur = path.join(cur, part);
+      let st = null;
+      try {
+        st = await fsp.lstat(cur);
+      } catch (e) {
+        if (e && e.code === 'ENOENT') return p;
+        throw e;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`workspace symlink escapes workspace: ${rel}`);
+      }
+    }
+    return p;
+  };
+  const noSymlinkCheckSync = (rel, p) => {
+    let cur = base;
+    const relPath = path.relative(base, p);
+    for (const part of relPath.split(path.sep)) {
+      if (!part) continue;
+      cur = path.join(cur, part);
+      let st = null;
+      try {
+        st = fs.lstatSync(cur);
+      } catch (e) {
+        if (e && e.code === 'ENOENT') return p;
+        throw e;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`workspace symlink escapes workspace: ${rel}`);
+      }
+    }
+    return p;
+  };
   const realCheck = async (rel) => {
     const p = resolveSafe(rel);
     let real = null;
@@ -313,35 +354,9 @@ function makeWorkspaceService(workspace) {
       if (!inside(real)) throw new Error(`workspace symlink escapes workspace: ${rel}`);
       return real;
     }
-    // 目标不存在或 realpath 失败：逐级向上找到真实存在的祖先并校验其真实路径。
-    // 任何悬空软链/无法解析的软链条目都会被拒绝；只返回已验证在 workspace 内的真实路径。
-    let cur = p;
-    while (cur !== base) {
-      let st = null;
-      try {
-        st = await fsp.lstat(cur);
-      } catch (_) {
-        st = null;
-      }
-      if (st) {
-        let realCur = null;
-        try {
-          realCur = await fsp.realpath(cur);
-        } catch (_) {
-          realCur = null;
-        }
-        if (!realCur || !inside(realCur)) {
-          throw new Error(`workspace symlink escapes workspace: ${rel}`);
-        }
-        return path.join(realCur, path.relative(cur, p));
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    return path.join(base, path.relative(base, p));
+    return noSymlinkCheck(rel, p);
   };
-  // 同步版 realCheck：与异步方法保持同样的 realpath / 悬空软链 / 真实路径检查
+  // 同步版 realCheck：与异步方法保持同样的 realpath / 符号链接 / 真实路径检查
   const realCheckSync = (rel) => {
     const p = resolveSafe(rel);
     let real = null;
@@ -354,31 +369,7 @@ function makeWorkspaceService(workspace) {
       if (!inside(real)) throw new Error(`workspace symlink escapes workspace: ${rel}`);
       return real;
     }
-    let cur = p;
-    while (cur !== base) {
-      let st = null;
-      try {
-        st = fs.lstatSync(cur);
-      } catch (_) {
-        st = null;
-      }
-      if (st) {
-        let realCur = null;
-        try {
-          realCur = fs.realpathSync(cur);
-        } catch (_) {
-          realCur = null;
-        }
-        if (!realCur || !inside(realCur)) {
-          throw new Error(`workspace symlink escapes workspace: ${rel}`);
-        }
-        return path.join(realCur, path.relative(cur, p));
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    return path.join(base, path.relative(base, p));
+    return noSymlinkCheckSync(rel, p);
   };
   // 最终打开阶段加 O_NOFOLLOW，进一步压缩“校验后到打开前”被换成软链的窗口。
   const NFLAG = fs.constants.O_NOFOLLOW || 0;

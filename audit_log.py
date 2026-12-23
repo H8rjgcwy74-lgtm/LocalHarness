@@ -224,10 +224,18 @@ class _AuditFileLock:
                     if fcntl is not None:
                         fcntl.flock(fd, fcntl.LOCK_EX)
                     elif msvcrt is not None:
-                        if os.fstat(fd).st_size == 0:
-                            os.write(fd, b"\0")
-                        os.lseek(fd, 0, os.SEEK_SET)
                         deadline = time.monotonic() + 30.0
+                        # 多个进程可能同时看到空锁文件；写首字节若撞上已持锁者
+                        # 会 PermissionError，稍后重试（持锁者已把文件写为 1 字节）。
+                        while os.fstat(fd).st_size == 0:
+                            try:
+                                os.write(fd, b"\0")
+                                break
+                            except OSError:
+                                if time.monotonic() > deadline:
+                                    raise
+                                time.sleep(0.02)
+                        os.lseek(fd, 0, os.SEEK_SET)
                         while True:
                             try:
                                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
