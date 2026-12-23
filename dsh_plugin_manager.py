@@ -146,6 +146,36 @@ def find_node(node: str | None = None) -> str | None:
     return None
 
 
+_STAGE_LOCK = threading.Lock()
+
+
+def _stage_windows_host(script: Path) -> Path:
+    """Windows 沙箱下把 dsh_host 复制到应用数据区的可读目录。
+
+    AppContainer/受限令牌子进程对外部盘符根（仓库在 D: 时）做 realpath/lstat 可能
+    EPERM；复制到应用数据目录（通常与 %APPDATA% 同盘）再作为 extra_read 授权，
+    既避免放宽源盘根 ACL，也避免 DSH 宿主路径触碰程序源码区。
+    """
+    try:
+        import app_paths
+        import shutil
+        base = app_paths.user_dir() / "sandbox_runtime"
+        dst_dir = base / "dsh_host"
+        with _STAGE_LOCK:
+            base.mkdir(parents=True, exist_ok=True)
+            tmp = base / f".dsh_host-{os.getpid()}-{threading.get_ident()}"
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(script.parent, tmp, dirs_exist_ok=True)
+            if dst_dir.exists():
+                shutil.rmtree(dst_dir, ignore_errors=True)
+            os.replace(tmp, dst_dir)
+        return dst_dir / script.name
+    except Exception as e:
+        error_log.swallow("dsh_plugin_manager._stage_windows_host", e)
+        return script
+
+
 class _HostProcess:
     """一个 Node sidecar 进程 + 行分隔 JSON 通道。"""
 
@@ -215,6 +245,15 @@ class _HostProcess:
                 raw_argv, self.sandbox_ws, mode=mode,
                 extra_read_paths=extra_read)
             if sbx.provider in ("appcontainer", "restricted"):
+                # Node realpath 在 AppContainer/受限令牌下可能需要访问脚本所在盘符根；
+                # 把 dsh_host 复制到应用数据目录（通常是系统盘）再只读授权。
+                staged_script = _stage_windows_host(self.script)
+                if staged_script != self.script:
+                    raw_argv = [self.node, str(staged_script)]
+                    cmd_argv = raw_argv
+                    extra_read = [str(staged_script.parent), str(self.node)] + [
+                        str(p) for p in self.extra_read_paths
+                    ]
                 # Windows AppContainer/受限令牌需要 Node 安装目录（如 DLL/依赖）可读；
                 # Unix strict 保持只读放行 node 文件本身，不扩大为整个父目录。
                 win_extra_read = extra_read + [str(Path(self.node).parent)]

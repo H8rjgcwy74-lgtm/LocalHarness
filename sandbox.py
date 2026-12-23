@@ -911,21 +911,16 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         if not ok:
             raise RuntimeError(f"icacls grant failed for {p}: {msg}")
     # 祖先目录只补“仅遍历/读属性”(X) 非继承 ACE：不依赖 SeChangeNotifyPrivilege
-    # 也能穿过 %TEMP%/用户目录/源盘根到达授权根；不授予列出目录或读文件内容。
-    # 扩展自动只读路径（如其它盘上的 dsh_host / Node 脚本）即使父进程有
-    # SeChangeNotifyPrivilege，Node 的 realpath/lstat 仍会检查盘符根并可能 EPERM，
-    # 因此外置 ext_read 根始终补祖先 X ACE。无权限修改的祖先跳过。
-    if _windows_token_has_change_notify():
-        anc_roots = [g for g in plan["grants"] if g.get("why") == "ext_read"]
-    else:
-        anc_roots = list(plan["grants"])
-    for anc in _grant_ancestor_dirs(anc_roots):
-        if not anc.is_dir():
-            continue
-        ok, msg = _icacls([str(anc), "/grant:r", f"*{sid}:(X)", "/Q"])
-        if not ok:
-            error_log.swallow("sandbox.windows_traverse_ace",
-                              RuntimeError(f"{anc}: {msg}"))
+    # 也能穿过 %TEMP%/用户目录到达授权根；不授予列出目录或读文件内容。无权限
+    # 修改的祖先（如 C:\Users）跳过，通常已对 Users/ALL APPLICATION PACKAGES 开放遍历。
+    if not _windows_token_has_change_notify():
+        for anc in _grant_ancestor_dirs(plan["grants"]):
+            if not anc.is_dir():
+                continue
+            ok, msg = _icacls([str(anc), "/grant:r", f"*{sid}:(X)", "/Q"])
+            if not ok:
+                error_log.swallow("sandbox.windows_traverse_ace",
+                                  RuntimeError(f"{anc}: {msg}"))
     # 禁止子目录：Windows 的 AppContainer 访问检查不认针对 AppContainer SID 的
     # 显式 DENY ACE（内核只在受限 SID 集合里找匹配，deny ACE 会被忽略），所以
     # 这里改为“不给它任何 allow ACE”：
