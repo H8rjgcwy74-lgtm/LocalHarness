@@ -871,7 +871,9 @@ def _std_handles(libs) -> tuple[list[int], list[int]]:
     handles: list[int] = []
     own: list[int] = []
     for idx, std in ((0, STD_INPUT_HANDLE), (1, STD_OUTPUT_HANDLE), (2, STD_ERROR_HANDLE)):
-        h = None if idx == 0 else k32.GetStdHandle(std)
+        # 标准输入也必须继承真实句柄：MCP/DSH 通过 stdin 管道通信，
+        # 固定给 NUL 会让子进程立刻读到 EOF 并退出。
+        h = k32.GetStdHandle(std)
         if not h or h == invalid:
             sa = SECURITY_ATTRIBUTES()
             sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)

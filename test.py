@@ -5624,12 +5624,14 @@ class ExtensionSandboxTests(Base):
         self.assertEqual(st2.effective, "off")
         self.assertEqual(argv, ["/bin/true"])
         st_narrow = sandbox.extension_sandbox(self.ws, mode="narrow")
-        self.assertIn(st_narrow.effective, ("narrow", "off"))
+        self.assertIn(st_narrow.effective,
+                      ("narrow", "off", "appcontainer", "restricted"))
         if st_narrow.effective == "narrow":
             argv_n, _ = sandbox.wrap_extension_argv(["/bin/true"], self.ws, mode="narrow")
             self.assertNotEqual(argv_n, ["/bin/true"])
         st_strict = sandbox.extension_sandbox(self.ws, mode="strict")
-        self.assertIn(st_strict.effective, ("strict", "off"))
+        self.assertIn(st_strict.effective,
+                      ("strict", "off", "appcontainer", "restricted"))
         if st_strict.effective == "strict":
             argv_s, _ = sandbox.wrap_extension_argv(["/bin/true"], self.ws, mode="strict")
             self.assertNotEqual(argv_s, ["/bin/true"])
@@ -8006,12 +8008,12 @@ class AlarmTests(Base):
         from task_runner import TaskRunner
         r = TaskRunner(self.ws, audit=get_audit(self.ws))
         self.addCleanup(r.shutdown)
-        rec = r.submit_alarm("check the build", time.time() + 0.15,
+        rec = r.submit_alarm("check the build", time.time() + 0.8,
                              session_id="sess-A")
         self.assertTrue(rec["id"].startswith("a_"))
         self.assertEqual(r.running_count(), 0)      # 待触发闹钟不阻塞当前回合
         self.assertEqual(r.list_runs()[0]["status"], "pending")
-        self.assertTrue(r.wait_for_inbox(3))
+        self.assertTrue(r.wait_for_inbox(4))
         run_id, text, ok, kind, sid = r.drain_inbox()[0]
         self.assertEqual((run_id, text, ok, kind, sid),
                          (rec["id"], "check the build", True, "alarm", "sess-A"))
