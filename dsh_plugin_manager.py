@@ -171,6 +171,7 @@ class _HostProcess:
         self._closed = False
         self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._stderr_tail: list[str] = []
         self._sandbox: Any = None
         self._launch_cleanup: Callable[[], None] | None = None
         self.fs_mode = ""
@@ -282,7 +283,11 @@ class _HostProcess:
         except Exception as e:
             error_log.swallow("dsh_plugin_manager._HostProcess._read_loop", e)
         finally:
-            self._fail_pending("DSH plugin host process exited")
+            reason = "DSH plugin host process exited"
+            if self._stderr_tail:
+                tail = " | ".join(self._stderr_tail[-8:])[-500:]
+                reason += f" | stderr: {tail}"
+            self._fail_pending(reason)
 
     def _stderr_loop(self):
         proc = self._proc
@@ -290,7 +295,11 @@ class _HostProcess:
             return
         try:
             for line in proc.stderr:
-                self._log_line(line.rstrip()[:1000])
+                text = line.rstrip()[:1000]
+                self._stderr_tail.append(text)
+                if len(self._stderr_tail) > 20:
+                    del self._stderr_tail[:10]
+                self._log_line(text)
         except Exception as e:
             error_log.swallow("dsh_plugin_manager._HostProcess._stderr_loop", e)
 
