@@ -5594,15 +5594,20 @@ class ExtensionSandboxTests(Base):
             self.assertNotEqual(argv_s, ["/bin/true"])
             plan = sandbox.strict_sandbox_plan(self.ws)
             self.assertTrue(plan["workspace"])
-        # follow：跟随主 agent 执行沙箱的实际模式
-        with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "off"}, clear=False):
-            st_follow_off = sandbox.extension_sandbox(self.ws, mode="follow")
-            self.assertEqual(st_follow_off.effective, "off")
-            self.assertIn("follow main agent", st_follow_off.detail)
-        with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "narrow"}, clear=False):
-            st_follow_n = sandbox.extension_sandbox(self.ws, mode="follow")
-            self.assertEqual(st_follow_n.effective, st_narrow.effective)
-            self.assertIn("follow main agent", st_follow_n.detail)
+        # follow：跟随主 agent 执行沙箱的实际模式（Windows 扩展隔离尚未接入）
+        if sys.platform.startswith("win"):
+            st_follow = sandbox.extension_sandbox(self.ws, mode="follow")
+            self.assertEqual(st_follow.effective, "off")
+            self.assertIn("not implemented", st_follow.detail)
+        else:
+            with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "off"}, clear=False):
+                st_follow_off = sandbox.extension_sandbox(self.ws, mode="follow")
+                self.assertEqual(st_follow_off.effective, "off")
+                self.assertIn("follow main agent", st_follow_off.detail)
+            with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "narrow"}, clear=False):
+                st_follow_n = sandbox.extension_sandbox(self.ws, mode="follow")
+                self.assertEqual(st_follow_n.effective, st_narrow.effective)
+                self.assertIn("follow main agent", st_follow_n.detail)
         # strict 的扩展只读路径：插件/本地脚本目录获得 RX 授权，受保护路径不会误放行
         plugin_dir = pathlib.Path(tempfile.mkdtemp(prefix="lh_ext_plugin_"))
         try:
@@ -6068,6 +6073,7 @@ export function apply(ctx) {
 }
 ''')
         pid, live = self._start_plugin(dm, node, src, call_timeout=0.4)
+        wdir = self.ws / "workspace"
 
         # 超时：host 侧定时器触发 abort，插件观察到 signal.aborted，调用快速返回
         t0 = time.monotonic()
@@ -6075,7 +6081,7 @@ export function apply(ctx) {
         self.assertLess(time.monotonic() - t0, 2.5)
         self.assertFalse(r["ok"], r)
         self.assertIn("DSH_PLUGIN_TIMEOUT", r["text"])
-        aborted = self.ws / "aborted.txt"
+        aborted = wdir / "aborted.txt"
         deadline = time.monotonic() + 2.0
         aborted_text = ""
         while time.monotonic() < deadline:
@@ -6096,7 +6102,7 @@ export function apply(ctx) {
         self.assertEqual(ok["text"], "echo:alive")
 
         # 外部取消（用户点停止）：cancel_active 通知 host，调用立刻返回 cancelled
-        (self.ws / "started.txt").unlink(missing_ok=True)
+        (wdir / "started.txt").unlink(missing_ok=True)
         aborted.unlink(missing_ok=True)
         box = {}
 
@@ -6106,9 +6112,9 @@ export function apply(ctx) {
         th = threading.Thread(target=_run, daemon=True)
         th.start()
         deadline = time.monotonic() + 3.0
-        while not (self.ws / "started.txt").exists() and time.monotonic() < deadline:
+        while not (wdir / "started.txt").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertTrue((self.ws / "started.txt").exists(), "plugin call did not start")
+        self.assertTrue((wdir / "started.txt").exists(), "plugin call did not start")
         n = live.cancel_active("user stop")
         self.assertGreaterEqual(n, 1)
         th.join(timeout=4.0)
@@ -8599,9 +8605,11 @@ class ReviewFixes20261223Tests(Base):
             self.assertEqual(hit[0]["rights"], "RX")
             self.assertEqual(hit[0].get("kind"), "file")
             self.assertFalse(any(g["path"] == str(d.resolve()) for g in plan["grants"]))
-            profile = sandbox.sbpl_profile_strict(self.ws, extra_read_paths=[entry])
-            self.assertIn(f'(literal "{entry.resolve()}")', profile)
-            self.assertNotIn(f'(subpath "{d.resolve()}")', profile)
+            if not sys.platform.startswith("win"):
+                # seatbelt profile 只用于 macOS（Linux 走 bwrap）；Windows 路径含反斜杠需转义
+                profile = sandbox.sbpl_profile_strict(self.ws, extra_read_paths=[entry])
+                self.assertIn(f'(literal "{entry.resolve()}")', profile)
+                self.assertNotIn(f'(subpath "{d.resolve()}")', profile)
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
