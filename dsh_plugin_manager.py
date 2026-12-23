@@ -121,16 +121,13 @@ def _host_env() -> dict[str, str]:
     """sidecar 环境：补 PATH，并按 sandbox.sanitize_env 剔除密钥类变量。"""
     try:
         import mcp_client
-        import sandbox
-        env = mcp_client.augmented_env({})
-        cleaned, _removed = sandbox.sanitize_env(env, [])
-        return cleaned
+        return mcp_client.augmented_env({})
     except Exception as e:
         error_log.swallow("dsh_plugin_manager._host_env", e)
         return {k: v for k, v in os.environ.items()
                 if k.upper() in ("PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
                                  "SYSTEMROOT", "COMSPEC", "APPDATA", "LOCALAPPDATA",
-                                 "LANG", "LC_ALL")}
+                                 "LANG", "LC_ALL", "TERM", "SHELL")}
 
 
 def find_node(node: str | None = None) -> str | None:
@@ -154,10 +151,15 @@ class _HostProcess:
 
     def __init__(self, node: str, script: Path, workspace: Path, log_path: Path,
                  on_log: Callable[[str], None] | None = None,
-                 timeout: float = 30.0):
+                 timeout: float = 30.0, sandbox_ws: Path | None = None,
+                 fs_mode: str | None = None,
+                 extra_read_paths: list[str | Path] | None = None):
         self.node = node
         self.script = Path(script)
         self.workspace = Path(workspace)
+        self.sandbox_ws = Path(sandbox_ws).resolve() if sandbox_ws else self.workspace
+        self.fs_mode_override = str(fs_mode).strip().lower() if fs_mode else ""
+        self.extra_read_paths = [Path(str(p)) for p in (extra_read_paths or [])]
         self.log_path = Path(log_path)
         self.on_log = on_log
         self.timeout = float(timeout)
@@ -169,6 +171,11 @@ class _HostProcess:
         self._closed = False
         self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._sandbox: Any = None
+        self.fs_mode = ""
+        self.fs_isolation = ""
+        self.sandbox_provider = ""
+        self.sandbox_detail = ""
 
     def _emit(self, text: str):
         if self.on_log:
@@ -191,9 +198,29 @@ class _HostProcess:
         env = _host_env()
         if not self.script.is_file():
             raise DSHPluginError(f"dsh host script not found: {self.script}")
+        raw_argv = [self.node, str(self.script)]
+        cmd_argv = raw_argv
+        try:
+            import sandbox
+            mode = self.fs_mode_override
+            if mode not in sandbox.EXT_FS_MODES:
+                mode = sandbox.extension_fs_mode("HARNESS_DSH_FS_MODE")
+            cmd_argv, sbx = sandbox.wrap_extension_argv(
+                raw_argv, self.sandbox_ws, mode=mode,
+                extra_read_paths=[str(self.script.parent), str(self.node)]
+                + [str(p) for p in self.extra_read_paths])
+            self._sandbox = sbx
+            self.fs_mode = sbx.requested
+            self.fs_isolation = sbx.effective
+            self.sandbox_provider = sbx.provider
+            self.sandbox_detail = sbx.detail
+        except Exception as e:
+            raise DSHPluginError(
+                f"DSH path sandbox setup failed: {type(e).__name__}: {str(e)[:200]}. "
+                f"Adjust the DSH read/write mode in Security → Plugins to retry.") from e
         try:
             self._proc = subprocess.Popen(
-                [self.node, str(self.script)],
+                cmd_argv,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=str(self.workspace), env=env,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
@@ -203,7 +230,10 @@ class _HostProcess:
             raise DSHPluginError(f"Node.js not found: {self.node}") from e
         except Exception as e:
             raise DSHPluginError(f"failed to start DSH plugin host: {e}") from e
-        self._log_line(f"host started pid={self._proc.pid} node={self.node}")
+        sbx_note = (f" mode={self.fs_mode} sandbox={self.fs_isolation}/{self.sandbox_provider}"
+                    if self.fs_isolation and self.fs_isolation != "off" else
+                    (f" mode={self.fs_mode} sandbox=off" if self.fs_mode else ""))
+        self._log_line(f"host started pid={self._proc.pid} node={self.node}{sbx_note}")
         self._reader = threading.Thread(target=self._read_loop,
                                         name="dsh-host-out", daemon=True)
         self._stderr_thread = threading.Thread(target=self._stderr_loop,
@@ -352,6 +382,9 @@ class DSHPluginManager:
                  node: str | None = None, auto_start: bool = False,
                  call_timeout: float = 120.0):
         self.ws = Path(ws)
+        # DSH 插件的 workspace 服务与 sidecar cwd 只指向用户工作区（Agent.ws/workspace），
+        # 不再把包含 audit/sessions/logs 的 Agent 数据根当工作区暴露给插件。
+        self.workspace = self.ws / "workspace"
         self.audit = audit
         self._on_log = on_log
         self._cfg_path = Path(cfg_path) if cfg_path else config_path()
@@ -512,11 +545,20 @@ class DSHPluginManager:
         if not script.is_file():
             self._set_host_error(f"DSH host script not found: {script}")
             return self.status_all()
-        host = _HostProcess(node, script, self.ws,
-                            self._log_dir / "host.log", on_log=self._on_log)
+        try:
+            self.workspace.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self._set_host_error(f"cannot create workspace: {e}")
+            return self.status_all()
+        plugin_read_paths = [str(p.get("path") or "") for p in plugins
+                             if str(p.get("path") or "").strip()]
+        host = _HostProcess(node, script, self.workspace,
+                            self._log_dir / "host.log", on_log=self._on_log,
+                            sandbox_ws=self.ws,
+                            extra_read_paths=plugin_read_paths)
         try:
             host.start()
-            res = host.request("load", {"workspace": str(self.ws.resolve()), "plugins": plugins},
+            res = host.request("load", {"workspace": str(self.workspace.resolve()), "plugins": plugins},
                                timeout=45.0)
         except Exception as e:
             try:
@@ -580,6 +622,9 @@ class DSHPluginManager:
                 "plugins": len(plugins),
                 "ready": sum(1 for s in self._status.values() if s["state"] == "ready"),
                 "tools": len(specs),
+                "fs_mode": host.fs_mode,
+                "fs_isolation": host.fs_isolation,
+                "sandbox_provider": host.sandbox_provider,
             })
         return self.status_all()
 

@@ -494,6 +494,18 @@ class AuditLogger:
         else:
             self._hmac_from = 1
 
+        # 首次初始化：在空日志时立即写入 seq=0 锚点。否则首次建密钥/首条事件前
+        # 崩溃会在下次启动因“密钥已存在但锚点缺失”永久判 broken，无法自愈。
+        if anchor is None and not records and self._key:
+            try:
+                audit_integrity.write_anchor(
+                    self.ws, seq=0, hash_="0" * 64,
+                    hmac_from=self._hmac_from, key=self._key)
+                anchor = audit_integrity.read_anchor(self.ws)
+            except Exception as e:
+                error_log.report_error("audit", "init_anchor", e, level="error")
+                self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
+
         # 迁移/启动校验：尚无锚点时允许旧的纯哈希链（hmac_from=None 不做强制）
         ok_jsonl, err_jsonl = _verify_records(
             records, "jsonl", self._key,
@@ -630,16 +642,34 @@ class AuditLogger:
                 self._seq, self._prev = 0, "0" * 64
                 self._disk_sig = sig
                 return
+            # 从文件末尾按块向前找最后一条完整行：单条审计记录可能 >256KB，
+            # 固定读尾块会从半行开始导致 JSON 解析失败、_seq/_prev 不更新。
             with self.path.open("rb") as f:
                 end = st.st_size
-                size = min(end, 262144)
-                f.seek(end - size)
-                data = f.read(size)
-            lines = [ln for ln in data.splitlines() if ln.strip()]
-            if not lines:
+                pos = end
+                buf = b""
+                last_line = b""
+                while pos > 0:
+                    step = min(65536, pos)
+                    pos -= step
+                    f.seek(pos)
+                    buf = f.read(step) + buf
+                    trimmed = buf.rstrip(b"\r\n")
+                    if not trimmed:
+                        if pos == 0:
+                            break
+                        continue
+                    nl = trimmed.rfind(b"\n")
+                    if nl >= 0:
+                        last_line = trimmed[nl + 1:]
+                        break
+                    if pos == 0:
+                        last_line = trimmed
+                        break
+            if not last_line.strip():
                 self._seq, self._prev = 0, "0" * 64
             else:
-                rec = json.loads(lines[-1].decode("utf-8", "replace"))
+                rec = json.loads(last_line.decode("utf-8", "replace"))
                 seq = int(rec.get("seq", 0) or 0)
                 prev = str(rec.get("hash") or "0" * 64)
                 if seq > 0:

@@ -1955,6 +1955,31 @@ class HarnessGUI:
                   radius=8, padx=12, pady=5).pack(side="right", padx=(0, 8))
         render()
 
+    def _ext_mode_text(self, mode: str) -> str:
+        mode = str(mode or "").strip().lower()
+        if mode not in sandbox.EXT_FS_MODES:
+            mode = "follow"
+        if mode == "follow":
+            try:
+                cur = sandbox.status(self.ws, config_store.read_values(self.env_path)).effective
+            except Exception as e:
+                error_log.swallow("harness_gui._ext_mode_text.follow", e)
+                cur = "?"
+            return t("ext.fs.mode.follow", mode=cur)
+        return t(f"ext.fs.mode.{mode}")
+
+    def _refresh_ext_mode_buttons(self):
+        buttons = getattr(self, "_ext_mode_buttons", {}) or {}
+        for key, btn in buttons.items():
+            var = getattr(self, "setting_vars", {}).get(key)
+            mode = str(var.get()).strip().lower() if var is not None else "follow"
+            if mode not in sandbox.EXT_FS_MODES:
+                mode = "follow"
+            try:
+                btn.set_text(f"{self._ext_mode_text(mode)}  ▾")
+            except Exception as e:
+                error_log.swallow("harness_gui._refresh_ext_mode_buttons", e)
+
     def _sandbox_status_display(self, values=None):
         vals = values if values is not None else config_store.read_values(self.env_path)
         st = sandbox.status(self.ws, vals)
@@ -4848,9 +4873,10 @@ class HarnessGUI:
         body.pack(fill="both", expand=True, padx=14, pady=(0, 6))
         perm_page = tk.Frame(body, bg=BG)
         logs_page = tk.Frame(body, bg=BG)
+        plugins_page = tk.Frame(body, bg=BG)
         monitor_page = tk.Frame(body, bg=BG)
         maint_page = tk.Frame(body, bg=BG)
-        for p in (perm_page, logs_page, monitor_page, maint_page):
+        for p in (perm_page, logs_page, plugins_page, monitor_page, maint_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)
 
         # ---- 子页 1：权限 ----
@@ -4917,10 +4943,32 @@ class HarnessGUI:
         self.audit_view.tag_configure("log_even", background=CARD)
         self.audit_view.configure(state="disabled")
 
-        # ---- 子页 2：监控（观察员 + 蜜罐诱饵，独立保存）----
+        # ---- 子页 3：插件（MCP / DSH 开关、管理入口与读写范围，独立保存）----
+        plug_canvas = tk.Canvas(plugins_page, bg=BG, highlightthickness=0, bd=0)
+        plug_sb = tk.Scrollbar(plugins_page, orient="vertical", command=plug_canvas.yview,
+                               width=10, bg=BG, troughcolor=BG, relief="flat",
+                               bd=0, highlightthickness=0)
+        plug_canvas.configure(yscrollcommand=plug_sb.set)
+        plug_sb.pack(side="right", fill="y")
+        plug_canvas.pack(side="left", fill="both", expand=True)
+        plug_content = tk.Frame(plug_canvas, bg=BG)
+        plug_win = plug_canvas.create_window((0, 0), window=plug_content, anchor="nw")
+        plug_content.bind("<Configure>",
+                          lambda e: plug_canvas.configure(scrollregion=plug_canvas.bbox("all")))
+        plug_canvas.bind("<Configure>", lambda e: plug_canvas.itemconfigure(plug_win, width=e.width))
+
+        def _plug_wheel(e):
+            plug_canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
+            return "break"
+        plug_canvas.bind("<MouseWheel>", _plug_wheel)
+        plug_content.bind("<MouseWheel>", _plug_wheel)
+        plug_sb.bind("<MouseWheel>", _plug_wheel)
+        self._build_plugins_page(plug_content)
+
+        # ---- 子页 4：监控（观察员 + 蜜罐诱饵，独立保存）----
         self._build_monitor_page(monitor_page)
 
-        # ---- 子页 3：更新与维护（检查更新 + 清理应用垃圾）----
+        # ---- 子页 5：更新与维护（检查更新 + 清理应用垃圾）----
         maint_canvas = tk.Canvas(maint_page, bg=BG, highlightthickness=0, bd=0)
         maint_sb = tk.Scrollbar(maint_page, orient="vertical", command=maint_canvas.yview,
                                 width=10, bg=BG, troughcolor=BG, relief="flat",
@@ -4942,8 +4990,8 @@ class HarnessGUI:
         maint_sb.bind("<MouseWheel>", _maint_wheel)
         self._build_maintenance_page(maint_content)
 
-        sec_pages = {"perm": perm_page, "monitor": monitor_page,
-                     "logs": logs_page, "maint": maint_page}
+        sec_pages = {"perm": perm_page, "logs": logs_page, "plugins": plugins_page,
+                     "monitor": monitor_page, "maint": maint_page}
         sub_buttons = {}
         def show_sec_sub(key):
             if key not in sec_pages:
@@ -4954,8 +5002,9 @@ class HarnessGUI:
                 b.configure(style=("Settings.SubActive.TButton" if k == key
                                    else "Settings.Sub.TButton"))
         for i, (key, label) in enumerate((("perm", t("security.sub.perm")),
-                                          ("monitor", t("security.sub.monitor")),
                                           ("logs", t("security.sub.logs")),
+                                          ("plugins", t("security.sub.plugins")),
+                                          ("monitor", t("security.sub.monitor")),
                                           ("maint", t("security.sub.maint")))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sec_sub(k), takefocus=0)
@@ -5016,26 +5065,6 @@ class HarnessGUI:
             _row(row)
             ttk.Checkbutton(row, style="Settings.TCheckbutton", text=label,
                             variable=_var(key), onvalue="1", offvalue="0").pack(side="left")
-        # MCP 总开关 + 管理入口
-        mcp_row = tk.Frame(card, bg=CARD)
-        _row(mcp_row)
-        ttk.Checkbutton(mcp_row, style="Settings.TCheckbutton", text=t("perm.allow_mcp"),
-                        variable=_var("HARNESS_ALLOW_MCP"),
-                        onvalue="1", offvalue="0").pack(side="left")
-        self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        # DSH/Cordis 插件兼容层（BETA，实验性，默认关）
-        dsh_row = tk.Frame(card, bg=CARD)
-        _row(dsh_row)
-        ttk.Checkbutton(dsh_row, style="Settings.TCheckbutton",
-                        text=t("perm.allow_dsh_plugins"),
-                        variable=_var("HARNESS_ALLOW_DSH_PLUGINS"),
-                        onvalue="1", offvalue="0").pack(side="left")
-        self._btn(dsh_row, t("dsh.manage"), self._open_dsh_window,
-                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        _hint(tk.Label(card, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
-                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
-                       anchor="w"))
         # 只读命令自动放行（默认关）
         auto_row = tk.Frame(card, bg=CARD)
         _row(auto_row)
@@ -5129,6 +5158,126 @@ class HarnessGUI:
         save_row = tk.Frame(card, bg=CARD)
         _row(save_row, pady=(4, 14))
         self._btn(save_row, t("perm.save"), self._save_permissions_settings,
+                  kind="accent", parent_bg=CARD, radius=10, padx=16, pady=7,
+                  font=(UI_FONT, 10, "bold")).pack(side="right")
+
+    def _build_plugins_page(self, page: tk.Frame):
+        """安全 → 插件：MCP / DSH 开关、管理入口与读写范围（独立保存）。"""
+        if not hasattr(self, "setting_vars"):
+            self.setting_vars = {}
+        if not hasattr(self, "setting_entries"):
+            self.setting_entries = {}
+        card = tk.Frame(page, bg=CARD)
+        card.pack(side="top", fill="x")
+        card.columnconfigure(1, weight=1)
+        r = [0]
+
+        def _var(key):
+            var = self.setting_vars.get(key)
+            if var is None:
+                var = tk.StringVar(value=config_store.DEFAULTS[key])
+                self.setting_vars[key] = var
+            return var
+
+        def _section(title):
+            ttk.Label(card, text=title, style="Settings.Section.TLabel").grid(
+                row=r[0], column=0, columnspan=2, sticky="w", padx=20, pady=(16, 4))
+            tk.Frame(card, bg=LINE, height=1).grid(
+                row=r[0] + 1, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 6))
+            r[0] += 2
+
+        def _row(widget, pady=5):
+            widget.grid(row=r[0], column=0, columnspan=2, sticky="ew",
+                        padx=20, pady=pady)
+            r[0] += 1
+
+        def _hint(widget, pady=(2, 4)):
+            widget.grid(row=r[0], column=0, columnspan=2, sticky="w",
+                        padx=20, pady=pady)
+            r[0] += 1
+
+        _section(t("plugins.section"))
+        # MCP 总开关 + 管理入口
+        mcp_row = tk.Frame(card, bg=CARD)
+        _row(mcp_row)
+        ttk.Checkbutton(mcp_row, style="Settings.TCheckbutton", text=t("perm.allow_mcp"),
+                        variable=_var("HARNESS_ALLOW_MCP"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(mcp_row, t("mcp.manage"), self._open_mcp_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        _hint(tk.Label(card, text=t("perm.allow_mcp_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+        # DSH/Cordis 插件兼容层（BETA，实验性，默认关）
+        dsh_row = tk.Frame(card, bg=CARD)
+        _row(dsh_row)
+        ttk.Checkbutton(dsh_row, style="Settings.TCheckbutton",
+                        text=t("perm.allow_dsh_plugins"),
+                        variable=_var("HARNESS_ALLOW_DSH_PLUGINS"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        self._btn(dsh_row, t("dsh.manage"), self._open_dsh_window,
+                  parent_bg=CARD, radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
+        _hint(tk.Label(card, text=t("perm.allow_dsh_plugins_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+        # MCP / DSH 读写范围：跟随主 agent / strict / narrow / off
+        ext_row = tk.Frame(card, bg=CARD)
+        _row(ext_row)
+        self._ext_mode_buttons = {}
+        for _key, _label_key in (("HARNESS_MCP_FS_MODE", "perm.ext_mode_mcp"),
+                                 ("HARNESS_DSH_FS_MODE", "perm.ext_mode_dsh")):
+            ttk.Label(ext_row, text=t(_label_key),
+                      style="Settings.Field.TLabel").pack(side="left")
+            _var(_key)
+            menu = tk.Menu(ext_row, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                           activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                           bd=0, relief="flat")
+            holder: dict = {}
+
+            def _pick(v, k=_key):
+                self.setting_vars[k].set(v)
+                self._refresh_ext_mode_buttons()
+                try:
+                    self.root.focus_set()
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._build_plugins_page.ext_mode", e)
+
+            for _v in ("follow", "strict", "narrow", "off"):
+                _menu_label = (t("ext.fs.mode.follow_menu") if _v == "follow"
+                               else t(f"ext.fs.mode.{_v}"))
+                menu.add_command(label=_menu_label,
+                                 command=lambda v=_v, pk=_pick: pk(v))
+
+            def _popup(m=menu, h=holder):
+                btn = h.get("btn")
+                if btn is None:
+                    return
+                try:
+                    m.tk_popup(btn.winfo_rootx(),
+                               btn.winfo_rooty() + btn.winfo_height())
+                finally:
+                    m.grab_release()
+
+            btn = self._btn(ext_row, "", _popup, parent_bg=CARD,
+                            radius=8, padx=10, pady=4, font=(UI_FONT, 10))
+            try:
+                btn.configure(takefocus=0)
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._build_plugins_page.ext_mode_btn", e)
+            holder["btn"] = btn
+            btn.pack(side="left", padx=(6, 18))
+            self._ext_mode_buttons[_key] = btn
+        self._refresh_ext_mode_buttons()
+        _hint(tk.Label(card, text=t("perm.ext_fs_mode_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+        _hint(tk.Label(card, text=t("plugins.warning"), bg=CARD, fg=WARN_FG,
+                       font=(UI_FONT, 9), justify="left", wraplength=860, anchor="w"),
+              pady=(3, 12))
+
+        save_row = tk.Frame(card, bg=CARD)
+        _row(save_row, pady=(4, 14))
+        self._btn(save_row, t("plugins.save"), self._save_plugins_settings,
                   kind="accent", parent_bg=CARD, radius=10, padx=16, pady=7,
                   font=(UI_FONT, 10, "bold")).pack(side="right")
 
@@ -7945,9 +8094,14 @@ class HarnessGUI:
         sbx = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
         if sbx is not None and str(sbx.get()).strip().lower() not in ("off", "narrow", "strict"):
             sbx.set("strict")
+        for _k in ("HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE"):
+            _v = self.setting_vars.get(_k)
+            if _v is not None and str(_v.get()).strip().lower() not in sandbox.EXT_FS_MODES:
+                _v.set("follow")
         try:
             self._update_sandbox_rows()
             self._refresh_sandbox_status()
+            self._refresh_ext_mode_buttons()
         except Exception as e:
             error_log.swallow("harness_gui._load_settings", e)
 
@@ -7978,6 +8132,7 @@ class HarnessGUI:
         security_keys = {
             "HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_SKILL_WRITE",
             "HARNESS_ALLOW_WEB_FETCH", "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
+            "HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE", "HARNESS_EXT_ENV_ALLOW",
             "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
             "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS", "HARNESS_SANDBOX_EXTRA_DIRS",
             "HARNESS_POISON_GUARD", "HARNESS_POISON_REVIEWER",
@@ -8050,7 +8205,6 @@ class HarnessGUI:
                for k in config_store.DEFAULTS}
         for k in ("HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC",
                   "HARNESS_ALLOW_SKILL_WRITE", "HARNESS_ALLOW_WEB_FETCH",
-                  "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
                   "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
                   "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS",
                   "HARNESS_SANDBOX_EXTRA_DIRS"):
@@ -8082,8 +8236,53 @@ class HarnessGUI:
         try:
             self._refresh_sandbox_status()
             self._update_sandbox_rows()
+            self._refresh_ext_mode_buttons()
         except Exception as e:
             error_log.swallow("harness_gui._save_permissions_settings.sandbox_status", e)
+        self._toast(t("toast.config_ok", p=path))
+
+    def _save_plugins_settings(self):
+        """安全 → 插件：只保存 MCP/DSH 开关与读写范围，不覆盖其它设置。"""
+        if self._busy_guard():
+            return
+        try:
+            current_vals = config_store.read_values(self.env_path)
+        except Exception:
+            current_vals = {}
+        new = {k: str(current_vals.get(k, config_store.DEFAULTS[k]))
+               for k in config_store.DEFAULTS}
+        for k in ("HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
+                  "HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE"):
+            var = self.setting_vars.get(k)
+            if var is not None:
+                new[k] = var.get().strip()
+        for _k in ("HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE"):
+            if str(new.get(_k) or "").strip().lower() not in sandbox.EXT_FS_MODES:
+                new[_k] = "follow"
+        try:
+            path = config_store.save_values(new, self.env_path)
+            self.agent.set_permissions(
+                config_store.enabled(new, "HARNESS_FULL_ACCESS"),
+                config_store.enabled(new, "HARNESS_ALLOW_EXEC"),
+                allow_skill_write=config_store.enabled(new, "HARNESS_ALLOW_SKILL_WRITE"),
+                allow_web_fetch=config_store.enabled(new, "HARNESS_ALLOW_WEB_FETCH"),
+                allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
+                allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
+                allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
+                block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
+            try:
+                self.agent.refresh_poison_sources()
+            except Exception as e2:
+                error_log.swallow("harness_gui._save_plugins_settings.poison_sources", e2)
+        except Exception as e:
+            self._toast(t("toast.config_fail", e=f"{type(e).__name__}: {str(e)[:160]}"),
+                        error=True)
+            return
+        self._render_audit()
+        try:
+            self._refresh_ext_mode_buttons()
+        except Exception as e:
+            error_log.swallow("harness_gui._save_plugins_settings.refresh", e)
         self._toast(t("toast.config_ok", p=path))
 
     def _save_monitor_settings(self):

@@ -30,6 +30,7 @@ from proc_tree import kill_process_tree, popen_kwargs
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -90,9 +91,26 @@ def _login_shell_path() -> str:
         return val
 
 
-def augmented_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """子进程环境：os.environ + 登录 shell PATH + 常见 bin 目录 + 配置里的 env。"""
-    env = dict(os.environ)
+def augmented_env(extra: dict[str, str] | None = None,
+                  allow: set[str] | list[str] | tuple[str, ...] = ()) -> dict[str, str]:
+    """MCP 子进程环境：清洗后的 os.environ + 登录 shell PATH + 常见 bin 目录 + 显式 env。
+
+    默认按 sandbox.sanitize_env 剔除 key/token/secret 等敏感变量；确实需要继承的
+    变量名可用 HARNESS_EXT_ENV_ALLOW 或 mcp.json 里的 env_allow 显式保留。
+    mcp.json 的 env 是在清洗后叠加的，因此 server 自己声明的变量不会被过滤。
+    """
+    src = dict(os.environ)
+    try:
+        import sandbox
+        allowed = set(str(x) for x in (allow or ())) | sandbox.extension_env_allow()
+        src, _removed = sandbox.sanitize_env(src, allowed)
+    except Exception as e:
+        error_log.swallow("mcp_client.augmented_env", e)
+        keep = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
+                "SYSTEMROOT", "COMSPEC", "APPDATA", "LOCALAPPDATA", "LANG",
+                "LC_ALL", "TERM", "SHELL"}
+        src = {k: v for k, v in src.items() if k.upper() in keep}
+    env = dict(src)
     parts: list[str] = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
     for p in (_login_shell_path().split(os.pathsep) + list(_COMMON_BIN)):
         p = p.strip()
@@ -115,7 +133,10 @@ class MCPServer:
                  env: dict[str, str] | None = None, cwd: str | None = None,
                  log_dir: Path | None = None, startup_timeout: float = 30.0,
                  request_timeout: float = 120.0,
-                 on_log: Callable[[str], None] | None = None):
+                 on_log: Callable[[str], None] | None = None,
+                 ws: Path | None = None,
+                 env_allow: list[str] | None = None,
+                 fs_mode: str | None = None):
         self.name = str(name)
         self.command = str(command)
         self.args = [str(a) for a in (args or [])]
@@ -125,6 +146,10 @@ class MCPServer:
         self.startup_timeout = float(startup_timeout)
         self.request_timeout = float(request_timeout)
         self._on_log = on_log
+        self.ws = Path(ws).resolve() if ws else None
+        self.env_allow = [str(x) for x in (env_allow or [])]
+        self.fs_mode_override = str(fs_mode).strip().lower() if fs_mode else ""
+        self._sandbox: Any = None
 
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
@@ -188,13 +213,70 @@ class MCPServer:
             self._tools = []
             self._tools_stale = False
         self._prepare_log()
-        self._log(f"starting: {self.command} {' '.join(self.args)}")
+        raw_argv = [self.command] + self.args
+        cmd_argv = raw_argv
+        sbx: Any = None
+        child_env = augmented_env(self.env, allow=self.env_allow)
+        if self.ws is not None:
+            try:
+                import sandbox
+                mode = self.fs_mode_override
+                if mode not in sandbox.EXT_FS_MODES:
+                    mode = sandbox.extension_fs_mode("HARNESS_MCP_FS_MODE")
+                extra_read: list[Path] = []
+                cmd_path = Path(self.command).expanduser()
+                resolved = str(cmd_path) if cmd_path.is_absolute() else ""
+                if not resolved:
+                    found = shutil.which(self.command, path=child_env.get("PATH"))
+                    resolved = found or ""
+                if resolved:
+                    rp = Path(resolved).expanduser()
+                    try:
+                        rp = rp.resolve()
+                    except OSError:
+                        pass
+                    if rp.exists():
+                        extra_read.append(rp if rp.is_dir() else rp.parent)
+                # 兼容 `python3 /some/dir/server.py` 一类入口：把 args 中真实存在的
+                # 文件（脚本/配置）加入只读路径；不把父目录整体放行。
+                for arg in self.args:
+                    cand = str(arg).strip()
+                    if not cand:
+                        continue
+                    if cand.startswith("-"):
+                        if "=" not in cand:
+                            continue
+                        cand = cand.split("=", 1)[1].strip()
+                    if not cand or cand.startswith("-"):
+                        continue
+                    ap = Path(cand).expanduser()
+                    if not ap.is_absolute():
+                        base = Path(self.cwd).expanduser() if self.cwd else Path.cwd()
+                        ap = base / ap
+                    try:
+                        arp = ap.resolve()
+                    except OSError:
+                        continue
+                    if arp.is_file():
+                        extra_read.append(arp)
+                cmd_argv, sbx = sandbox.wrap_extension_argv(
+                    raw_argv, self.ws, mode=mode, extra_read_paths=extra_read)
+            except Exception as e:
+                msg = (f"MCP 路径保护初始化失败：{type(e).__name__}: {str(e)[:200]}。"
+                       f"可在「安全 → 插件」调整 MCP 读写范围后重试。")
+                self._set_error(msg)
+                raise MCPError(msg) from e
+        with self._lock:
+            self._sandbox = sbx
+        sbx_note = (f" [sandbox={sbx.effective}/{sbx.provider}]"
+                    if sbx is not None and sbx.effective != "off" else "")
+        self._log(f"starting: {self.command} {' '.join(self.args)}{sbx_note}")
         try:
             proc = subprocess.Popen(
-                [self.command] + self.args,
+                cmd_argv,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
-                cwd=self.cwd or None, env=augmented_env(self.env),
+                cwd=self.cwd or None, env=child_env,
                 **popen_kwargs())   # 独立进程组/会话 → 可精确杀整棵树
         except FileNotFoundError as e:
             self._set_error(f"找不到可执行文件 {self.command!r}（{e}）。"
@@ -521,6 +603,14 @@ class MCPServer:
                 "server_info": dict(self._server_info),
                 "protocol": self._protocol_version,
                 "instructions": self._instructions,
+                "fs_mode": (self._sandbox.requested
+                            if self._sandbox is not None else ""),
+                "fs_isolation": (self._sandbox.effective
+                                 if self._sandbox is not None else ""),
+                "sandbox_provider": (self._sandbox.provider
+                                     if self._sandbox is not None else ""),
+                "sandbox_detail": (self._sandbox.detail
+                                   if self._sandbox is not None else ""),
             }
 
 

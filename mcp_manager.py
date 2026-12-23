@@ -153,6 +153,9 @@ class MCPManager:
                 d.get("cwd") or "",
                 log_dir=self._log_dir,
                 on_log=self._on_log,
+                ws=self.ws,
+                env_allow=list(d.get("env_allow") or []),
+                fs_mode=str(d.get("fs_mode") or ""),
             )
             self._servers[name] = srv
             return srv
@@ -214,7 +217,10 @@ class MCPManager:
             return srv.status()
         self._cache_tools(name, st.get("tool_defs") or [])
         self._audit("mcp.start", {"server": name, "pid": st.get("pid"),
-                                  "tools": len(st.get("tools") or [])})
+                                  "tools": len(st.get("tools") or []),
+                                  "fs_mode": st.get("fs_mode", ""),
+                                  "fs_isolation": st.get("fs_isolation", ""),
+                                  "sandbox_provider": st.get("sandbox_provider", "")})
         return self.status(name)
 
     def stop(self, name: str, reason: str = "user") -> dict:
@@ -237,7 +243,10 @@ class MCPManager:
             return self.status(name)
         self._cache_tools(name, st.get("tool_defs") or [])
         self._audit("mcp.start", {"server": name, "pid": st.get("pid"),
-                                  "reason": "restart"})
+                                  "reason": "restart",
+                                  "fs_mode": st.get("fs_mode", ""),
+                                  "fs_isolation": st.get("fs_isolation", ""),
+                                  "sandbox_provider": st.get("sandbox_provider", "")})
         return self.status(name)
 
     def start_enabled(self) -> list[dict]:
@@ -355,6 +364,8 @@ class MCPManager:
             "log_path": "", "command": d.get("command", ""),
             "args": list(d.get("args") or []), "server_info": {},
             "protocol": "", "instructions": "",
+            "fs_mode": "", "fs_isolation": "", "sandbox_provider": "",
+            "sandbox_detail": "",
         }
         st["enabled"] = bool(d.get("enabled"))
         st["allowed_tools"] = self.allowed_tools(name)

@@ -159,14 +159,25 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
 
 # ---------------------------------------------------------------- L0
 _SECRET_NAME_RE = re.compile(
-    r"(?i)(api[_-]?key|access[_-]?key|secret|token|passw|credential|"
+    r"(?i)(api[_-]?key|access[_-]?key|secret|token|passw|passphrase|credential|"
     r"private[_-]?key|encryption[_-]?key|authorization|cookie|"
-    r"npm_config__?auth)")
-# 变量名不敏感但值里带凭据：URL 的 user:pass@、Bearer、key=value。
+    r"npm_config__?auth|(?:^|[_-])auth(?:$|[_-])|_pwd(?:$|_))")
+# 裸 *_KEY 后缀（DASHSCOPE_KEY / OPENAI_KEY 等）；GPG_KEY / SIGNING_KEY 等公钥类保留。
+_BARE_KEY_RE = re.compile(r"(?i)(?:^|_)key$")
+_PUBLIC_KEY_NAMES = {"GPG_KEY", "SIGNING_KEY", "PUBLIC_KEY"}
+# 凭据/密钥路径类变量：扩展子进程不应继承用户配置的密钥文件位置。
+_CREDENTIAL_PATH_NAMES = {
+    "PGPASSFILE", "AWS_CONFIG_FILE", "DOCKER_CONFIG", "KUBECONFIG", "NETRC",
+    "GPG_AGENT_INFO", "GNUPGHOME", "NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE",
+    "ID_RSA_PATH", "AZURE_CONFIG_DIR", "CLOUDSDK_CONFIG", "KRB5CCNAME",
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+}
+# 变量名不敏感但值里带凭据：URL 的 [user]:pass@（用户名可为空）、Bearer、key=value。
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)(?:[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"
+    r"(?i)(?:[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@"
     r"|\bbearer\s+\S+"
-    r"|(?:password|passwd|secret|token|api[_-]?key)\s*=\s*\S+)")
+    r"|(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|"
+    r"accountkey|auth(?:orization)?)\s*=\s*\S+)")
 _SECRET_EXACT = {
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DASHSCOPE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
@@ -191,7 +202,12 @@ def sanitize_env(env: dict[str, str] | None = None,
     for key in list(src):
         if key in allowed:
             continue
-        if (key in _SECRET_EXACT or _SECRET_NAME_RE.search(key)
+        upper = str(key).upper()
+        public_key = (upper in _PUBLIC_KEY_NAMES or upper.endswith("_PUBLIC_KEY"))
+        bare_key = (not public_key) and bool(_BARE_KEY_RE.search(str(key)))
+        if (upper in _SECRET_EXACT or upper in _CREDENTIAL_PATH_NAMES
+                or _SECRET_NAME_RE.search(str(key))
+                or bare_key
                 or _SECRET_VALUE_RE.search(str(src.get(key, "")))):
             src.pop(key, None)
             removed += 1
@@ -526,8 +542,13 @@ def extra_dirs_errors(ws: Path, entries: list[dict] | None = None,
 
 
 def strict_sandbox_plan(ws: Path, env_path: str | Path | None = None,
-                        extra_entries: list[dict] | None = None) -> dict:
-    """Unix strict 模式（仅工作区 + 专用临时目录 + 额外授权文件夹）的纯逻辑计划。"""
+                        extra_entries: list[dict] | None = None,
+                        extra_read_paths: list[str | Path] | None = None) -> dict:
+    """Unix strict 模式（仅工作区 + 专用临时目录 + 额外授权文件夹）的纯逻辑计划。
+
+    extra_read_paths 供 MCP/DSH 严格模式自动放行扩展自身运行所需的只读路径
+    （例如 DSH 插件目录、MCP 本地脚本所在目录），不授予写权限。
+    """
     ws_r = _real(ws)
     workspace = ws_r / "workspace"
     temp = _strict_temp_dir()
@@ -544,6 +565,30 @@ def strict_sandbox_plan(ws: Path, env_path: str | Path | None = None,
         {"path": str(workspace), "rights": "M", "why": "workspace"},
         {"path": str(temp), "rights": "M", "why": "temp"},
     ] + extra_grants
+    protected = [_real(p) for p in list(paths["read_deny"]) + list(paths["write_deny"])]
+    for raw in extra_read_paths or []:
+        raw_s = str(raw or "").strip()
+        if not raw_s:
+            continue
+        p = _real(raw_s)
+        if not p.exists():
+            continue
+        # 不自动授予以受保护路径为根或位于其中的路径
+        if any(p == dp or _under(p, dp) for dp in protected):
+            continue
+        # 文件入口只放行文件本身（literal / 单文件 ro-bind），不把整个父目录
+        # （例如用户家目录）放进允许列表；目录入口按目录只读放行。
+        is_dir = p.is_dir()
+        target = p
+        if any(target == Path(g["path"]) or _under(target, Path(g["path"]))
+               for g in grants):
+            continue
+        if any(str(target) == g["path"] for g in grants):
+            continue
+        ent = {"path": str(target), "rights": "RX", "why": "ext_read"}
+        if not is_dir:
+            ent["kind"] = "file"
+        grants.append(ent)
     deny_list: list[str] = []
     for p in list(paths["read_deny"]) + list(paths["write_deny"]):
         rp = str(_real(p))
@@ -1276,6 +1321,103 @@ def materialize_launch(argv: list[str], ws: Path, st: SandboxStatus,
     return launcher, _cleanup
 
 
+def _ext_raw(values: dict | None, key: str, default: str = "") -> str:
+    if values is not None:
+        return str(values.get(key, default) or "").strip()
+    return str(os.environ.get(key, default) or "").strip()
+
+
+EXT_FS_MODES = ("follow", "strict", "narrow", "off")
+
+
+def extension_fs_mode(key: str, values: dict | None = None) -> str:
+    """读取 MCP/DSH 读写范围模式：follow / strict / narrow / off，非法值回 follow。"""
+    raw = _ext_raw(values, key, "follow").lower()
+    return raw if raw in EXT_FS_MODES else "follow"
+
+
+def extension_env_allow(values: dict | None = None) -> set[str]:
+    """MCP/DSH 子进程显式保留的环境变量名（来自 HARNESS_EXT_ENV_ALLOW）。"""
+    raw = _ext_raw(values, "HARNESS_EXT_ENV_ALLOW", "")
+    return {x.strip() for x in re.split(r"[,;\s]+", raw) if x.strip()}
+
+
+def _ext_exec_values(values: dict | None) -> dict:
+    return {
+        "HARNESS_EXEC_SANDBOX": _ext_raw(values, "HARNESS_EXEC_SANDBOX", "strict"),
+        "HARNESS_SANDBOX_BWRAP": _ext_raw(values, "HARNESS_SANDBOX_BWRAP", ""),
+    }
+
+
+def extension_sandbox(ws: Path, env_path: str | Path | None = None,
+                      values: dict | None = None,
+                      mode: str | None = None) -> SandboxStatus:
+    """MCP/DSH 子进程的路径保护模式。
+
+    * follow：跟随主 agent 的执行沙箱（HARNESS_EXEC_SANDBOX 的 effective 值）；
+    * strict：仅工作区、专用临时目录、额外授权文件夹与运行时（扩展专用只读路径也可加入）；
+    * narrow（默认）：普通用户文件/家目录/缓存/工作区可读写，只拒绝应用敏感路径；
+    * off：用户显式取消 MCP/DSH 读写区域限制。
+    Windows 暂不接入扩展进程的模式隔离（避免 AppContainer 允许列表阻断正常工作）。
+    """
+    mode = str(mode or "follow").strip().lower()
+    if mode not in EXT_FS_MODES:
+        mode = "follow"
+    if sys.platform.startswith("win"):
+        return SandboxStatus(mode, "off", "none",
+                             "not implemented on Windows for MCP/DSH yet")
+    if mode == "off":
+        return SandboxStatus("off", "off", "none",
+                             "MCP/DSH read-write restriction disabled by user")
+    if mode == "follow":
+        main = status(ws, _ext_exec_values(values))
+        if main.effective in ("strict", "narrow") and main.provider in ("seatbelt", "bwrap"):
+            return SandboxStatus("follow", main.effective, main.provider,
+                                 f"follow main agent ({main.effective}: {main.detail})",
+                                 bwrap_path=main.bwrap_path)
+        if main.effective == "off" and main.requested == "off":
+            return SandboxStatus("follow", "off", "none",
+                                 "follow main agent (main exec sandbox is off)")
+        return SandboxStatus("follow", "off", "none",
+                             f"follow main agent unavailable: {main.detail}")
+    # strict / narrow
+    if sys.platform == "darwin":
+        exe = "/usr/bin/sandbox-exec"
+        if os.path.isfile(exe) and os.access(exe, os.X_OK):
+            detail = ("macOS seatbelt strict (workspace + allowed folders only)"
+                      if mode == "strict" else
+                      "macOS seatbelt narrow (normal user files allowed; app-sensitive paths denied)")
+            return SandboxStatus(mode, mode, "seatbelt", detail)
+        return SandboxStatus(mode, "off", "none", "sandbox-exec not found")
+    if sys.platform.startswith("linux"):
+        override = _ext_raw(values, "HARNESS_SANDBOX_BWRAP", "")
+        path = override or shutil.which("bwrap") or ""
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            if _bwrap_works(path):
+                detail = ("bubblewrap strict (workspace + allowed folders only)"
+                          if mode == "strict" else
+                          "bubblewrap narrow (normal user files allowed; app-sensitive paths masked)")
+                return SandboxStatus(mode, mode, "bwrap", detail, bwrap_path=path)
+            return SandboxStatus(mode, "off", "none",
+                                 "bubblewrap present but unusable (unprivileged userns?)")
+        return SandboxStatus(mode, "off", "none",
+                             "bubblewrap not found (install bubblewrap or set HARNESS_SANDBOX_BWRAP)")
+    return SandboxStatus(mode, "off", "none", "no path sandbox on this platform")
+
+
+def wrap_extension_argv(argv: list[str], ws: Path, env_path: str | Path | None = None,
+                        values: dict | None = None, mode: str | None = None,
+                        extra_read_paths: list[str | Path] | None = None
+                        ) -> tuple[list[str], SandboxStatus]:
+    """按 MCP/DSH 读写模式包装进程 argv；返回 (argv, 状态)。"""
+    raw = [str(a) for a in argv]
+    st = extension_sandbox(ws, env_path, values, mode)
+    if st.effective == "off" or st.provider not in ("seatbelt", "bwrap"):
+        return raw, st
+    return wrap_argv(raw, ws, st, env_path,
+                     extra_read_paths=extra_read_paths), st
+
+
 def status(ws: Path, values: dict | None = None) -> SandboxStatus:
     values = values or {}
     requested = str(values.get("HARNESS_EXEC_SANDBOX", "strict") or "strict").strip().lower()
@@ -1363,9 +1505,10 @@ def _mac_strict_ro_roots() -> list[str]:
 
 
 def sbpl_profile_strict(ws: Path, env_path: str | Path | None = None,
-                        extra_entries: list[dict] | None = None) -> str:
+                        extra_entries: list[dict] | None = None,
+                        extra_read_paths: list[str | Path] | None = None) -> str:
     """strict 模式 seatbelt profile：默认拒绝所有文件读写，仅放行工作区/临时目录/运行时/额外授权。"""
-    plan = strict_sandbox_plan(ws, env_path, extra_entries)
+    plan = strict_sandbox_plan(ws, env_path, extra_entries, extra_read_paths)
     if plan["errors"]:
         raise SandboxConfigError("; ".join(plan["errors"]))
     q = _sbpl_quote
@@ -1389,10 +1532,13 @@ def sbpl_profile_strict(ws: Path, env_path: str | Path | None = None,
     for r in plan["runtime_roots"]:
         lines.append(f'(allow file-read* (subpath "{q(r)}"))')
     for g in plan["grants"]:
+        gp = _sbpl_quote(g["path"])
         if g["rights"] == "M":
-            lines.append(f'(allow file-read* file-write* (subpath "{q(g["path"])}"))')
+            lines.append(f'(allow file-read* file-write* (subpath "{gp}"))')
+        elif g.get("kind") == "file":
+            lines.append(f'(allow file-read* (literal "{gp}"))')
         else:
-            lines.append(f'(allow file-read* (subpath "{q(g["path"])}"))')
+            lines.append(f'(allow file-read* (subpath "{gp}"))')
     # 受保护路径/递归禁止文件夹放在最后 → 覆盖上面的 allow
     for p in plan["deny_paths"]:
         lines.append(f'(deny file-read* file-write* (subpath "{q(p)}"))')
@@ -1469,10 +1615,11 @@ def _bwrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
 
 def _bwrap_strict_argv(argv: list[str], ws: Path, st: SandboxStatus,
                        env_path: str | Path | None = None,
-                       extra_entries: list[dict] | None = None) -> list[str]:
+                       extra_entries: list[dict] | None = None,
+                       extra_read_paths: list[str | Path] | None = None) -> list[str]:
     """strict 模式 bwrap：空根 + 只读系统目录 + 工作区/临时目录/额外授权 + /tmp tmpfs。"""
     assert st.bwrap_path
-    plan = strict_sandbox_plan(ws, env_path, extra_entries)
+    plan = strict_sandbox_plan(ws, env_path, extra_entries, extra_read_paths)
     if plan["errors"]:
         raise SandboxConfigError("; ".join(plan["errors"]))
     args = [st.bwrap_path, "--die-with-parent", "--unshare-pid"]
@@ -1507,7 +1654,8 @@ def _bwrap_strict_argv(argv: list[str], ws: Path, st: SandboxStatus,
 
 
 def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
-              env_path: str | Path | None = None) -> list[str]:
+              env_path: str | Path | None = None,
+              extra_read_paths: list[str | Path] | None = None) -> list[str]:
     """按 status.effective 包装 argv；不可用/关闭时原样返回。
 
     严格模式（strict，Unix）：按 allowlist 构造 seatbelt/bwrap 参数；
@@ -1519,13 +1667,14 @@ def wrap_argv(argv: list[str], ws: Path, st: SandboxStatus,
         return argv
     if st.provider == "seatbelt":
         if st.effective == "strict":
-            profile = sbpl_profile_strict(ws, env_path)
+            profile = sbpl_profile_strict(ws, env_path, extra_read_paths=extra_read_paths)
         else:
             profile = sbpl_profile(ws, env_path)
         return ["/usr/bin/sandbox-exec", "-p", profile] + argv
     if st.provider == "bwrap":
         if st.effective == "strict":
-            return _bwrap_strict_argv(argv, ws, st, env_path)
+            return _bwrap_strict_argv(argv, ws, st, env_path,
+                                      extra_read_paths=extra_read_paths)
         return _bwrap_argv(argv, ws, st, env_path)
     if st.provider in ("appcontainer", "restricted"):
         return argv

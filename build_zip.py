@@ -7,7 +7,7 @@
   * 按 .gitattributes 的 eol 规则转换文本换行（*.bat/*.cmd/*.ps1/*.vbs 必须 CRLF），
     避免 Windows 批处理因 LF 换行出现标签/括号/for 解析异常；
   * 附带无本机路径的 build_info.json；
-  * 固定 zip 时间戳，便于核对哈希。
+  * 固定 zip 时间戳与 build_info.built_at（取 commit 时间 UTC），便于核对哈希。
 """
 from __future__ import annotations
 
@@ -38,9 +38,32 @@ def _eol_for(path: str) -> str:
     return val if val in ("crlf", "lf") else ""
 
 
-def normalize_eol(data: bytes, eol: str) -> bytes:
-    """按 gitattributes eol 规则转换文本换行（仅用于文本文件）。"""
+_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".icns", ".tif", ".tiff",
+    ".pdf", ".zip", ".gz", ".tar", ".bz2", ".xz", ".7z", ".rar",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".m4a", ".wav", ".ogg", ".webm", ".mov", ".avi",
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".class", ".jar", ".pyc", ".pyo",
+    ".sqlite", ".db", ".psd", ".sketch",
+}
+
+
+def _is_binary(path: str, data: bytes) -> bool:
+    if Path(path).suffix.lower() in _BINARY_EXTS:
+        return True
+    # NUL 字节是可靠的二进制信号；也保护 UTF-16 等含 NUL 的文本不被换行改写。
+    return b"\x00" in data
+
+
+def normalize_eol(data: bytes, eol: str, path: str = "") -> bytes:
+    """按 gitattributes eol 规则转换文本换行（仅用于文本文件）。
+
+    注意：`* text=auto eol=lf` 会让 `git check-attr eol` 对 PNG/ICO/ICNS 也返回 lf；
+    因此必须跳过二进制（否则会把图标数据里的 0x0D 字节改成 0x0A，破坏文件）。
+    """
     if eol not in ("crlf", "lf"):
+        return data
+    if _is_binary(path, data):
         return data
     text = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     if eol == "crlf":
@@ -52,7 +75,7 @@ def build(output: Path | None = None) -> Path:
     commit = _git("rev-parse", "HEAD").strip()
     tree = _git("rev-parse", "HEAD^{tree}").strip()
     ts = int(_git("log", "-1", "--format=%ct").strip())
-    built_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    built_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
     info = {
         "app_name": app_meta.APP_NAME,
         "version": app_meta.APP_VERSION,
@@ -78,7 +101,7 @@ def build(output: Path | None = None) -> Path:
             blob = _git("show", "HEAD:packaging/README_EN_light.md", binary=True)
         else:
             blob = _git("show", f"HEAD:{path}", binary=True)
-        blob = normalize_eol(blob, _eol_for(path))
+        blob = normalize_eol(blob, _eol_for(path), path)
         entries.append((path, mode_s, blob))
     entries.append(("build_info.json", "100644", info_bytes))
     entries.sort(key=lambda x: x[0])
@@ -87,7 +110,8 @@ def build(output: Path | None = None) -> Path:
         output = ROOT.parent / f"LocalHarnessv{app_meta.APP_VERSION}.zip"
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    lt = time.localtime(ts)
+    # 用 UTC 拆 DOS 时间戳，避免同一 commit 在不同时区重建得到不同 zip 哈希。
+    lt = time.gmtime(ts)
     date_time = (lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as z:
         for path, mode_s, blob in entries:

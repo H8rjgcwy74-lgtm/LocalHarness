@@ -6,8 +6,8 @@
 
 - `web_fetch`：仅公网 http(s)，受 SSRF 与关键词闸门约束（见「技术细节 → 配置参考」）；
 - 代码/命令行执行：`run_bash`（Windows 为 `run_cmd`），shell 本身可联网，靠逐条确认 + 执行沙箱（L0/L1）约束；
-- MCP（BETA）：server 以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「MCP 工具接口」）；
-- DSH 插件（BETA，实验性）：独立 Node sidecar 加载 DSH/Cordis 插件，以你的账户权限运行，不受执行沙箱、工作区与禁区限制（见「DSH / Cordis 插件兼容层」）。
+- MCP（BETA）：server 以你的账户权限运行，默认跟随主 agent 执行沙箱（follow）+ 环境清洗，可在安全 → 插件选择读写范围 follow/strict/narrow/off（见「MCP 工具接口」）；
+- DSH 插件（BETA，实验性）：独立 Node sidecar 加载 DSH/Cordis 插件，默认同样跟随主 agent 执行沙箱 + 环境清洗，`workspace` 服务仅限 `workspace/` 子目录；可在安全 → 插件选择读写范围（见「DSH / Cordis 插件兼容层」）。
 
 **开源许可**：[GNU AGPL-3.0](LICENSE)（GNU Affero General Public License v3.0）。
 
@@ -337,7 +337,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 ## MCP 工具接口（BETA，默认关）
 
-通用 MCP（Model Context Protocol）接口：让 agent 调用**本地 stdio MCP server** 提供的工具。总开关 `HARNESS_ALLOW_MCP` 默认 `0`，在「设置」tab 勾选后生效；开关旁有「MCP 工具管理」按钮。
+通用 MCP（Model Context Protocol）接口：让 agent 调用**本地 stdio MCP server** 提供的工具。总开关 `HARNESS_ALLOW_MCP` 默认 `0`，在「安全」→「插件」勾选后生效；旁边有「MCP 工具管理」按钮。
 
 **配置**：与 `.env` 同级的 `mcp.json`（权限 0600，**agent 不可读写**，同属禁区）。格式：
 
@@ -358,6 +358,8 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 ```
 
 - `enabled`：MCP 总开关打开时是否自动启动这个 server。
+- `env`：额外环境变量（清洗后叠加，server 自己声明的变量不会被过滤）。
+- `env_allow`（可选）：需要从宿主环境继承的变量名列表；默认会清洗密钥类变量（`HARNESS_EXT_ENV_ALLOW` + 该列表）。
 - `allowed_tools`：**只有这里为 `true` 的工具才会注册给 agent**。server 新发现的工具默认不在表里（默认不勾），必须在管理窗里手动勾，勾选即写回 `mcp.json`。**没有数量上限**，界面只把"已勾 N 个"作为信息展示，不做任何拦截。
 - `tools_cache`：程序自动维护的工具清单缓存（name / description / inputSchema），server 没运行时也能在管理窗里看到并勾选。
 
@@ -375,11 +377,13 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 
 **依赖**：零新增依赖——客户端是自带的极简 stdio 实现（`mcp_client.py` / `mcp_manager.py`），不引入官方 `mcp` SDK（它会拖进 starlette / uvicorn / pyjwt 等一串服务端依赖，且进程 pid 藏在 anyio task group 里不好强杀）。server 自己需要它的运行时：`npx` 要 Node、`uvx` 要 uv，找不到可执行文件时给出明确报错。打包成 app 从 Finder 启动时 PATH 很短，程序会自动补一次登录 shell 的 PATH + 常见 bin 目录。
 
-**局限**：MCP server 以你的账户权限运行，工作区限制、禁区目录、skills 只读对它**都不适用**。本项目不假装能约束它，只保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到。
+**读写范围与用户选择**：MCP / DSH 分别由 `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` 控制，可选 `follow | strict | narrow | off`，**默认 `follow`**：跟随主 agent 执行沙箱。`narrow` 普通用户文件、家目录与工作区仍可读写，只屏蔽 `.env`、审计/会话/日志、`mcp.json`/`plugins.json`、程序源码写入等敏感路径；`strict` 仅允许工作区、临时目录与额外授权文件夹（自动只读放行 DSH 插件目录、应用脚本目录和 MCP 本地脚本文件；外部依赖/缓存需加入额外授权文件夹），`off` 全放开。环境清洗默认剔除密钥类变量。单个 MCP server 可在 `mcp.json` 用 `fs_mode` 覆盖。Windows 暂未接入扩展路径模式。
+
+**局限**：MCP server 仍是以你的账户权限运行的外部进程；窄口径路径保护不是完整沙箱（不拦网络与普通家目录文件）。本项目保证：只注册你勾的工具、每次都要你点头、结果不当指令、配置与日志 agent 碰不到，并默认加敏感路径拒绝与环境清洗。
 
 ## DSH / Cordis 插件兼容层（BETA，实验性，默认关）
 
-v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风格的 Cordis 插件**（导出 `apply(ctx)` / 默认导出对象或 `Service` 子类）运行在独立的 Node sidecar 中，通过 `ctx.tools.register(defineTool(...))` 注册的工具会出现在 LocalHarness 工具列表中。总开关 `HARNESS_ALLOW_DSH_PLUGINS` 默认 `0`，在「安全」→「权限」勾选后生效；旁边「管理 DSH 插件（BETA）…」可在 GUI 里添加本地插件目录、启用/停用与重新加载。
+v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风格的 Cordis 插件**（导出 `apply(ctx)` / 默认导出对象或 `Service` 子类）运行在独立的 Node sidecar 中，通过 `ctx.tools.register(defineTool(...))` 注册的工具会出现在 LocalHarness 工具列表中。总开关 `HARNESS_ALLOW_DSH_PLUGINS` 默认 `0`，在「安全」→「插件」勾选后生效；旁边「管理 DSH 插件（BETA）…」可在 GUI 里添加本地插件目录、启用/停用与重新加载。
 
 **前置条件**：系统需已安装 Node.js（不随应用打包；可用环境变量 `LOCAL_HARNESS_NODE` / `HARNESS_NODE` 指定可执行文件路径）。只支持 Node 可直接加载的 JavaScript 插件（`.mjs/.js/.cjs` 或 `package.json` 指向已构建 JS 的包）；TypeScript 源码需先构建，不支持 UI 扩展点、远程插件或未导出 `apply` 的模块。
 
@@ -411,7 +415,7 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 4. 工具对模型暴露名为 `dsh_<plugin>_<tool>`（只留 `[A-Za-z0-9_-]`、≤64 字符、重名自动加后缀）
 5. 审计 `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error`（入参与结果只记长度 + SHA256）
 
-**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行，没有内核沙箱，也不受执行沙箱、工作区限制和禁止文件夹约束，也能读取其账户权限内可读的文件（包括 `.env`）；环境已按 `sanitize_env` 清洗，但只加载你信任的插件。** 兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
+**进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护 + 环境清洗，`ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 暂未接入扩展路径模式。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
 
 ## 配置参考（媒体 / 语音 / 权限 / 任务）
 

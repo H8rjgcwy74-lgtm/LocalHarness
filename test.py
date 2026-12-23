@@ -5572,6 +5572,180 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(data["error"], "deps_failed")
 
 
+class ExtensionSandboxTests(Base):
+    """MCP/DSH 外部进程：窄口径路径保护 + 用户可取消 + 环境清洗。"""
+
+    def test_extension_modes_and_wrap(self):
+        import sandbox
+        st_off = sandbox.extension_sandbox(self.ws, mode="off")
+        self.assertEqual(st_off.effective, "off")
+        argv, st2 = sandbox.wrap_extension_argv(["/bin/true"], self.ws, mode="off")
+        self.assertEqual(st2.effective, "off")
+        self.assertEqual(argv, ["/bin/true"])
+        st_narrow = sandbox.extension_sandbox(self.ws, mode="narrow")
+        self.assertIn(st_narrow.effective, ("narrow", "off"))
+        if st_narrow.effective == "narrow":
+            argv_n, _ = sandbox.wrap_extension_argv(["/bin/true"], self.ws, mode="narrow")
+            self.assertNotEqual(argv_n, ["/bin/true"])
+        st_strict = sandbox.extension_sandbox(self.ws, mode="strict")
+        self.assertIn(st_strict.effective, ("strict", "off"))
+        if st_strict.effective == "strict":
+            argv_s, _ = sandbox.wrap_extension_argv(["/bin/true"], self.ws, mode="strict")
+            self.assertNotEqual(argv_s, ["/bin/true"])
+            plan = sandbox.strict_sandbox_plan(self.ws)
+            self.assertTrue(plan["workspace"])
+        # follow：跟随主 agent 执行沙箱的实际模式
+        with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "off"}, clear=False):
+            st_follow_off = sandbox.extension_sandbox(self.ws, mode="follow")
+            self.assertEqual(st_follow_off.effective, "off")
+            self.assertIn("follow main agent", st_follow_off.detail)
+        with mock.patch.dict(os.environ, {"HARNESS_EXEC_SANDBOX": "narrow"}, clear=False):
+            st_follow_n = sandbox.extension_sandbox(self.ws, mode="follow")
+            self.assertEqual(st_follow_n.effective, st_narrow.effective)
+            self.assertIn("follow main agent", st_follow_n.detail)
+        # strict 的扩展只读路径：插件/本地脚本目录获得 RX 授权，受保护路径不会误放行
+        plugin_dir = pathlib.Path(tempfile.mkdtemp(prefix="lh_ext_plugin_"))
+        try:
+            plan = sandbox.strict_sandbox_plan(self.ws, extra_read_paths=[plugin_dir])
+            hit = [g for g in plan["grants"] if g["path"] == str(plugin_dir.resolve())]
+            self.assertEqual(len(hit), 1)
+            self.assertEqual(hit[0]["rights"], "RX")
+            plan2 = sandbox.strict_sandbox_plan(self.ws, extra_read_paths=[self.ws / "audit"])
+            self.assertFalse(any(g["path"] == str((self.ws / "audit").resolve())
+                                 for g in plan2["grants"]))
+        finally:
+            shutil.rmtree(plugin_dir, ignore_errors=True)
+
+    def test_mcp_env_is_scrubbed_but_explicit_env_and_allow_work(self):
+        import mcp_client
+        fake_env = {
+            "MY_TEST_SECRET_TOKEN": "super-secret-value",
+            "MY_TEST_ALLOWED_TOKEN": "allowed-value",
+            "HARNESS_EXT_ENV_ALLOW": "MY_TEST_ALLOWED_TOKEN",
+        }
+        with mock.patch.dict(os.environ, fake_env, clear=False):
+            env = mcp_client.augmented_env({
+                "MCP_CONFIG_API_KEY": "explicit-config-value",
+            })
+            self.assertNotIn("MY_TEST_SECRET_TOKEN", env)
+            self.assertNotIn("super-secret-value", " ".join(str(v) for v in env.values()))
+            self.assertEqual(env.get("MY_TEST_ALLOWED_TOKEN"), "allowed-value")
+            self.assertEqual(env.get("MCP_CONFIG_API_KEY"), "explicit-config-value")
+            self.assertTrue(env.get("PATH"))
+
+    def test_mcp_server_narrow_sandbox_works_end_to_end(self):
+        """真实子进程跑一遍 MCP 握手/工具调用；narrow/strict/off 三种读写范围。"""
+        import mcp_client
+        import sandbox
+        st = sandbox.extension_sandbox(self.ws, mode="narrow")
+        wdir = self.ws / "workspace"
+        wdir.mkdir(parents=True, exist_ok=True)
+        d = self.ws / "audit"
+        d.mkdir(parents=True, exist_ok=True)
+        secret = d / "secret.txt"
+        secret.write_text("AUDIT_SECRET", encoding="utf-8")
+        inside = wdir / "inside.txt"
+        inside.write_text("WORKSPACE_OK", encoding="utf-8")
+        normal_dir = pathlib.Path(tempfile.mkdtemp(prefix="lh_mcp_normal_"))
+        normal = normal_dir / "work.txt"
+        normal.write_text("NORMAL_OK", encoding="utf-8")
+        # 脚本放在工作区外：strict 必须通过 args 识别脚本文件并只读放行该文件，
+        # 但同目录的 normal.txt 仍应不可读。
+        script = normal_dir / "fake_mcp.py"
+        script.write_text(r'''
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    method = msg.get("method", "")
+    if method == "initialize":
+        res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+               "serverInfo": {"name": "fake"}}
+    elif method == "tools/list":
+        res = {"tools": [{
+            "name": "read_text", "description": "read a file",
+            "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
+                            "required": ["path"]}}]}
+    elif method == "tools/call":
+        p = msg["params"]["arguments"]["path"]
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                text = f.read()
+            res = {"content": [{"type": "text", "text": text}], "isError": False}
+        except Exception as e:
+            res = {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+''', encoding="utf-8")
+        srv = mcp_client.MCPServer(
+            "fake", sys.executable, [str(script)], ws=self.ws,
+            log_dir=self.ws / "mcp_logs", startup_timeout=20.0, request_timeout=20.0,
+            fs_mode="narrow")
+        self.addCleanup(srv.shutdown)
+        srv.start()
+        st_ok = srv.status()
+        self.assertEqual(st_ok["state"], "ready")
+        self.assertEqual(st_ok["fs_isolation"], st.effective)
+        normal_res = srv.call_tool("read_text", {"path": str(normal)})
+        self.assertTrue(normal_res["ok"], normal_res)
+        self.assertIn("NORMAL_OK", normal_res["text"])
+        blocked = srv.call_tool("read_text", {"path": str(secret)})
+        if st.effective == "narrow":
+            self.assertTrue(blocked["is_error"])
+            self.assertNotIn("AUDIT_SECRET", blocked["text"])
+        else:
+            # Windows/无可用沙箱时记录为 off，但环境清洗/确认/审计仍生效
+            self.assertTrue(blocked["text"])
+        srv.shutdown()
+        # 用户显式取消读写区域限制后，同一 server 可以读取受保护路径
+        with mock.patch.dict(os.environ, {"HARNESS_MCP_FS_MODE": "off"}, clear=False):
+            srv2 = mcp_client.MCPServer(
+                "fake2", sys.executable, [str(script)], ws=self.ws,
+                log_dir=self.ws / "mcp_logs", startup_timeout=20.0, request_timeout=20.0)
+            self.addCleanup(srv2.shutdown)
+            srv2.start()
+            self.assertEqual(srv2.status()["fs_isolation"], "off")
+            self.assertEqual(srv2.status()["fs_mode"], "off")
+            free = srv2.call_tool("read_text", {"path": str(secret)})
+            self.assertTrue(free["ok"], free)
+            self.assertIn("AUDIT_SECRET", free["text"])
+            srv2.shutdown()
+        # strict 模式：工作区内可读，外部普通文件与敏感路径都被拒
+        st_strict = sandbox.extension_sandbox(self.ws, mode="strict")
+        if st_strict.effective == "strict":
+            with mock.patch.dict(os.environ, {"HARNESS_MCP_FS_MODE": "strict"}, clear=False):
+                srv3 = mcp_client.MCPServer(
+                    "fake3", sys.executable, [str(script)], ws=self.ws,
+                    log_dir=self.ws / "mcp_logs", startup_timeout=20.0, request_timeout=20.0)
+                self.addCleanup(srv3.shutdown)
+                srv3.start()
+                self.assertEqual(srv3.status()["fs_isolation"], "strict")
+                ok_in = srv3.call_tool("read_text", {"path": str(inside)})
+                self.assertTrue(ok_in["ok"], ok_in)
+                self.assertIn("WORKSPACE_OK", ok_in["text"])
+                out = srv3.call_tool("read_text", {"path": str(normal)})
+                self.assertTrue(out["is_error"], out)
+                self.assertNotIn("NORMAL_OK", out["text"])
+                sec = srv3.call_tool("read_text", {"path": str(secret)})
+                self.assertTrue(sec["is_error"], sec)
+                self.assertNotIn("AUDIT_SECRET", sec["text"])
+                srv3.shutdown()
+        shutil.rmtree(normal_dir, ignore_errors=True)
+
+    def test_dsh_manager_workspace_is_workspace_subdir(self):
+        import dsh_plugin_manager as dm
+        m = dm.DSHPluginManager(self.ws, cfg_path=self.ws / "plugins.json",
+                                logs=self.ws / "plugin_logs", auto_start=False)
+        self.assertEqual(m.workspace, self.ws / "workspace")
+        self.assertEqual(dm._host_env().get("PATH", "") != "", True)
+
+
 class DSHPluginCompatTests(Base):
     """DSH/Cordis 插件兼容层（实验性）：Node 不可用时跳过。"""
 
@@ -5769,13 +5943,15 @@ export function apply(ctx) {
   }));
 }
 ''', encoding="utf-8")
-        (self.ws / "inside.txt").write_text("INSIDE_OK", encoding="utf-8")
+        wdir = self.ws / "workspace"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "inside.txt").write_text("INSIDE_OK", encoding="utf-8")
         outside_dir = pathlib.Path(tempfile.mkdtemp(prefix="lh_dsh_out_"))
         outside = outside_dir / "secret.txt"
         outside.write_text("OUTSIDE_SECRET", encoding="utf-8")
         try:
-            os.symlink(outside, self.ws / "escape.txt")
-            os.symlink(outside_dir, self.ws / "escape_dir")
+            os.symlink(outside, wdir / "escape.txt")
+            os.symlink(outside_dir, wdir / "escape_dir")
         except (OSError, NotImplementedError) as e:
             self.skipTest(f"symlinks unavailable: {e}")
         cfg = self.ws / "plugins.json"
@@ -5800,14 +5976,14 @@ export function apply(ctx) {
         # 悬空软链（目标不存在且在工作区外）不得写入外部
         outside_new = outside_dir / "created_by_escape.txt"
         self.assertFalse(outside_new.exists())
-        os.symlink(outside_new, self.ws / "dangling.txt")
+        os.symlink(outside_new, wdir / "dangling.txt")
         wr = live.call(pid, "write_file", {"path": "dangling.txt", "data": "PWNED_DANGLING"})
         self.assertFalse(wr["ok"], wr)
         self.assertNotIn("PWNED", wr["text"])
         self.assertFalse(outside_new.exists())
         ok_w = live.call(pid, "write_file", {"path": "normal_write.txt", "data": "OK_WRITE"})
         self.assertTrue(ok_w["ok"], ok_w)
-        self.assertEqual((self.ws / "normal_write.txt").read_text(encoding="utf-8"), "OK_WRITE")
+        self.assertEqual((wdir / "normal_write.txt").read_text(encoding="utf-8"), "OK_WRITE")
         # 字段级 description 被包裹为不可信数据（注入串仍在，但带 nonce 边界与声明）
         audit = get_audit(self.ws)
         tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
@@ -6827,6 +7003,14 @@ class PoisonGuardTests(Base):
         self.assertEqual(config_store.DEFAULTS["HARNESS_POISON_ALLOW_CLOUD"], "0")
         self.assertNotIn("BETA", i18n.TEXT["perm.poison_guard"]["zh"])
         self.assertNotIn("BETA", i18n.TEXT["perm.poison_guard"]["en"])
+        self.assertEqual(config_store.DEFAULTS["HARNESS_MCP_FS_MODE"], "follow")
+        self.assertEqual(config_store.DEFAULTS["HARNESS_DSH_FS_MODE"], "follow")
+        self.assertIn("HARNESS_EXT_ENV_ALLOW", config_store.DEFAULTS)
+        self.assertIn("perm.ext_fs_mode_hint", i18n.TEXT)
+        self.assertIn("ext.fs.mode.follow", i18n.TEXT)
+        self.assertIn("ext.fs.mode.strict", i18n.TEXT)
+        self.assertIn("ext.fs.mode.narrow", i18n.TEXT)
+        self.assertIn("ext.fs.mode.off", i18n.TEXT)
 
 
 class MediaSleepTests(Base):
@@ -7255,6 +7439,8 @@ class GuiSmokeTests(unittest.TestCase):
         ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_monitor_ws_"))
         envp = str(pathlib.Path(ud) / ".env")
         old_lang = i18n.current()
+        old_modes = {k: os.environ.get(k) for k in
+                     ("HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE")}
         try:
             i18n.set_lang("zh", None, persist=False)
             agent = hc.Agent(ws, hc.LocalConfig())
@@ -7263,10 +7449,15 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertEqual(gui.tab_buttons["audit"].cget("text"), "安 全")
             self.assertEqual(gui._security_sub, "perm")
             self.assertIn("perm", gui._security_pages)
+            self.assertEqual(list(gui._security_pages.keys()),
+                             ["perm", "logs", "plugins", "monitor", "maint"])
             self.assertEqual(i18n.t("security.sub.perm"), "权限")
-            self.assertEqual(i18n.t("security.sub.monitor"), "监控")
             self.assertEqual(i18n.t("security.sub.logs"), "日志")
+            self.assertEqual(i18n.t("security.sub.plugins"), "插件")
+            self.assertEqual(i18n.t("security.sub.monitor"), "监控")
             self.assertEqual(i18n.t("security.sub.maint"), "更新与维护")
+            gui._show_security_sub("plugins")
+            self.assertEqual(gui._security_sub, "plugins")
             gui._show_security_sub("monitor")
             self.assertEqual(gui._security_sub, "monitor")
             self.assertIsInstance(gui._monitor_reviewer_btn, hg.RoundWidget)
@@ -7308,8 +7499,36 @@ class GuiSmokeTests(unittest.TestCase):
             gui._save_settings()
             saved = config_store.read_values(envp)
             self.assertEqual(saved.get("HARNESS_POISON_GUARD"), "1")
+            # MCP/DSH 读写范围默认 follow；安全→插件可切换 follow/strict/narrow/off
+            self.assertIn("HARNESS_MCP_FS_MODE", gui.setting_vars)
+            self.assertIn("HARNESS_DSH_FS_MODE", gui.setting_vars)
+            self.assertEqual(gui.setting_vars["HARNESS_MCP_FS_MODE"].get(), "follow")
+            self.assertEqual(gui.setting_vars["HARNESS_DSH_FS_MODE"].get(), "follow")
+            self.assertTrue(hasattr(gui, "_ext_mode_buttons"))
+            self.assertIn("HARNESS_MCP_FS_MODE", gui._ext_mode_buttons)
+            self.assertIsInstance(gui._ext_mode_buttons["HARNESS_MCP_FS_MODE"], hg.RoundWidget)
+            self.assertIn("跟随主 agent", gui._ext_mode_buttons["HARNESS_MCP_FS_MODE"]._text)
+            gui.setting_vars["HARNESS_MCP_FS_MODE"].set("strict")
+            gui.setting_vars["HARNESS_DSH_FS_MODE"].set("narrow")
+            gui._save_settings()
+            saved = config_store.read_values(envp)
+            self.assertEqual(saved.get("HARNESS_MCP_FS_MODE"), "follow")
+            self.assertEqual(saved.get("HARNESS_DSH_FS_MODE"), "follow")
+            gui._save_permissions_settings()
+            saved = config_store.read_values(envp)
+            self.assertEqual(saved.get("HARNESS_MCP_FS_MODE"), "follow")
+            self.assertEqual(saved.get("HARNESS_DSH_FS_MODE"), "follow")
+            gui._save_plugins_settings()
+            saved = config_store.read_values(envp)
+            self.assertEqual(saved.get("HARNESS_MCP_FS_MODE"), "strict")
+            self.assertEqual(saved.get("HARNESS_DSH_FS_MODE"), "narrow")
         finally:
             i18n.set_lang(old_lang, None, persist=False)
+            for _k, _old in old_modes.items():
+                if _old is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _old
             for p in (ws, pathlib.Path(ud)):
                 shutil.rmtree(p, ignore_errors=True)
             try:
@@ -8319,5 +8538,141 @@ class MultiSessionGuiTests(unittest.TestCase):
         gui._replay_live_for_view()
         self.assertIn("最终答复", gui.chat.get("1.0", "end"))
         self.assertNotIn("部分", gui.chat.get("1.0", "end"))
+class ReviewFixes20261223Tests(Base):
+    """2026-12-23 审查报告：zip 二进制/EOL、环境清洗、strict 宽度、审计边界。"""
+
+    def test_build_zip_normalize_keeps_binary(self):
+        import build_zip
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\r\n\x00\r"
+        self.assertEqual(build_zip.normalize_eol(png, "lf", "assets/logo.png"), png)
+        # 即使后缀未知，含 NUL 也按二进制原样保留
+        self.assertEqual(build_zip.normalize_eol(b"abc\r\n\x00\r", "lf", "blob.dat"),
+                         b"abc\r\n\x00\r")
+        # 文本仍按 gitattributes 规则转换
+        self.assertEqual(build_zip.normalize_eol(b"a\r\nb\rc", "lf", "a.txt"), b"a\nb\nc")
+        self.assertEqual(build_zip.normalize_eol(b"a\r\nb", "crlf", "start.bat"),
+                         b"a\r\nb")
+        # 伪 ICO/ICNS 扩展名也跳过
+        self.assertEqual(build_zip.normalize_eol(b"\r\n" * 10, "lf", "assets/logo.icns"),
+                         b"\r\n" * 10)
+
+    def test_sanitize_env_covers_bare_key_passphrase_pwd_auth_and_empty_user_url(self):
+        import sandbox
+        env, removed = sandbox.sanitize_env({
+            "PATH": "/bin",
+            "DASHSCOPE_KEY": "x", "OPENAI_KEY": "x",
+            "GPG_PASSPHRASE": "x", "MY_PWD": "x", "AUTH_HEADER": "x",
+            "REDIS_URL": "redis://:pw@host:6379/0",
+            "AZURE_CONN": "AccountKey=secretvalue;Endpoint=x",
+            "ssh_auth_sock": "/tmp/agent.sock",
+            "PGPASSFILE": "/home/u/.pgpass", "KUBECONFIG": "/home/u/.kube/config",
+            "NETRC": "/home/u/.netrc", "AWS_CONFIG_FILE": "/home/u/.aws/config",
+            "DOCKER_CONFIG": "/home/u/.docker", "GNUPGHOME": "/home/u/.gnupg",
+            "NPM_CONFIG_USERCONFIG": "/home/u/.npmrc",
+            "PIP_CONFIG_FILE": "/home/u/pip.conf",
+            "ID_RSA_PATH": "/home/u/.ssh/id_rsa",
+            "PWD": "/home/user",
+            "PUBLIC_KEY": "PUBLIC", "GPG_KEY": "PUBLIC", "SIGNING_KEY": "PUBLIC",
+        }, [])
+        for k in ("DASHSCOPE_KEY", "OPENAI_KEY", "GPG_PASSPHRASE", "MY_PWD",
+                  "AUTH_HEADER", "REDIS_URL", "AZURE_CONN", "ssh_auth_sock",
+                  "PGPASSFILE", "KUBECONFIG", "NETRC", "AWS_CONFIG_FILE",
+                  "DOCKER_CONFIG", "GNUPGHOME", "NPM_CONFIG_USERCONFIG",
+                  "PIP_CONFIG_FILE", "ID_RSA_PATH"):
+            self.assertNotIn(k, env, k)
+        self.assertIn("PWD", env)
+        self.assertIn("PUBLIC_KEY", env)
+        self.assertIn("GPG_KEY", env)
+        self.assertIn("SIGNING_KEY", env)
+        self.assertEqual(removed, 17)
+
+    def test_strict_extra_read_file_grants_only_file_not_parent(self):
+        import sandbox
+        d = pathlib.Path(tempfile.mkdtemp(prefix="lh_ext_file_"))
+        try:
+            entry = d / "entry.js"
+            entry.write_text("export default 1\n", encoding="utf-8")
+            (d / "sibling-secret.txt").write_text("SIBLING_SECRET", encoding="utf-8")
+            plan = sandbox.strict_sandbox_plan(self.ws, extra_read_paths=[entry])
+            hit = [g for g in plan["grants"] if g["path"] == str(entry.resolve())]
+            self.assertEqual(len(hit), 1)
+            self.assertEqual(hit[0]["rights"], "RX")
+            self.assertEqual(hit[0].get("kind"), "file")
+            self.assertFalse(any(g["path"] == str(d.resolve()) for g in plan["grants"]))
+            profile = sandbox.sbpl_profile_strict(self.ws, extra_read_paths=[entry])
+            self.assertIn(f'(literal "{entry.resolve()}")', profile)
+            self.assertNotIn(f'(subpath "{d.resolve()}")', profile)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_audit_tail_sync_handles_record_larger_than_256k(self):
+        import audit_log
+        a1 = audit_log.AuditLogger(self.ws)
+        try:
+            a1.log("t.small", data={"n": 1})
+            a2 = audit_log.AuditLogger(self.ws)
+            try:
+                # a2 已初始化后，a1 追加一条 >256KB 的记录（模拟跨进程写入）
+                a1.log("t.big", data={"blob": "A" * 300000})
+                a2.log("t.after", data={"n": 2})
+            finally:
+                try:
+                    a2.db.close()
+                except Exception as e:
+                    error_log.swallow("test.ReviewFixes.audit.close2", e)
+            recs = read_events(self.ws, 10)
+            self.assertEqual([r["seq"] for r in recs], [1, 2, 3])
+            self.assertTrue(verify_chain(self.ws)["ok"])
+        finally:
+            try:
+                a1.db.close()
+            except Exception as e:
+                error_log.swallow("test.ReviewFixes.audit.close1", e)
+
+    def test_fresh_empty_audit_writes_seq0_anchor_and_recovers(self):
+        import audit_log
+        import audit_integrity
+        ws2 = pathlib.Path(tempfile.mkdtemp(prefix="lh_audit_fresh_"))
+        try:
+            a1 = audit_log.AuditLogger(ws2)
+            try:
+                ap = audit_integrity.anchor_path(ws2)
+                self.assertTrue(ap.exists())
+                anchor = audit_integrity.read_anchor(ws2)
+                self.assertEqual(anchor["seq"], 0)
+                self.assertTrue(audit_integrity.verify_anchor(anchor, a1._key)[0])
+            finally:
+                try:
+                    a1.db.close()
+                except Exception as e:
+                    error_log.swallow("test.ReviewFixes.audit.close3", e)
+            # 模拟“首次建立锚点前崩溃”后重启：不应永久 anchor broken
+            a2 = audit_log.AuditLogger(ws2)
+            try:
+                self.assertFalse(a2._anchor_broken)
+                self.assertFalse(a2.integrity_status()["degraded"])
+                a2.log("fresh.first")
+                self.assertTrue(verify_chain(ws2)["ok"])
+            finally:
+                try:
+                    a2.db.close()
+                except Exception as e:
+                    error_log.swallow("test.ReviewFixes.audit.close4", e)
+        finally:
+            shutil.rmtree(ws2, ignore_errors=True)
+
+    def test_init_workspace_audit_files_are_owner_only(self):
+        if os.name == "nt":
+            self.skipTest("POSIX mode bits only")
+        ws2 = pathlib.Path(tempfile.mkdtemp(prefix="lh_init_ws_"))
+        try:
+            hc.init_workspace(str(ws2))
+            for name in ("calls.jsonl", "events.jsonl", "warnings.log"):
+                mode = (ws2 / "audit" / name).stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"{name}: {oct(mode)}")
+        finally:
+            shutil.rmtree(ws2, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

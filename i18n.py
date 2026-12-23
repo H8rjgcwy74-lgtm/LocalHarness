@@ -94,15 +94,36 @@ TEXT: dict[str, dict[str, str]] = {
                                 "en": "POSIX only; pipes, redirects, globs, ~ and paths outside the workspace are refused; everything else still asks."},
     "perm.allow_mcp": {"zh": "允许 agent 调用 MCP 工具（BETA；只注册你勾选的工具，每次调用都需你确认）",
                        "en": "Allow the agent to call MCP tools (BETA; only tools you tick are registered, every call needs your confirmation)"},
+    "perm.allow_mcp_hint": {"zh": "MCP server 以你的账户权限运行；默认跟随主 agent 执行沙箱（follow），环境变量会清洗密钥类变量。只注册你勾选的工具，每次调用仍需确认，返回结果按不可信数据处理。",
+                            "en": "MCP servers run with your account privileges; by default they follow the main agent's exec sandbox (follow), and secret-like environment variables are scrubbed. Only ticked tools are registered, every call needs confirmation, and results are treated as untrusted data."},
+    "plugins.section": {"zh": "MCP 与 DSH 插件", "en": "MCP & DSH plugins"},
+    "plugins.save": {"zh": "保存插件设置", "en": "Save plugin settings"},
+    "plugins.warning": {"zh": "修改会在保存后对之后启动/重启的 MCP server / DSH sidecar 生效；运行中的进程需要手动重启才会采用新的读写范围。",
+                        "en": "Changes apply to MCP servers / DSH sidecars started or restarted after saving; running processes must be restarted to adopt the new read/write scope."},
     "mcp.manage": {"zh": "管理 MCP 工具（BETA）…", "en": "Manage MCP tools (BETA)…"},
     "mcp.title": {"zh": "MCP 工具管理（BETA）", "en": "MCP tools (BETA)"},
-    "mcp.warn": {"zh": "⚠ BETA 功能。MCP server 是以你的账户权限运行的外部进程：不受执行沙箱约束，工作区限制、禁区目录、"
-                       "skills 只读对它都不适用。只有你勾选的工具才会注册给 agent，"
+    "mcp.warn": {"zh": "⚠ BETA 功能。MCP server 是以你的账户权限运行的外部进程。默认跟随主 agent 的执行沙箱（follow）并清洗环境变量；"
+                       "可在 安全 → 插件 选择 MCP 读写范围（follow/strict/narrow/off）。只有你勾选的工具才会注册给 agent，"
                        "每次调用仍需你确认；返回结果一律当作不可信数据。",
-                 "en": "⚠ BETA feature. An MCP server is an external process running with your account privileges, outside the exec sandbox: "
-                       "workspace limits, forbidden paths and read-only skills do NOT apply to it. "
+                 "en": "⚠ BETA feature. An MCP server is an external process running with your account privileges. "
+                       "By default it follows the main agent's exec sandbox (follow), and secret-like environment variables are scrubbed. "
+                       "Choose the MCP read/write scope (follow/strict/narrow/off) in Security → Plugins. "
                        "Only tools you tick are registered, every call still needs your confirmation, "
                        "and results are always treated as untrusted data."},
+    "perm.ext_mode_mcp": {"zh": "MCP 读写范围", "en": "MCP read/write scope"},
+    "perm.ext_mode_dsh": {"zh": "DSH 读写范围", "en": "DSH read/write scope"},
+    "ext.fs.mode.follow": {"zh": "跟随主 agent（当前 {mode}）", "en": "Follow main agent (currently {mode})"},
+    "ext.fs.mode.follow_menu": {"zh": "跟随主 agent 执行沙箱", "en": "Follow main agent's exec sandbox"},
+    "ext.fs.mode.strict": {"zh": "strict（仅工作区 + 许可文件夹）", "en": "strict (workspace + allowed folders only)"},
+    "ext.fs.mode.narrow": {"zh": "narrow（只拦应用敏感路径）", "en": "narrow (deny app-sensitive paths only)"},
+    "ext.fs.mode.off": {"zh": "off（全放开，不限制）", "en": "off (unrestricted)"},
+    "perm.ext_fs_mode_hint": {"zh": "默认 follow：跟随主 agent 的执行沙箱（HARNESS_EXEC_SANDBOX）。可改为 narrow（普通用户文件与工作区仍可读写，只拦截 .env、审计/会话/日志、MCP/DSH 配置和程序源码写入等敏感路径）、"
+                                      "strict（仅工作区、专用临时目录与额外授权文件夹；需要访问外部项目或缓存的 MCP/DSH 可在权限页添加额外授权文件夹）或 off（完全放开）。"
+                                      "修改对之后启动或重启的 MCP server / DSH sidecar 生效；单独 server 可在 mcp.json 用 fs_mode 覆盖。"
+                                      "Windows 暂未接入扩展路径模式。",
+                                    "en": "Default follow: follow the main agent's exec sandbox (HARNESS_EXEC_SANDBOX). You can switch to narrow (ordinary user files and the workspace remain accessible; only app-sensitive paths such as .env, audit/sessions/logs, "
+                                      "MCP/DSH configs and program source writes are denied), strict (workspace, dedicated temp folder and extra allowed folders only; add extra folders on the Permissions page when an MCP/DSH tool needs external projects or caches) "
+                                      "or off (unrestricted). Changes apply to MCP servers / DSH sidecars started or restarted afterward; a single MCP server can override with fs_mode in mcp.json. Extension path modes are not wired up on Windows yet."},
     "mcp.path_hint": {"zh": "server 定义在 {p}（agent 写不到这里）。",
                       "en": "Servers are defined in {p} (the agent cannot write there)."},
     "mcp.none": {"zh": "mcp.json 里还没有 server。先按 README 的格式加一个，再点「刷新」。",
@@ -135,12 +156,12 @@ TEXT: dict[str, dict[str, str]] = {
     # ---- DSH/Cordis 插件兼容层（BETA，实验性，默认关）----
     "perm.allow_dsh_plugins": {"zh": "允许 agent 调用 DSH 插件工具（BETA；实验性，每次调用需确认）",
                                "en": "Allow the agent to call DSH plugin tools (BETA; experimental, every call needs confirmation)"},
-    "perm.allow_dsh_plugins_hint": {"zh": "实验性兼容层：插件由独立 Node 进程加载，以你的账户权限运行，不受执行沙箱、工作区与禁区限制；需要系统已安装 Node.js。",
-                                    "en": "Experimental compatibility layer: plugins load in a separate Node process with your account privileges and are not covered by the exec sandbox, workspace limits or blocked folders; Node.js is required."},
+    "perm.allow_dsh_plugins_hint": {"zh": "实验性兼容层：插件由独立 Node 进程加载，以你的账户权限运行。默认跟随主 agent 执行沙箱（follow）并清洗环境变量；插件 workspace 服务仅限 workspace/ 子目录。可在本页下方选择 DSH 读写范围（follow/strict/narrow/off）；需要系统已安装 Node.js。",
+                                    "en": "Experimental compatibility layer: plugins load in a separate Node process with your account privileges. By default they follow the main agent's exec sandbox (follow) and environment variables are scrubbed; the plugin workspace service is confined to workspace/. Choose the DSH read/write scope (follow/strict/narrow/off) below; Node.js is required."},
     "dsh.manage": {"zh": "管理 DSH 插件（BETA）…", "en": "Manage DSH plugins (BETA)…"},
     "dsh.title": {"zh": "DSH 插件管理（BETA）", "en": "DSH plugins (BETA)"},
-    "dsh.warn": {"zh": "⚠ BETA 实验性功能。插件由独立 Node 进程加载，以你的账户权限运行：不受执行沙箱、工作区限制和禁止文件夹约束，也无法保证兼容所有 DSH 插件。只加载你信任的插件；每次调用仍需你确认。",
-                 "en": "⚠ BETA experimental feature. Plugins load in a separate Node process with your account privileges: the exec sandbox, workspace limits and blocked folders do NOT apply, and not every DSH plugin is compatible. Only load plugins you trust; every call still needs your confirmation."},
+    "dsh.warn": {"zh": "⚠ BETA 实验性功能。插件由独立 Node 进程加载，以你的账户权限运行。默认跟随主 agent 执行沙箱（follow）并清洗环境变量；插件 workspace 服务仅限 workspace/ 子目录。可在 安全 → 插件 选择 DSH 读写范围；兼容性仍无法覆盖所有 DSH 插件，只加载你信任的插件；每次调用仍需你确认。",
+                 "en": "⚠ BETA experimental feature. Plugins load in a separate Node process with your account privileges. By default they follow the main agent's exec sandbox (follow) and environment variables are scrubbed; the plugin workspace service is confined to workspace/. Choose the DSH read/write scope in Security → Plugins; not every DSH plugin is compatible. Only load plugins you trust; every call still needs your confirmation."},
     "dsh.path_hint": {"zh": "插件定义在 {p}（agent 写不到这里）。", "en": "Plugins are defined in {p} (the agent cannot write there)."},
     "dsh.off": {"zh": "DSH 插件总开关当前关闭：这里可以管理配置，保存总开关后才会真正加载。",
                 "en": "The DSH plugin master switch is off: you can manage config here; plugins load only after saving the switch."},
@@ -372,8 +393,8 @@ TEXT: dict[str, dict[str, str]] = {
     "confirm.allow_anyway": {"zh": "仍然允许", "en": "Allow anyway"},
     "perm.poison_guard": {"zh": "开启疑似被投毒警告（独立观察员 + 蜜罐诱饵，默认开）",
                           "en": "Enable suspected prompt-poisoning warnings (independent observer + canary decoys, on by default)"},
-    "perm.poison_guard_hint": {"zh": "默认开启：仅在会话读过不可信内容（网页/文件/MCP/DSH 等）且即将执行高风险动作时，调用观察员模型判断是否疑似被诱导，命中时把确认条升级为红色警告；蜜罐诱饵命中直接警告。普通读写不会调用观察员；云端观察员仍默认禁止，可在「安全 → 监控」关闭。观察员只是概率性提示，不能替代人工确认。",
-                               "en": "On by default: only after untrusted content was read in this session and a high-risk action is about to run does the observer model assess possible induction and upgrade the confirmation bar to a red warning; canary hits warn directly. Ordinary file reads/writes do not call the observer; the cloud observer stays off by default, and this can be disabled in Security → Monitoring. The observer is advisory only and does not replace confirmation."},
+    "perm.poison_guard_hint": {"zh": "默认开启。受守卫动作执行前由观察员判断是否被不可信内容诱导（普通文件读写不调用）；命中升级为红色警告，结果仅作提示。",
+                               "en": "On by default. Before guarded actions, the observer checks for induction by untrusted content (ordinary file reads/writes do not call it); a hit upgrades the prompt to a red warning. The verdict is advisory only."},
     "field.poison_reviewer": {"zh": "观察员后端", "en": "Observer backend"},
     "field.poison_timeout": {"zh": "评审超时（秒）", "en": "Review timeout (s)"},
     "field.poison_base_url": {"zh": "专用端点", "en": "Dedicated URL"},
@@ -710,8 +731,8 @@ TEXT: dict[str, dict[str, str]] = {
                             "en": "The agent cannot access these folders (file tools, shell and Python are denied); without subfolders only the folder and its direct files are blocked. Changes apply after saving."},
     "perm.sandbox_status": {"zh": "当前执行沙箱：{mode}", "en": "Active exec sandbox: {mode}"},
     "perm.sandbox_mode": {"zh": "执行沙箱模式", "en": "Exec sandbox mode"},
-    "perm.sandbox_hint": {"zh": "Windows 用系统 AppContainer（内核级低权限容器，始终为允许列表模式；不可用时自动降级为读写隔离的受限令牌）；macOS 用 sandbox-exec，Linux 用 bubblewrap。默认 strict，仅允许工作区、专用临时目录与许可文件夹；narrow 改为默认放行、只拒绝受保护路径；off 关闭沙箱。实际生效模式写入执行审计。",
-                          "en": "Windows uses AppContainer (kernel-level low-privilege container, always allowlist mode; falls back to a read/write restricted-token sandbox if unavailable); macOS uses sandbox-exec and Linux uses bubblewrap. strict is the default and allows only the workspace, the dedicated temp folder and permitted folders; narrow allows by default and denies only protected paths; off disables the sandbox. The effective mode is recorded in exec audit events."},
+    "perm.sandbox_hint": {"zh": "strict 仅允许工作区与许可文件夹；narrow 只拒绝受保护路径；off 关闭。Windows 使用 AppContainer/受限令牌。",
+                          "en": "strict allows only the workspace and allowed folders; narrow denies only protected paths; off disables the sandbox. Windows uses AppContainer / restricted token."},
     "sandbox.mode.narrow": {"zh": "narrow（路径级拒绝）", "en": "narrow (path-level denial)"},
     "sandbox.mode.seatbelt": {"zh": "macOS seatbelt（路径级拒绝）", "en": "macOS seatbelt (path-level denial)"},
     "sandbox.mode.bwrap": {"zh": "Linux bubblewrap（mount 命名空间遮蔽）", "en": "Linux bubblewrap (mount namespace masking)"},
@@ -735,8 +756,8 @@ TEXT: dict[str, dict[str, str]] = {
                   "en": "Note: do not choose the workspace or one of its parent folders, or the agent will lose access to the workspace."},
     "perm.sandbox_extra_dirs": {"zh": "沙箱额外授权文件夹（允许访问）",
                                 "en": "Extra folders allowed in the sandbox"},
-    "perm.sandbox_extra_dirs_hint": {"zh": "让 run_cmd / run_python / spawn_job 访问工作区与专用临时目录之外的文件夹：Windows AppContainer 始终生效；macOS / Linux 仅在 strict 模式生效（narrow 模式默认放行家目录，不使用此列表）。只读项可读不可写；保存设置后下次执行生效。不能包含 .env、审计/会话/日志、审计状态目录或程序源码；请勿授权存放凭据的目录（如 ~/.ssh、~/.aws、~/.gitconfig）。",
-                                     "en": "Lets run_cmd / run_python / spawn_job access folders outside the workspace and the dedicated temp folder: always active for Windows AppContainer; on macOS / Linux it is used in strict mode only (narrow allows the home folder by default and ignores this list). Read-only entries cannot be written; changes apply to the next command after saving. Must not contain .env, audit/session/log data, the audit state directory or program source; never grant credential stores such as ~/.ssh, ~/.aws or ~/.gitconfig."},
+    "perm.sandbox_extra_dirs_hint": {"zh": "允许执行类工具与 strict 模式下的 MCP/DSH 访问工作区外的文件夹（Windows 始终生效）。只读项不可写；保存后对下次启动/执行生效。不能包含 .env、审计/会话/日志或程序源码；请勿授权凭据目录（如 ~/.ssh、~/.aws）。",
+                                     "en": "Lets exec tools and strict-mode MCP/DSH access folders outside the workspace (always active on Windows). Read-only entries cannot be written; applies to the next start/command after saving. Must not contain .env, audit/session/log data or program source; never grant credential stores such as ~/.ssh or ~/.aws."},
     "sandbox_extra.title": {"zh": "沙箱额外授权文件夹", "en": "Extra folders allowed in the sandbox"},
     "sandbox_extra.deny_note": {"zh": "注意：narrow 模式下保存的禁止访问文件夹（{n} 项）在 strict 模式下仍然生效（文件工具与已授权目录内的对应子路径会被拒绝）。需要修改请切回 narrow 模式。",
                                 "en": "Note: folders saved as blocked in narrow mode ({n}) remain enforced in strict mode (file tools and matching subpaths inside allowed folders are still denied). Switch back to narrow to edit them."},
@@ -748,8 +769,8 @@ TEXT: dict[str, dict[str, str]] = {
     "sandbox_extra.invalid": {"zh": "无法添加：{e}", "en": "Cannot add: {e}"},
     "sandbox_extra.warn": {"zh": "⚠ 授权后沙箱子进程可以访问这些文件夹（只读项除外）；不能选择包含 .env、审计/会话/日志、审计状态目录或程序源码的上级目录；禁止访问的文件夹始终优先。",
                            "en": "⚠ Sandboxed child processes will be able to access these folders (except read-only entries). Do not choose parent folders that contain .env, audit/session/log data, the audit state directory or program source; blocked folders always take precedence."},
-    "perm.warning": {"zh": "⚠ 禁区始终对 agent 关闭：审计日志 / 会话记录原始文件 / .env 配置文件。关闭开关后恢复默认限制。",
-                     "en": "⚠ Always off-limits to the agent: audit logs / raw session record files / .env config. Turning switches off restores default limits."},
+    "perm.warning": {"zh": "⚠ 审计日志、会话原始文件、.env 始终对 agent 关闭。",
+                     "en": "⚠ Audit logs, raw session files and .env are always off-limits to the agent."},
     # ---- 上下文压缩 + 历史回查 ----
     "section.media": {"zh": "通用与图片（OpenAI 兼容 / 本地 SDXL）",
                       "en": "General & image (OpenAI-compatible / local SDXL)"},
@@ -935,15 +956,16 @@ TEXT: dict[str, dict[str, str]] = {
     # ---- 日志 tab ----
     "logs.title": {"zh": "安 全", "en": "SECURITY"},
     "security.sub.logs": {"zh": "日志", "en": "Logs"},
+    "security.sub.plugins": {"zh": "插件", "en": "Plugins"},
     "security.sub.monitor": {"zh": "监控", "en": "Monitoring"},
     "monitor.section.observer": {"zh": "独立观察员", "en": "Independent observer"},
     "monitor.section.canary": {"zh": "蜜罐诱饵", "en": "Canary decoys"},
-    "monitor.observer_hint": {"zh": "观察员只收到经 nonce 包裹的评审输入：主 agent 当次请求的上下文快照（含注入的长期记忆、会话记忆、上下文摘要、技能目录与消息链，重点检查长期投毒）、不可信来源摘录与待执行动作；无快照时回退有界历史；输入被截断时自动审批会回退手动确认。内容一律按 DATA ONLY 处理；观察员不直接读取文件，结果仅作提示，不能替代人工确认与沙箱。",
-                              "en": "The observer only receives nonce-fenced review input: a snapshot of the main agent's latest model request (including injected long-term memory, session memory, context summaries, skills catalog and the message chain, with special attention to persistent poisoning), untrusted-source excerpts and the pending action; falls back to bounded history when no snapshot exists; truncated review input falls back to manual confirmation instead of auto-approval. All of it is treated as DATA ONLY. It cannot read files directly; its verdict is advisory only and never replaces confirmation or sandboxing."},
-    "monitor.canary_hint": {"zh": "在用户数据区 canary/ 与工作区 .lh-canary/ 放置假凭据文件；待执行参数命中诱饵路径或 token 时直接升级为红色警告，无需调用模型。「重新生成诱饵」会废弃旧 token。",
-                            "en": "Places fake credential files in user-data canary/ and workspace .lh-canary/. A pending action containing a decoy path or token is upgraded to a red warning immediately, without calling a model. Rotate canaries invalidates the old tokens."},
-    "monitor.canary_depends": {"zh": "蜜罐依赖上方「开启疑似被投毒警告」总开关；总开关关闭时不会检查诱饵。",
-                               "en": "Canaries depend on the suspected prompt-poisoning warning switch above; decoys are not checked while that switch is off."},
+    "monitor.observer_hint": {"zh": "评审输入包含主 agent 上下文快照与不可信来源摘录，均按不可信数据处理；观察员不直接读取文件。输入被截断时自动审批会回退手动确认；结果仅作提示。",
+                              "en": "Review input contains the main agent's context snapshot and untrusted-source excerpts, treated as untrusted data; the observer never reads files directly. Truncated input falls back to manual confirmation instead of auto-approval; verdicts are advisory only."},
+    "monitor.canary_hint": {"zh": "在工作区与用户数据区放置假凭据文件；待执行参数命中诱饵时直接红色警告。「重新生成诱饵」会废弃旧 token。",
+                            "en": "Places fake credential files in the workspace and user data area; a decoy hit in pending action arguments triggers a red warning immediately. Rotating canaries invalidates old tokens."},
+    "monitor.canary_depends": {"zh": "蜜罐依赖上方总开关；关闭后不会检查诱饵。",
+                               "en": "Canaries depend on the warning switch above; decoys are not checked while it is off."},
     "monitor.save": {"zh": "保存监控设置", "en": "Save monitoring settings"},
     "perm.save": {"zh": "保存权限设置", "en": "Save permission settings"},
     "refresh": {"zh": "刷新", "en": "Refresh"},

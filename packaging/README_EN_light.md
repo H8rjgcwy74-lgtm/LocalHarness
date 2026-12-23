@@ -6,8 +6,8 @@ There is exactly one outbound channel by default: the restricted `ask_cloud` too
 
 - `web_fetch`: public http(s) only, guarded by SSRF and keyword checks (see Technical Details → Configuration reference);
 - code/shell execution: `run_bash` (`run_cmd` on Windows); the shell itself can reach the network, so it is constrained by per-call confirmation plus the L0/L1 exec sandbox;
-- MCP (BETA): server processes run with your account's privileges, outside the exec sandbox, and are not bound by the workspace or the forbidden paths (see "MCP tool interface");
-- DSH plugins (BETA, experimental): a separate Node sidecar loads DSH/Cordis plugins with your account's privileges, outside the exec sandbox, workspace limits and blocked folders (see "DSH / Cordis plugin compatibility layer").
+- MCP (BETA): server processes run with your account's privileges, following the main agent's exec sandbox by default (follow) plus environment scrubbing; choose the read/write scope follow/strict/narrow/off in Security → Plugins (see "MCP tool interface");
+- DSH plugins (BETA, experimental): a separate Node sidecar loads DSH/Cordis plugins, also following the main agent's exec sandbox by default + scrubbing, and its `workspace` service is confined to the `workspace/` subfolder; choose the read/write scope in Security → Plugins (see "DSH / Cordis plugin compatibility layer").
 
 **License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
 
@@ -337,7 +337,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 
 ## MCP tool interface (BETA, off by default)
 
-A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from the Settings tab; a "MCP tool manager" button sits next to it.
+A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from Security → Plugins; a "MCP tool manager" button sits next to it.
 
 **Configuration**: `mcp.json`, at the same level as `.env` (mode 0600, **unreadable and unwritable for the agent**, part of the forbidden list). Shape:
 
@@ -358,6 +358,8 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 ```
 
 - `enabled`: whether this server is started automatically when the MCP master switch is on.
+- `env`: extra environment variables (layered after scrubbing, so server-declared variables are never filtered).
+- `env_allow` (optional): host environment variable names to inherit; secret-like variables are scrubbed by default (`HARNESS_EXT_ENV_ALLOW` + this list).
 - `allowed_tools`: **only tools marked `true` here are registered with the agent.** Newly discovered tools are absent from the table by default (unticked); you must tick them in the manager window, and ticking writes straight back to `mcp.json`. There is **no count cap** — the UI shows "N ticked" purely as information and never blocks.
 - `tools_cache`: a tool inventory cache (name / description / inputSchema) maintained automatically, so you can still see and tick tools while the server is not running.
 
@@ -375,11 +377,13 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
 
 **Dependencies**: zero new dependencies — the client is a minimal built-in stdio implementation (`mcp_client.py` / `mcp_manager.py`) rather than the official `mcp` SDK (which drags in a pile of server-side deps such as starlette / uvicorn / pyjwt, and hides the server pid inside an anyio task group where it is hard to kill). A server needs its own runtime: `npx` needs Node, `uvx` needs uv, and a missing executable produces a clear error. When the bundled app is launched from Finder the PATH is very short, so the program augments it once with the login-shell PATH plus common bin directories.
 
-**Limitations**: MCP servers run with your account's privileges; the workspace limit, the forbidden paths and read-only skills **do not apply to them**. This project does not pretend to constrain them — it only guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, and the agent cannot touch the config or the logs.
+**Read/write scope and user control**: MCP and DSH are controlled by `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` = `follow | strict | narrow | off` (**default `follow`**: follow the main agent's exec sandbox): `narrow` keeps ordinary user files, home directories and the workspace accessible and only denies `.env`, audit/sessions/logs, `mcp.json`/`plugins.json`, program source writes and similar app-sensitive paths; `strict` allows only the workspace, temp folder, extra allowed folders and runtime (DSH plugin directories, app script directories and local MCP script files are auto-granted read-only; external dependencies/caches must be added as extra allowed folders); `off` is unrestricted. Secret-like environment variables are scrubbed by default. A single MCP server can override with `fs_mode` in `mcp.json`. Windows does not have extension path modes yet.
+
+**Limitations**: MCP servers still run as external processes with your account's privileges; narrow path protection is not a full sandbox (it does not block network access or ordinary home files). The project guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, the agent cannot touch the config or the logs, and sensitive-path denial + environment scrubbing are on by default.
 
 ## DSH / Cordis plugin compatibility layer (BETA, experimental, off by default)
 
-New in v1.0.6-BETA, experimental: **DeepSeek Harness (DSH)-style Cordis plugins** (a module exporting `apply(ctx)`, a default plugin object, or a `Service` subclass) run in a separate Node sidecar, and tools registered via `ctx.tools.register(defineTool(...))` appear in the Local Harness tool list. The master switch `HARNESS_ALLOW_DSH_PLUGINS` defaults to `0` and is enabled from Security → Permissions; the nearby "Manage DSH plugins (BETA)…" button adds local plugin folders, toggles them and reloads in the GUI.
+New in v1.0.6-BETA, experimental: **DeepSeek Harness (DSH)-style Cordis plugins** (a module exporting `apply(ctx)`, a default plugin object, or a `Service` subclass) run in a separate Node sidecar, and tools registered via `ctx.tools.register(defineTool(...))` appear in the Local Harness tool list. The master switch `HARNESS_ALLOW_DSH_PLUGINS` defaults to `0` and is enabled from Security → Plugins; the nearby "Manage DSH plugins (BETA)…" button adds local plugin folders, toggles them and reloads in the GUI.
 
 **Prerequisites**: Node.js must be installed (it is not bundled; set `LOCAL_HARNESS_NODE` / `HARNESS_NODE` to point at a specific executable). Only JavaScript plugins Node can load directly are supported (`.mjs/.js/.cjs`, or a package whose `package.json` points at built JS); TypeScript sources must be built first. UI extension points, remote plugins and modules without `apply` are not supported.
 
@@ -411,7 +415,7 @@ A minimal example ships in the repo: [`examples/dsh_plugins/hello-world`](exampl
 4. Tools are exposed to the model as `dsh_<plugin>_<tool>` (only `[A-Za-z0-9_-]`, ≤64 chars, automatic suffix on collision)
 5. Audits `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error` (arguments and results recorded as length + SHA256 only)
 
-**Process and limitations**: the sidecar is its own Node process group, killed as a whole on switch-off, app exit or reload (`kill_process_tree`); its log goes to `plugin_logs/host.log` (unreadable for the agent). **Plugins run inside the sidecar with your account's privileges: there is no kernel sandbox, and the exec sandbox, workspace limits and blocked folders do NOT apply — they can read any file your account can read (including `.env`). The sidecar environment is scrubbed with `sanitize_env`, but only load plugins you trust.** The compatibility layer covers common headless tool plugins and does not guarantee every plugin in the DSH ecosystem.
+**Process and limitations**: the sidecar is its own Node process group, killed as a whole on switch-off, app exit or reload (`kill_process_tree`); its log goes to `plugin_logs/host.log` (unreadable for the agent). **Plugins run inside the sidecar with your account's privileges; by default they get the same narrow path protection as MCP + environment scrubbing, and `ctx.workspace` / sidecar cwd are confined to the user `workspace/` subfolder.** Choose the DSH read/write scope (follow/strict/narrow/off) in Security → Plugins — strict auto-grants the plugin directory read-only, while external data/caches must be added as extra allowed folders; applies to sidecars started or restarted afterward. Windows does not have extension path modes yet. The compatibility layer covers common headless tool plugins and does not guarantee every plugin in the DSH ecosystem.
 
 ## Configuration reference (media / speech / permissions / tasks)
 
