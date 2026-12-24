@@ -5140,6 +5140,7 @@ class WindowsLauncherTests(unittest.TestCase):
             self.assertNotIn(b"\r", data.replace(b"\r\n", b""),
                              f"{name} 含单独的 CR")
             self.assertIn(b"\r\n", data)
+            self.assertNotIn(b"/dev/null", data, f"{name} 误用了 Unix 空设备")
 
     def test_powershell_has_bom_and_valid_array(self):
         root = pathlib.Path(__file__).resolve().parent
@@ -5194,7 +5195,8 @@ class WindowsLauncherTests(unittest.TestCase):
         mak = (root / "make_app.bat").read_text(encoding="utf-8")
         for txt in (start, mak):
             self.assertIn('set "PYBOOT="', txt)
-            self.assertIn('set "PYPROBE=%ROOT%\\.pyprobe.tmp"', txt)
+            self.assertIn('set "PYPROBE=%TEMP%\\lh_pyprobe_%RANDOM%_%RANDOM%.tmp"', txt)
+            self.assertIn('if not defined TEMP set "PYPROBE=%ROOT%\\.pyprobe.tmp"', txt)
             self.assertIn('> "%PYPROBE%" 2>&1', txt)
             self.assertIn('if not "%PROBE_RC%"=="0"', txt)
             self.assertIn('type "%PYPROBE%"', txt)
