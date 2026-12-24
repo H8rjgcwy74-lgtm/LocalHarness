@@ -12,13 +12,17 @@ matplotlib 是可选渲染依赖：本模块导入阶段只做轻量初始化，
 """
 from __future__ import annotations
 
+import atexit
 import io
 import logging
 import os
 import re
+import shutil
+import tempfile
 import threading
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 
 import error_log
 
@@ -65,6 +69,52 @@ def _normalize(tex: str) -> str:
     return s.strip()
 
 
+_FALLBACK_CACHES: list[Path] = []
+
+
+def _cache_candidates() -> list[Path]:
+    """首选的持久缓存目录（用户数据区）；不可写时由 _prepare_mpl_cache 回退临时目录。"""
+    try:
+        import app_paths
+        return [app_paths.user_dir() / "cache" / "matplotlib"]
+    except Exception as e:
+        error_log.swallow("math_render._cache_candidates", e)
+        return []
+
+
+def _dir_writable(path: Path) -> bool:
+    """实际试写探针文件，避免 Windows 上 os.access 与实际 ACL 不一致。"""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            return False
+        fd, probe = tempfile.mkstemp(prefix=".lh_write_", dir=str(path))
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError as e:
+            error_log.swallow("math_render._dir_writable.unlink", e)
+        return True
+    except Exception as e:
+        error_log.swallow("math_render._dir_writable", e)
+        return False
+
+
+def _prepare_mpl_cache() -> Path:
+    """选择可写的 MPLCONFIGDIR：首选用户数据区，其次专用临时目录。
+
+    默认数据目录不可写（受限 Windows 账户/重定向 APPDATA）时不再直接让公式渲染
+    失败；临时目录随进程退出清理，不会回落到 ~/.matplotlib。
+    """
+    for cand in _cache_candidates():
+        if _dir_writable(cand):
+            return cand
+    tmp = Path(tempfile.mkdtemp(prefix="lh_mpl_cache_"))
+    _FALLBACK_CACHES.append(tmp)
+    atexit.register(lambda p=tmp: shutil.rmtree(p, ignore_errors=True))
+    return tmp
+
+
 def _ensure_backend() -> bool:
     """懒加载 matplotlib；失败时记录错误，绝不回落到 ~/.matplotlib。"""
     global _PARSER, _FONT_PROPERTIES, _PIL_IMAGE, _BACKEND_ERROR, _READY
@@ -74,11 +124,7 @@ def _ensure_backend() -> bool:
         if _BACKEND_ERROR:
             return False
         try:
-            import app_paths
-            cache = app_paths.user_dir() / "cache" / "matplotlib"
-            cache.mkdir(parents=True, exist_ok=True)
-            if not cache.is_dir():
-                raise OSError("cache path is not a directory")
+            cache = _prepare_mpl_cache()
             # 显式覆盖外部 MPLCONFIGDIR；创建失败时不会落入默认 ~/.matplotlib。
             os.environ["MPLCONFIGDIR"] = str(cache)
         except Exception as e:

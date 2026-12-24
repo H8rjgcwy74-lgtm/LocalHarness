@@ -814,13 +814,57 @@ class HarnessGUI:
         root.bind_all("<MouseWheel>", self._on_global_wheel, add="+")
         # 窗口尺寸变化时，侧栏宽/会话列表高按比例自适应（默认尺寸不变）
         root.bind("<Configure>", self._on_window_resize, add="+")
-        root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
+        root.bind("<Destroy>", self._on_root_destroy, add="+")
+        self._poll_job = root.after(100, self._poll)   # 只注册一次，语言切换重建 UI 时不重复
         self._ensure_math_worker()    # 后台预热 matplotlib 字体缓存，不阻塞主线程
         # 闹钟调度：GUI/唤醒回调都就绪后再启动，重启后到期的闹钟此时补触发
-        root.after(250, self._start_alarms)
-        root.after(700, self._maybe_show_update_notice)
+        self._alarms_job = root.after(250, self._start_alarms)
+        self._notice_job = root.after(700, self._maybe_show_update_notice)
+        self._font_prompt_job = None
         if self._font_fallback:
-            root.after(800, self._maybe_prompt_font)
+            self._font_prompt_job = root.after(800, self._maybe_prompt_font)
+
+    def _cancel_after_jobs(self):
+        """销毁窗口前注销本窗口注册的 Tk after 定时器，避免 invalid command name。"""
+        self._quitting = True
+        attrs = ("_poll_job", "_alarms_job", "_notice_job", "_font_prompt_job",
+                 "_resize_job", "_chat_render_job", "_math_poll_job",
+                 "_nav_hide_job")
+        for attr in attrs:
+            job = getattr(self, attr, None)
+            if job is None:
+                continue
+            try:
+                self.root.after_cancel(job)
+            except Exception as e:
+                error_log.swallow("harness_gui._cancel_after_jobs", e)
+            setattr(self, attr, None)
+        jobs = getattr(self, "_toast_jobs", None)
+        if isinstance(jobs, dict):
+            for job in list(jobs.values()):
+                try:
+                    self.root.after_cancel(job)
+                except Exception as e:
+                    error_log.swallow("harness_gui._cancel_after_jobs.toast", e)
+            jobs.clear()
+
+    def _on_root_destroy(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        self._cancel_after_jobs()
+
+    def _ui_after(self, win, fn):
+        """后台线程完成后回主线程执行；窗口已销毁时静默跳过，避免 Tk 回调指向失效控件。"""
+        def run():
+            try:
+                if win is not None and win.winfo_exists():
+                    fn()
+            except Exception as e:
+                error_log.swallow("harness_gui._ui_after", e)
+        try:
+            self.root.after(0, run)
+        except Exception as e:
+            error_log.swallow("harness_gui._ui_after.schedule", e)
 
     def _start_alarms(self):
         try:
@@ -967,6 +1011,7 @@ class HarnessGUI:
         bar.pack(fill="x", pady=(10, 0))
         q: queue.Queue = queue.Queue()
         cancel = threading.Event()
+        poll_job = None
 
         def worker():
             try:
@@ -979,7 +1024,14 @@ class HarnessGUI:
         threading.Thread(target=worker, daemon=True).start()
 
         def close():
+            nonlocal poll_job
             cancel.set()
+            if poll_job is not None:
+                try:
+                    win.after_cancel(poll_job)
+                except Exception as e:
+                    error_log.swallow("harness_gui._download_font.cancel", e)
+                poll_job = None
             try:
                 win.destroy()
             except Exception as e:
@@ -987,6 +1039,8 @@ class HarnessGUI:
             self._font_downloading = False
 
         def poll():
+            nonlocal poll_job
+            poll_job = None
             try:
                 while True:
                     item = q.get_nowait()
@@ -1010,12 +1064,12 @@ class HarnessGUI:
                 pass
             try:
                 if win.winfo_exists():
-                    win.after(100, poll)
+                    poll_job = win.after(100, poll)
             except Exception as e:
                 error_log.swallow("harness_gui._download_font.poll", e)
 
         win.protocol("WM_DELETE_WINDOW", close)
-        win.after(100, poll)
+        poll_job = win.after(100, poll)
         try:
             win.grab_set()
         except Exception as e:
@@ -5880,8 +5934,13 @@ class HarnessGUI:
     def _toast(self, text, error=False, ms=5000):
         self._toast_seq += 1
         seq = self._toast_seq
+        if not isinstance(getattr(self, "_toast_jobs", None), dict):
+            self._toast_jobs = {}
         self.toast_lbl.configure(text=text, fg=WARN_FG if error else MUTED)
-        self.root.after(ms, lambda: self._clear_toast(seq))
+        try:
+            self._toast_jobs[seq] = self.root.after(ms, lambda: self._clear_toast(seq))
+        except Exception as e:
+            error_log.swallow("harness_gui._toast", e)
 
     def _security_warning(self, text: str):
         """被拦截的可疑操作：给用户一个明显的红色警告（比普通提示停留更久）。"""
@@ -5911,8 +5970,14 @@ class HarnessGUI:
             self._security_warning(t("security.blocked_protected", detail=s[:160]))
 
     def _clear_toast(self, seq):
+        jobs = getattr(self, "_toast_jobs", None)
+        if isinstance(jobs, dict):
+            jobs.pop(seq, None)
         if seq == self._toast_seq:
-            self.toast_lbl.configure(text="", fg=MUTED)
+            try:
+                self.toast_lbl.configure(text="", fg=MUTED)
+            except Exception as e:
+                error_log.swallow("harness_gui._clear_toast", e)
 
     def _close_confirm_dialog(self):
         """关闭确认弹窗（若存在），释放 grab。"""
@@ -9213,7 +9278,7 @@ class HarnessGUI:
                     self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
                 try:
                     self.root.after(0, self._after_mcp_change)
-                    win.after(0, render)
+                    self._ui_after(win, render)
                 except Exception as e:
                     error_log.swallow("harness_gui.HarnessGUI._open_mcp_window.run_bg.worker", e)
             threading.Thread(target=worker, daemon=True).start()
@@ -9388,7 +9453,7 @@ class HarnessGUI:
                         self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
                     try:
                         self.root.after(0, self._after_dsh_change)
-                        win.after(0, render)
+                        self._ui_after(win, render)
                     except Exception as e:
                         error_log.swallow("harness_gui.HarnessGUI._open_dsh_window.toggle", e)
 
@@ -9428,7 +9493,7 @@ class HarnessGUI:
                     self._toast(f"{type(e).__name__}: {str(e)[:120]}", error=True)
                 try:
                     self.root.after(0, self._after_dsh_change)
-                    win.after(0, render)
+                    self._ui_after(win, render)
                 except Exception as e:
                     error_log.swallow("harness_gui.HarnessGUI._open_dsh_window.run_bg", e)
             threading.Thread(target=worker, daemon=True).start()
@@ -10161,11 +10226,16 @@ class HarnessGUI:
             except Exception as e:
                 error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
         try:
+            self._cancel_after_jobs()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy.jobs", e)
+        try:
             self.root.destroy()
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._teardown_and_destroy", e)
 
     def _poll(self, once: bool = False):
+        self._poll_job = None
         if getattr(self, "_quitting", False):
             return
         self._poll_tick = getattr(self, "_poll_tick", 0) + 1
@@ -10302,7 +10372,8 @@ class HarnessGUI:
                         if not res.get("ok"):
                             err = str(res.get("error", ""))
                             if err in ("no_stop_command", "no_start_command",
-                                       "start_timeout", "stop_timeout"):
+                                       "start_timeout", "stop_timeout",
+                                       "pid_identity_unknown"):
                                 err = t(f"backend.err.{err}")
                             self._toast(t("backend.fail", e=err[:160]),
                                         error=True)
@@ -10548,7 +10619,10 @@ class HarnessGUI:
             pass
         if once or getattr(self, "_quitting", False):
             return
-        self.root.after(100, self._poll)
+        try:
+            self._poll_job = self.root.after(100, self._poll)
+        except Exception as e:
+            error_log.swallow("harness_gui._poll.reschedule", e)
 
 
 def main(splash=None):

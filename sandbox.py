@@ -316,8 +316,8 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
         cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                            "System32", "cmd.exe")
         if plan is None:
-            plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r,
-                                       extra_entries=[], include_runtime=False)
+            plan = windows_launch_plan([sys.executable, "-c", "pass"], ws_r,
+                                       extra_entries=[], include_runtime=True)
         rsid = windows_restricted_sid(plan["profile_name"])
         try:
             _apply_windows_token_grants(plan, rsid)
@@ -329,10 +329,11 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
             probe_cwd = str(ws_r)
         errors: list[str] = []
         for strat in sandbox_win.restricted_strategy_names():
-            r = subprocess.run(
-                [exe, str(script), "--probe", "restricted", "--sid", rsid,
-                 "--strategy", strat, "--workspace", probe_cwd],
-                capture_output=True, timeout=25, env=env)
+            probe_argv = [exe, str(script), "--probe", "restricted", "--sid", rsid,
+                          "--strategy", strat, "--workspace", probe_cwd]
+            if exe and os.path.isfile(exe):
+                probe_argv += ["--python", exe]
+            r = subprocess.run(probe_argv, capture_output=True, timeout=25, env=env)
             if r.returncode == 0:
                 return strat, ""
             raw = ((r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"")
@@ -375,8 +376,9 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
     try:
         cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                            "System32", "cmd.exe")
-        plan = windows_launch_plan([cmd, "/c", "exit", "0"], ws_r,
-                                   extra_entries=[], include_runtime=False)
+        plan_argv = [exe, "-c", "pass"] if exe and os.path.isfile(exe) else [cmd, "/c", "exit", "0"]
+        plan = windows_launch_plan(plan_argv, ws_r,
+                                   extra_entries=[], include_runtime=True)
         import sandbox_win
         sid = sandbox_win.ensure_profile(plan["profile_name"])
         _apply_windows_acl(plan, sid)
@@ -384,10 +386,11 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         probe_cwd = str(plan["cwd"])
         probe_env = dict(env)
         probe_env.update(plan.get("extra_env") or {})
-        r = subprocess.run(
-            [exe, str(script), "--probe", "appcontainer",
-             "--profile", profile, "--workspace", probe_cwd],
-            capture_output=True, timeout=25, env=probe_env)
+        probe_argv = [exe, str(script), "--probe", "appcontainer",
+                      "--profile", profile, "--workspace", probe_cwd]
+        if exe and os.path.isfile(exe):
+            probe_argv += ["--python", exe]
+        r = subprocess.run(probe_argv, capture_output=True, timeout=25, env=probe_env)
         if r.returncode == 0:
             return ("appcontainer", "appcontainer", "Windows AppContainer")
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
@@ -882,6 +885,12 @@ def _grant_ancestor_dirs(grants: list[dict]) -> list[Path]:
     return out
 
 
+def _acl_write_denied(err: object) -> bool:
+    txt = str(err or "").lower()
+    return ("winerror 5" in txt or "access is denied" in txt
+            or "拒绝访问" in txt or "rc=5" in txt)
+
+
 def _apply_windows_acl(plan: dict, sid: str) -> None:
     deny_sig = []
     for d in plan["denies"]:
@@ -922,6 +931,14 @@ def _apply_windows_acl(plan: dict, sid: str) -> None:
         args = [p, "/grant:r", spec, "/Q"]
         ok, msg = _icacls(args)
         if not ok:
+            # 只读运行时/扩展路径（如 Program Files 下的系统 Python 或 Node）可能
+            # 本来就不允许当前用户改 DACL；保留其现有只读 ACL 而不是让整个沙箱
+            # 启动失败（写权限仍只给 workspace/temp，不因此放宽任何写边界）。
+            if (g.get("rights") == "RX" and g.get("why") in ("runtime", "ext_read")
+                    and _acl_write_denied(msg)):
+                error_log.swallow("sandbox.windows_acl.grant_ro_denied",
+                                  RuntimeError(f"{p}: {msg}"))
+                continue
             raise RuntimeError(f"icacls grant failed for {p}: {msg}")
     # 祖先目录只补“仅遍历/读属性”(X) 非继承 ACE：不依赖 SeChangeNotifyPrivilege
     # 也能穿过 %TEMP%/用户目录到达授权根；不授予列出目录或读文件内容。无权限
@@ -1209,7 +1226,16 @@ def _apply_windows_token_grants(plan: dict, sid: str) -> None:
                 keep.append(_make_ace(logon_sid_bytes, mask, flags=ace_flags))
             if g.get("rights") == "M" and not user_has_write:
                 keep.append(_make_ace(user_sid_bytes, mask))
-            _write_dacl(p, keep, protected=False)
+            try:
+                _write_dacl(p, keep, protected=False)
+            except Exception as e:
+                if (g.get("rights") == "RX"
+                        and g.get("why") in ("runtime", "ext_read")
+                        and _acl_write_denied(e)):
+                    error_log.swallow("sandbox.windows_token_acl.grant_ro_denied",
+                                      RuntimeError(f"{p}: {e}"))
+                    continue
+                raise
         finally:
             if p_sd.value:
                 k32.LocalFree(p_sd)

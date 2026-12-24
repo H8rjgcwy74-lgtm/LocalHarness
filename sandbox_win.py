@@ -909,6 +909,19 @@ def _create_job(libs):
     return job
 
 
+def _unique_handles(handles: list[int]) -> list[int]:
+    """PROC_THREAD_ATTRIBUTE_HANDLE_LIST 不允许重复句柄，否则 CreateProcess 报 87。"""
+    out: list[int] = []
+    seen: set[int] = set()
+    for h in handles or []:
+        ih = int(h)
+        if ih in seen:
+            continue
+        seen.add(ih)
+        out.append(ih)
+    return out
+
+
 def _attr_list(libs, handles: list[int], sec_caps=None):
     k32 = libs["k32"]
     count = 2 if sec_caps is not None else 1
@@ -922,7 +935,8 @@ def _attr_list(libs, handles: list[int], sec_caps=None):
         raise ctypes.WinError(ctypes.get_last_error())
     harr = None
     try:
-        harr = (HANDLE * len(handles))(*handles)
+        uniq = _unique_handles(handles)
+        harr = (HANDLE * len(uniq))(*uniq)
         if not k32.UpdateProcThreadAttribute(
                 addr, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 ctypes.addressof(harr), ctypes.sizeof(harr), None, None):
@@ -1079,15 +1093,27 @@ def _opt(args: list[str], name: str, default: str = "") -> str:
 
 
 def _probe(provider: str, profile: str = "", workspace: str = "",
-           restricted_sid: str = "", strategy: str = "") -> int:
+           restricted_sid: str = "", strategy: str = "",
+           python_exe: str = "") -> int:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     sysdir = os.path.join(sysroot, "System32")
     cmd = os.path.join(sysdir, "cmd.exe")
     if not os.path.isfile(cmd):
         raise OSError(f"cmd.exe not found at {cmd}")
-    cwd = workspace if workspace and os.path.isdir(workspace) else sysdir
+    work = workspace if workspace and os.path.isdir(workspace) else sysdir
+    cwd = work
     env = dict(os.environ)
-    argv = [cmd, "/c", "exit", "0"]
+    if python_exe:
+        if not os.path.isfile(python_exe):
+            raise OSError(f"probe python not found: {python_exe}")
+        # 探测标准与实际命令一致：Python 能在沙箱内启动、读取自身运行时并在工作区
+        # 读写一个探针文件（比只跑 cmd /c exit 0 更能发现运行时 ACL/遍历问题）。
+        code = ("import pathlib,sys; p=pathlib.Path(sys.argv[1])/'lh_probe.tmp'; "
+                "p.write_text('ok',encoding='utf-8'); "
+                "assert p.read_text(encoding='utf-8')=='ok'; p.unlink()")
+        argv = [python_exe, "-c", code, work]
+    else:
+        argv = [cmd, "/c", "exit", "0"]
     if provider == "appcontainer":
         if not profile:
             raise ValueError("--profile is required for the appcontainer probe")
@@ -1119,7 +1145,8 @@ def main(argv: list[str] | None = None) -> int:
             return _probe(provider, _opt(args, "--profile", ""),
                           _opt(args, "--workspace", ""),
                           _opt(args, "--sid", ""),
-                          _opt(args, "--strategy", ""))
+                          _opt(args, "--strategy", ""),
+                          _opt(args, "--python", ""))
         if args[0] == "--config" and len(args) >= 2:
             path = args[1]
             with open(path, "r", encoding="utf-8") as f:

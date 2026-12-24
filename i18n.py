@@ -767,6 +767,9 @@ TEXT: dict[str, dict[str, str]] = {
                                      "en": "No start command available"},
     "backend.err.start_timeout": {"zh": "启动超时", "en": "Start timed out"},
     "backend.err.stop_timeout": {"zh": "停止超时", "en": "Stop timed out"},
+    "backend.err.pid_identity_unknown": {
+        "zh": "无法确认该 PID 对应的进程身份，已禁止按 PID 强停；请检查系统权限或使用配置的停止命令",
+        "en": "Could not verify the process identity for this PID; forced PID stop is disabled. Check system permissions or use the configured stop command"},
     "backend.agent_llm_denied": {"zh": "agent 不能启停自己正在使用的模型",
                                  "en": "The agent cannot start or stop the model it is running on"},
     "guide.title": {"zh": "获取本地后端", "en": "Get a local backend"},

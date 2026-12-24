@@ -13,16 +13,60 @@ from typing import Any
 import error_log
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def popen_kwargs() -> dict[str, Any]:
     """让子进程独立成组/会话，便于之后整组终止。"""
-    if os.name == "nt":
+    if _is_windows():
         return {"creationflags": getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     return {"start_new_session": True}
 
 
+def _poll_exited(proc: Any) -> bool:
+    try:
+        fn = getattr(proc, "poll", None)
+        return bool(fn is not None and fn() is not None)
+    except Exception as e:
+        error_log.swallow("proc_tree.poll", e)
+        return False
+
+
+def _wait_proc(proc: Any, wait: float) -> bool:
+    """等待进程退出；返回是否已退出。"""
+    fn = getattr(proc, "wait", None)
+    if fn is None:
+        return True
+    try:
+        fn(timeout=max(0.0, float(wait)))
+        return True
+    except Exception as e:
+        error_log.swallow("proc_tree.wait", e)
+        return False
+
+
+def _fallback_kill(proc: Any, pid: int) -> None:
+    try:
+        if hasattr(proc, "kill"):
+            proc.kill()
+        elif _is_windows():
+            # pid-only Windows fallback：taskkill 已失败，无法安全强杀时不再做其它
+            # 猜测；保留给调用方后续超时报告。
+            error_log.swallow("proc_tree.kill", "pid-only process has no kill handle")
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except Exception as e:
+        error_log.swallow("proc_tree.kill", e)
+
+
 def kill_process_tree(proc: Any, *, wait: float = 5.0) -> None:
-    """proc 可以是 Popen，也可以是 pid。尽力终止整棵树，不抛出。"""
+    """proc 可以是 Popen，也可以是 pid。尽力终止整棵树，不抛出。
+
+    Windows：检查 taskkill 返回码，失败记录原因并回退 proc.kill()；无论哪条路径，
+    结束动作后都等待进程真正退出（带超时），避免调用方立刻 poll() 仍看到 None。
+    """
     if proc is None:
         return
     pid = getattr(proc, "pid", proc)
@@ -30,40 +74,43 @@ def kill_process_tree(proc: Any, *, wait: float = 5.0) -> None:
         pid = int(pid)
     except Exception:
         return
-
-    if os.name == "nt":
-        try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           capture_output=True, timeout=10)
-        except Exception as e:
-            error_log.swallow("proc_tree.taskkill", e)
-        if hasattr(proc, "wait"):
-            try:
-                proc.wait(timeout=wait)
-                return
-            except Exception as e:
-                error_log.swallow("proc_tree.wait", e)
-        if hasattr(proc, "kill"):
-            try:
-                proc.kill()
-            except Exception as e:
-                error_log.swallow("proc_tree.kill", e)
+    if _poll_exited(proc):
         return
 
+    if _is_windows():
+        try:
+            r = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True, text=True, errors="replace", timeout=10)
+            if getattr(r, "returncode", 1) != 0:
+                detail = (getattr(r, "stderr", "") or getattr(r, "stdout", "") or "").strip()
+                error_log.report_error(
+                    "proc_tree", "taskkill_failed",
+                    RuntimeError(f"pid {pid} rc={getattr(r, 'returncode', '?')}: "
+                                 f"{detail[:200]}"), level="warning")
+            elif _wait_proc(proc, wait):
+                return
+        except Exception as e:
+            error_log.report_error("proc_tree", "taskkill", e, level="warning")
+        if _poll_exited(proc):
+            return
+        _fallback_kill(proc, pid)
+        if not _wait_proc(proc, wait) and not _poll_exited(proc):
+            error_log.swallow(
+                "proc_tree.wait_timeout",
+                RuntimeError(f"pid {pid} still alive after kill fallback"))
+        return
+
+    if _poll_exited(proc):
+        return
     try:
         os.killpg(os.getpgid(pid), signal.SIGKILL)
     except Exception as e:
         error_log.swallow("proc_tree.killpg", e)
-        try:
-            if hasattr(proc, "kill"):
-                proc.kill()
-            else:
-                os.kill(pid, signal.SIGKILL)
-        except Exception as e2:
-            error_log.swallow("proc_tree.kill", e2)
-        return
-    if hasattr(proc, "wait"):
-        try:
-            proc.wait(timeout=wait)
-        except Exception as e:
-            error_log.swallow("proc_tree.wait", e)
+        _fallback_kill(proc, pid)
+    else:
+        pass
+    if not _wait_proc(proc, wait) and not _poll_exited(proc):
+        error_log.swallow(
+            "proc_tree.wait_timeout",
+            RuntimeError(f"pid {pid} still alive after kill"))

@@ -180,43 +180,101 @@ def _clear_pidfile(ws: Path, name: str) -> None:
         error_log.swallow("backends._clear_pidfile", e)
 
 
-def _pid_matches(pid: int, start: list[str]) -> bool:
-    """核对 pid 对应的进程是否还是我们启动的那个（防 PID 复用误杀）。
+def _is_windows() -> bool:
+    return os.name == "nt"
 
-    查不到进程信息时保守返回 False（宁可不杀）。
+
+def _win_process_path(pid: int) -> str:
+    """Windows 进程映像路径（QueryFullProcessImageNameW；失败返回空串）。
+
+    比 tasklist 更可靠：受限环境里 tasklist 可能报身份错误，而同一用户启动的
+    进程通常仍可通过 PROCESS_QUERY_LIMITED_INFORMATION 查询。
+    """
+    if not _is_windows():
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return ""
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return ""
+            return str(buf.value or "")
+        finally:
+            k32.CloseHandle(h)
+    except Exception as e:
+        error_log.swallow("backends._win_process_path", e)
+        return ""
+
+
+def _pid_identity(pid: int, start: list[str]) -> str:
+    """返回 "match" / "mismatch" / "unknown"（防 PID 复用误杀）。
+
+    unknown 表示查询进程身份本身失败（权限/系统工具错误）；调用方不得据此
+    按 PID 强停，也不能把 PID 当成已确认身份。
     """
     if not start:
-        return True
+        return "match"
     raw = str(start[0] or "")
-    if os.name == "nt":
-        want = os.path.splitext(os.path.basename(raw))[0].lower()
+    if _is_windows():
+        import ntpath
+        want = ntpath.splitext(ntpath.basename(raw))[0].lower()
         if not want:
-            return True
+            return "match"
+        path = _win_process_path(pid)
+        if path:
+            got = ntpath.splitext(ntpath.basename(path))[0].lower()
+            return "match" if got == want else "mismatch"
         try:
-            out = subprocess.check_output(
+            r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
-                timeout=5, stderr=subprocess.DEVNULL, text=True,
-                errors="replace").strip()
-        except Exception:
-            return False
+                timeout=5, text=True, errors="replace", capture_output=True)
+        except Exception as e:
+            error_log.swallow("backends.pid_identity.tasklist", e)
+            return "unknown"
+        if getattr(r, "returncode", 1) != 0:
+            return "unknown"
+        out = (r.stdout or "").strip()
         if not out or out.upper().startswith("INFO:"):
-            return False
+            return "mismatch"
         first = out.split(",")[0].strip().strip('"')
-        got = os.path.splitext(first)[0].lower()
-        return got == want
+        got = ntpath.splitext(first)[0].lower()
+        return "match" if got == want else "mismatch"
     want = os.path.basename(raw)
     if not want:
-        return True
+        return "match"
     try:
-        out = subprocess.check_output(
+        r = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="], timeout=3,
-            stderr=subprocess.DEVNULL, text=True, errors="replace").strip()
-    except Exception:
-        return False
+            text=True, errors="replace", capture_output=True)
+    except Exception as e:
+        error_log.swallow("backends.pid_identity.ps", e)
+        return "unknown"
+    if getattr(r, "returncode", 1) != 0:
+        return "unknown"
+    out = (r.stdout or "").strip()
     if not out:
-        return False
+        return "mismatch"
     first = out.split()[0] if out.split() else ""
-    return os.path.basename(first) == want or want in out.split(" ")[0]
+    return "match" if (os.path.basename(first) == want or want in out.split(" ")[0]) else "mismatch"
+
+
+def _pid_matches(pid: int, start: list[str]) -> bool:
+    """兼容入口：仅当身份明确匹配时返回 True。"""
+    return _pid_identity(pid, start) == "match"
 
 
 # ---------------------------------------------------------------- registry
@@ -509,13 +567,17 @@ def status(b: Backend, ws: Path) -> dict:
     _, hp = _base_of(b.base)
     host, _, port = hp.partition(":")
     pid = _read_pid(ws, b.name)
-    pid_ok = bool(pid and _alive(pid) and _pid_matches(pid, b.start))
+    alive = bool(pid and _alive(pid))
+    pid_ident = _pid_identity(pid, b.start) if alive else "mismatch"
+    pid_ok = pid_ident == "match"
     all_models = models(b)
     info: dict[str, Any] = {
         "name": b.name, "kind": b.kind, "base": b.base,
         "running": False,
         "port_open": _port_open(host, int(port or 0)),
-        "pid": pid if pid_ok else 0,
+        "pid": pid if (alive and pid_ident in ("match", "unknown")) else 0,
+        "pid_verified": pid_ok,
+        "pid_identity": pid_ident,
         "can_start": bool(b.start),
         "can_stop": bool(b.stop) or pid_ok,
         "models": [Path(p).name for p in all_models[:40]],
@@ -729,12 +791,18 @@ def stop(b: Backend, ws: Path, timeout: float = 20.0) -> dict:
     if pid and not _alive(pid):
         _clear_pidfile(ws, b.name)          # 陈旧 pidfile：进程早就不在了
         pid = 0
-    if pid and _alive(pid) and b.start and not _pid_matches(pid, b.start):
-        # PID 被别的进程复用了：绝不误杀，清掉失效 pidfile
-        _clear_pidfile(ws, b.name)
-        pid = 0
+    ident = "match"
+    if pid and _alive(pid):
+        ident = _pid_identity(pid, b.start)
+        if ident == "mismatch":
+            # PID 被别的进程复用了：绝不误杀，清掉失效 pidfile
+            _clear_pidfile(ws, b.name)
+            pid = 0
     if not st.get("running") and not st.get("pid") and not pid:
         return {"ok": True, "already": True, "status": st}
+    if ident == "unknown" and not b.stop:
+        # 身份未确认：禁止按 PID 强停，只报告；留待人工确认/后续查询恢复
+        return {"ok": False, "error": "pid_identity_unknown", "status": st}
     if not b.stop and not pid:
         # 外部启动、又没声明停止命令：应用只能看不能停
         return {"ok": False, "error": "no_stop_command", "status": st}
@@ -746,8 +814,12 @@ def stop(b: Backend, ws: Path, timeout: float = 20.0) -> dict:
             return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     pid = _read_pid(ws, b.name)
     if pid and _alive(pid):
-        if b.start and not _pid_matches(pid, b.start):
+        ident2 = _pid_identity(pid, b.start)
+        if ident2 == "mismatch":
             _clear_pidfile(ws, b.name)
+            pid = 0
+        elif ident2 == "unknown":
+            # 身份仍未确认：只允许 stop 命令生效，绝不按 PID 强杀
             pid = 0
     if pid and _alive(pid):
         if os.name == "nt":

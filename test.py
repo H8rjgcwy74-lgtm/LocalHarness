@@ -119,6 +119,87 @@ class ProcTreeTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
 
+    def test_windows_taskkill_failure_falls_back_to_kill_and_waits(self):
+        import proc_tree
+
+        class FakeProc:
+            pid = 4321
+
+            def __init__(self, exited=False):
+                self.exited = exited
+                self.kill_called = 0
+                self.wait_calls = []
+                self.wait_after_kill = False
+
+            def poll(self):
+                return 1 if self.exited else None
+
+            def kill(self):
+                self.kill_called += 1
+                self.exited = True
+
+            def wait(self, timeout=None):
+                self.wait_calls.append(timeout)
+                if not self.exited:
+                    raise proc_tree.subprocess.TimeoutExpired("x", timeout)
+                self.wait_after_kill = self.kill_called > 0
+                return 1
+
+        fake = FakeProc()
+        bad = mock.Mock(returncode=1, stdout="", stderr="ERROR: user name or password is incorrect")
+        with mock.patch.object(proc_tree, "_is_windows", return_value=True), \
+                mock.patch.object(proc_tree.subprocess, "run", return_value=bad):
+            proc_tree.kill_process_tree(fake, wait=1.25)
+        self.assertGreaterEqual(fake.kill_called, 1)
+        self.assertTrue(fake.wait_calls)
+        self.assertTrue(fake.wait_after_kill)
+        self.assertEqual(fake.poll(), 1)
+
+    def test_windows_taskkill_success_and_already_exited(self):
+        import proc_tree
+
+        class FakeProc:
+            pid = 99
+
+            def __init__(self, exited):
+                self.exited = exited
+                self.kill_called = 0
+                self.waited = False
+
+            def poll(self):
+                return 0 if self.exited else None
+
+            def kill(self):
+                self.kill_called += 1
+                self.exited = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+                if not self.exited:
+                    raise proc_tree.subprocess.TimeoutExpired("x", timeout)
+                return 0
+
+        ok = mock.Mock(returncode=0, stdout="", stderr="")
+        fake = FakeProc(exited=False)
+
+        def taskkill_ok(*a, **k):
+            fake.exited = True
+            return ok
+
+        with mock.patch.object(proc_tree, "_is_windows", return_value=True), \
+                mock.patch.object(proc_tree.subprocess, "run", side_effect=taskkill_ok) as run:
+            proc_tree.kill_process_tree(fake)
+        run.assert_called_once()
+        self.assertTrue(fake.waited)
+        self.assertEqual(fake.kill_called, 0)
+        # 父进程已退出：不再执行 taskkill / kill / wait
+        dead = FakeProc(exited=True)
+        with mock.patch.object(proc_tree, "_is_windows", return_value=True), \
+                mock.patch.object(proc_tree.subprocess, "run") as run2:
+            proc_tree.kill_process_tree(dead)
+        run2.assert_not_called()
+        self.assertEqual(dead.kill_called, 0)
+
 
 class CloudQueryLimitTests(Base):
     def test_default_limit_and_custom_limit(self):
@@ -873,6 +954,39 @@ class WindowsSandboxPlanTests(unittest.TestCase):
             shutil.rmtree(extra, ignore_errors=True)
             shutil.rmtree(ro, ignore_errors=True)
 
+    def test_readonly_runtime_acl_access_denied_is_skipped(self):
+        """基础 Python/Node 等只读运行时目录 DACL 不可改（WinError 5）不应中止沙箱。"""
+        import sandbox
+        ws = self.ws.resolve()
+        ws.mkdir(exist_ok=True)
+        (ws / "workspace").mkdir(exist_ok=True)
+        runtime = pathlib.Path(tempfile.mkdtemp(prefix="lh_ro_runtime_")).resolve()
+        plan = {"grants": [
+            {"path": str(ws / "workspace"), "rights": "M", "why": "workspace"},
+            {"path": str(runtime), "rights": "RX", "why": "runtime"},
+        ], "denies": []}
+        calls = []
+
+        def fake_icacls(args):
+            calls.append(list(args))
+            if args and args[0] == str(runtime):
+                return False, "Access is denied."
+            return True, ""
+
+        sandbox._WIN_ACL_CACHE.clear()
+        try:
+            with mock.patch.object(sandbox, "_windows_token_has_change_notify",
+                                   return_value=True), \
+                    mock.patch.object(sandbox, "_icacls", side_effect=fake_icacls):
+                sandbox._apply_windows_acl(plan, "S-1-15-2-99-99-99")
+            self.assertTrue(any(c[0] == str(runtime) for c in calls))
+            self.assertTrue(sandbox._acl_write_denied("Access is denied."))
+            self.assertTrue(sandbox._acl_write_denied("WinError 5"))
+            self.assertFalse(sandbox._acl_write_denied("disk full"))
+        finally:
+            sandbox._WIN_ACL_CACHE.clear()
+            shutil.rmtree(runtime, ignore_errors=True)
+
     def test_wrap_passthrough_and_exec_cwd_for_windows_providers(self):
         import sandbox
         ws = self.ws.resolve()
@@ -935,6 +1049,9 @@ class WindowsSandboxPlanTests(unittest.TestCase):
                          subprocess.list2cmdline(["a b", 'c"d']))
         merged = sandbox_win.merge_launch_env({"A": "1"}, {"TEMP": "T", "TMP": "T2"})
         self.assertEqual(merged, {"A": "1", "TEMP": "T", "TMP": "T2"})
+        # 标准输出/错误可能指向同一句柄；HANDLE_LIST 重复句柄会让 CreateProcess 报 87
+        self.assertEqual(sandbox_win._unique_handles([11, 22, 11, 33, 22]),
+                         [11, 22, 33])
 
     def test_probe_applies_acl_and_uses_workspace(self):
         """AppContainer 自检必须先套用真实授权计划，并在 workspace 内启动命令。"""
@@ -962,11 +1079,13 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(calls["sid"], "S-1-15-2-9-9")
         plan = calls["plan"]
         self.assertIn(ws / "workspace", [pathlib.Path(g["path"]) for g in plan["grants"]])
-        # 自检只授权 workspace/temp，不修改 Python 运行时目录 ACL
-        self.assertFalse([g for g in plan["grants"] if g.get("why") == "runtime"])
+        # 探测标准与实际执行一致：授权运行时并由 Python 在工作区读写探针
+        self.assertTrue([g for g in plan["grants"] if g.get("why") == "runtime"])
         argv = calls["argv"]
         self.assertIn("--workspace", argv)
         self.assertEqual(argv[argv.index("--workspace") + 1], plan["cwd"])
+        self.assertIn("--python", argv)
+        self.assertEqual(argv[argv.index("--python") + 1], sys.executable)
         self.assertEqual(calls["kw"]["env"].get("TEMP"), plan["temp"])
 
         # 授权失败时不得误报 AppContainer 可用，应回退受限令牌探测
@@ -995,6 +1114,7 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(len(token_grants), 1)
         self.assertEqual(len(runs), 1)
         self.assertIn("restricted", runs[0])
+        self.assertIn("--python", runs[0])
 
 
 class StrictSandboxPlanTests(unittest.TestCase):
@@ -3516,6 +3636,59 @@ class BackendTests(Base):
             except Exception as e:
                 error_log.swallow("test.BackendTests.cleanup", e)
 
+    def test_pid_identity_unknown_does_not_force_kill(self):
+        import backends
+        unrelated = subprocess.Popen([sys.executable, "-c",
+                                      "import time; time.sleep(30)"],
+                                     start_new_session=True)
+        pidf = backends._pidfile(self.ws, "dummy")
+        pidf.write_text(str(unrelated.pid), encoding="utf-8")
+        b = backends.Backend(name="dummy", kind="http",
+                             base="http://127.0.0.1:1",
+                             start=["/nonexistent/declared-binary"])
+        try:
+            with mock.patch.object(backends, "_alive", return_value=True), \
+                    mock.patch.object(backends, "_pid_identity", return_value="unknown"), \
+                    mock.patch.object(backends, "models", return_value=[]), \
+                    mock.patch.object(backends, "_port_open", return_value=True):
+                st = backends.status(b, self.ws)
+                self.assertGreater(st["pid"], 0)       # 仍展示 PID 供诊断
+                self.assertFalse(st["pid_verified"])
+                self.assertEqual(st["pid_identity"], "unknown")
+                self.assertFalse(st["can_stop"])       # 无 stop 命令时不能强停
+                res = backends.stop(b, self.ws, timeout=0.2)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "pid_identity_unknown")
+            self.assertIsNone(unrelated.poll())
+            self.assertTrue(pidf.exists())
+        finally:
+            try:
+                unrelated.terminate()
+                unrelated.wait(timeout=5)
+            except Exception as e:
+                error_log.swallow("test.BackendTests.cleanup", e)
+            try:
+                pidf.unlink()
+            except OSError:
+                pass
+
+    def test_pid_identity_win_tasklist_failure_is_unknown(self):
+        import backends
+        bad = mock.Mock(returncode=1, stdout="", stderr="ERROR: user name or password is incorrect")
+        with mock.patch.object(backends, "_is_windows", return_value=True), \
+                mock.patch.object(backends, "_win_process_path", return_value=""), \
+                mock.patch.object(backends.subprocess, "run", return_value=bad):
+            self.assertEqual(backends._pid_identity(123, ["C:/x/foo.exe"]), "unknown")
+        good = mock.Mock(returncode=0, stdout='"foo.exe","123","Console","1","1 K"\n', stderr="")
+        with mock.patch.object(backends, "_is_windows", return_value=True), \
+                mock.patch.object(backends, "_win_process_path", return_value=""), \
+                mock.patch.object(backends.subprocess, "run", return_value=good):
+            self.assertEqual(backends._pid_identity(123, ["C:/x/foo.exe"]), "match")
+        with mock.patch.object(backends, "_is_windows", return_value=True), \
+                mock.patch.object(backends, "_win_process_path",
+                                  return_value=r"C:\Program Files\x\foo.exe"):
+            self.assertEqual(backends._pid_identity(123, ["C:/x/foo.exe"]), "match")
+
     def test_free_comfy_posts_payload(self):
         import backends
         seen = {}
@@ -5014,6 +5187,46 @@ class WindowsLauncherTests(unittest.TestCase):
         root = pathlib.Path(__file__).resolve().parent
         self.assertIn("Python312", (root / "bootstrap.py").read_text(encoding="utf-8"))
         self.assertIn("3.12+", (root / "make_app.bat").read_text(encoding="utf-8"))
+
+    def test_launchers_guard_probe_output_and_errors(self):
+        root = pathlib.Path(__file__).resolve().parent
+        start = (root / "start.bat").read_text(encoding="utf-8")
+        mak = (root / "make_app.bat").read_text(encoding="utf-8")
+        for txt in (start, mak):
+            self.assertIn('set "PYBOOT="', txt)
+            self.assertIn('set "PYPROBE=%ROOT%\\.pyprobe.tmp"', txt)
+            self.assertIn('> "%PYPROBE%" 2>&1', txt)
+            self.assertIn('if not "%PROBE_RC%"=="0"', txt)
+            self.assertIn('type "%PYPROBE%"', txt)
+            self.assertIn('if not exist "%PYBOOT%"', txt)
+            self.assertIn("sys.version_info>=(3,12)", txt)
+        ps = (root / "ensure_python.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$ProgressPreference", ps)
+        self.assertIn("[Console]::Error.WriteLine", ps)
+        self.assertIn("Write-Output $py", ps)
+        self.assertNotIn("Write-Host", ps)
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher integration")
+    def test_start_bat_probe_error_preserved_without_bootstrap(self):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="本地_launcher_"))
+        try:
+            shutil.copy2(pathlib.Path(__file__).resolve().parent / "start.bat",
+                         root / "start.bat")
+            (root / "ensure_python.ps1").write_text(
+                "Write-Output 'PowerShell module load failed: Get-ExecutionPolicy'\n"
+                "exit 1\n", encoding="utf-8-sig")
+            (root / "bootstrap.py").write_text(
+                "open('bootstrap_ran.txt', 'w').write('ran')\n", encoding="utf-8")
+            r = subprocess.run(["cmd", "/c", "start.bat"], cwd=root,
+                               input="\r\n", capture_output=True, text=True,
+                               timeout=30)
+            out = (r.stdout or "") + (r.stderr or "")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("PowerShell module load failed: Get-ExecutionPolicy", out)
+            self.assertNotIn("正在创建 .venv", out)
+            self.assertFalse((root / "bootstrap_ran.txt").exists())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_gitattributes_defaults_lf(self):
         root = pathlib.Path(__file__).resolve().parent
@@ -7788,6 +8001,30 @@ class MarkdownMathRenderTests(unittest.TestCase):
             md_render.parse(payload)
             self.assertLess(time.monotonic() - t0, 1.5)
 
+    def test_mpl_cache_falls_back_to_temp_when_user_dir_unwritable(self):
+        import math_render
+        td = pathlib.Path(tempfile.mkdtemp(prefix="lh_mplcache_test_"))
+        try:
+            blocker = td / "not_a_dir"
+            blocker.write_text("x", encoding="utf-8")
+            good = td / "writable"
+            with mock.patch.object(math_render, "_cache_candidates",
+                                  return_value=[blocker]):
+                chosen = math_render._prepare_mpl_cache()
+            self.assertTrue(chosen.is_dir())
+            self.assertNotEqual(chosen, blocker)
+            self.assertTrue(chosen.resolve().is_relative_to(
+                pathlib.Path(tempfile.gettempdir()).resolve()))
+            if chosen in math_render._FALLBACK_CACHES:
+                math_render._FALLBACK_CACHES.remove(chosen)
+            shutil.rmtree(chosen, ignore_errors=True)
+            with mock.patch.object(math_render, "_cache_candidates",
+                                  return_value=[blocker, good]):
+                chosen2 = math_render._prepare_mpl_cache()
+            self.assertEqual(chosen2, good)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
     def test_math_render_png_and_fallbacks(self):
         import io
         import math_render
@@ -8248,6 +8485,33 @@ class GuiSmokeTests(unittest.TestCase):
             except Exception as e:
                 error_log.swallow("test.GuiSmokeTests.test_audit_accept_button_and_accepted_badge", e)
 
+
+    def test_gui_destroy_cancels_after_jobs(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_destroy_"))
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            self.assertIsNotNone(gui._poll_job)
+            gui._toast("hello")
+            self.assertTrue(gui._toast_jobs)
+            root.update_idletasks()
+            root.destroy()
+            self.assertTrue(gui._quitting)
+            self.assertIsNone(gui._poll_job)
+            self.assertEqual(gui._toast_jobs, {})
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
 
     def test_security_tab_monitor_subpage_and_timeout_layout(self):
         if _SKIP_GUI:
