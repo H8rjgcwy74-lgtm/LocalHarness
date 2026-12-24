@@ -5217,12 +5217,16 @@ class WindowsLauncherTests(unittest.TestCase):
                 "exit 1\n", encoding="utf-8-sig")
             (root / "bootstrap.py").write_text(
                 "open('bootstrap_ran.txt', 'w').write('ran')\n", encoding="utf-8")
-            r = subprocess.run(["cmd", "/c", "start.bat"], cwd=root,
+            script = root / "start.bat"
+            self.assertTrue(script.is_file())
+            self.assertTrue((root / "ensure_python.ps1").is_file())
+            r = subprocess.run(["cmd", "/d", "/c", str(script)], cwd=str(root),
                                input="\r\n", capture_output=True, text=True,
                                timeout=30)
             out = (r.stdout or "") + (r.stderr or "")
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("PowerShell module load failed: Get-ExecutionPolicy", out)
+            self.assertIn("PowerShell module load failed: Get-ExecutionPolicy", out,
+                          f"root={root} out={out!r}")
             self.assertNotIn("正在创建 .venv", out)
             self.assertFalse((root / "bootstrap_ran.txt").exists())
         finally:
