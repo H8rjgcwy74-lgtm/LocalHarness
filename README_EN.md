@@ -82,7 +82,7 @@ Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandb
 
 Entries are in "Quick start" above. On first launch the app automatically:
 
-- **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads the fixed version via the official `uv`, with no admin rights and no changes to system directories.
+- **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads a pinned `uv` release (verified against its official SHA-256) and uses it to install 3.13.15, with no admin rights and no changes to system directories.
 - **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 14 built-in skills.
 - **Shows a splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads.
 - `bootstrap.py --force` forces an environment rebuild; the CLI entry is `.venv/bin/python harness_cli.py` (on Windows `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
@@ -204,7 +204,7 @@ The sidebar context usage is estimated per **current session** and shows the tok
 - `ask_user(question, options)` opens a choice card, blocking with no timeout. `set_alarm(seconds, note)` / `list_alarms` / `cancel_alarm` create one-shot alarms with no cap on duration or count; on fire they deliver `[ALARM_*]` and start a new turn; pending alarms persist and fire after restart.
 - A third task kind, `MEDIA`, is submitted directly from the chat page and bypasses the agent/inbox, showing results on completion.
 
-**Concurrent sessions**: each session has its own runtime (history, seq, stop flag, inbox count, PoisonGuard provenance table). Switching sessions does not interrupt others; Stop affects only the viewed session; the same session stays serial and queues new messages for the next turn; events route per session, with ▶ while running and ● when finished unread; deleting or clearing a running session is blocked, and deletion also cancels and removes its background tasks/alarms.
+**Concurrent sessions**: each session has its own runtime (history, seq, stop flag, inbox count, PoisonGuard provenance table). Switching sessions does not interrupt others; Stop affects only the viewed session; the same session stays serial and queues new messages for the next turn; events route per session, with ▶ while running and ● when finished unread; confirmation dialogs are scoped per session, so background confirmations stay in their own queue and only appear when you switch to that session; deleting or clearing a running session is blocked, and deletion also cancels and removes its background tasks/alarms.
 
 ## Session import and export
 

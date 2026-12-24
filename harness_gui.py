@@ -14,6 +14,7 @@ import json
 import math
 import html
 import tempfile
+import time
 import argparse
 import threading
 import queue
@@ -773,8 +774,9 @@ class HarnessGUI:
         self._setting_sessions = False
         self._pending_action = None
         self._confirm_dialog = None
-        # 多会话并发：确认/选择请求排队，一次只弹一个（后来的请求不顶掉/不静默拒绝前面的）
-        self._confirm_queue: deque = deque()
+        # 多会话并发：每个会话各自排队，只有当前查看会话的确认会弹窗；
+        # 后台会话的确认不会抢焦点/阻塞当前会话，切过去时再显示。
+        self._confirm_queues: dict[str, deque] = {}
         self._confirm_active = None
         self._pending_choices: deque = deque()
         self._toast_seq = 0
@@ -6082,13 +6084,41 @@ class HarnessGUI:
         return win
 
     def _confirm(self, text, action):
-        """本地确认（删除/清空等）：进入确认队列，避免顶掉正在等待的后台确认。"""
+        """本地确认（删除/清空等）：进入当前会话的确认队列，避免顶掉正在等待的确认。"""
         self._enqueue_confirm({"type": "local", "message": text, "action": action})
 
+    def _confirm_queue_for(self, sid: str) -> deque:
+        key = str(sid or "")
+        q = self._confirm_queues.get(key)
+        if q is None:
+            q = self._confirm_queues[key] = deque()
+        return q
+
     def _enqueue_confirm(self, req: dict):
-        self._confirm_queue.append(req)
+        sid = str(req.get("session_id") or self._viewed_sid() or "")
+        req["session_id"] = sid
+        self._confirm_queue_for(sid).append(req)
         if self._confirm_active is None:
             self._show_next_confirm()
+
+    def _cancel_pending_confirms(self, sid: str) -> None:
+        """取消某会话尚未弹出的确认，避免后台线程永远等一个已删除会话。"""
+        q = self._confirm_queues.pop(str(sid or ""), None)
+        if not q:
+            return
+        for req in q:
+            if req.get("type") != "exec":
+                continue
+            box = req.get("box")
+            if isinstance(box, dict):
+                box["ok"] = False
+            ev = req.get("event")
+            if ev is not None:
+                try:
+                    ev.set()
+                except Exception as e:
+                    error_log.swallow(
+                        "harness_gui.HarnessGUI._cancel_pending_confirms", e)
 
     def _session_title_for(self, sid: str) -> str:
         sid = str(sid or "")
@@ -6103,11 +6133,17 @@ class HarnessGUI:
         return ""
 
     def _show_next_confirm(self):
-        """显示队列里的下一个确认；队列空时把等待中的选择卡放出来。"""
+        """显示当前查看会话队列里的下一个确认；没有时再放选择卡。
+
+        后台会话的确认留在自己的队列里，等用户切到该会话时再弹出，
+        避免一个后台确认的模态框把当前会话和其它后台会话全部卡住。
+        """
         if getattr(self, "_confirm_active", None) is not None:
             return
-        while self._confirm_queue:
-            req = self._confirm_queue.popleft()
+        viewed = str(self._viewed_sid() or "")
+        q = self._confirm_queues.get(viewed)
+        while q:
+            req = q.popleft()
             rtype = req.get("type")
             if rtype == "exec":
                 self._confirm_active = req
@@ -6155,6 +6191,8 @@ class HarnessGUI:
                     yes_cmd=self._confirm_yes,
                     cancel_cmd=self._hide_confirm)
                 return
+        if q is not None and not q:
+            self._confirm_queues.pop(viewed, None)
         self._confirm_active = None
         self._show_next_choice()
 
@@ -8743,6 +8781,7 @@ class HarnessGUI:
             self._unread_sids.discard(sid)
             self._update_turn_controls()
             self._refresh_sessions()
+            self._show_next_confirm()
             self.root.after_idle(self._sync_session_selection)
             return
         self.agent.switch_session(sid)
@@ -8754,6 +8793,7 @@ class HarnessGUI:
         self._render_audit()
         self._update_ctx_status()
         self._update_turn_controls()
+        self._show_next_confirm()
         self.root.after_idle(self._sync_session_selection)
 
     def _session_rename(self, idx: int):
@@ -8817,6 +8857,7 @@ class HarnessGUI:
         self._render_audit()
         self._update_ctx_status()
         self._update_turn_controls()
+        self._show_next_confirm()
         self._toast(t("toast.created"))
 
     def _delete_session(self):
@@ -8841,6 +8882,7 @@ class HarnessGUI:
             self._toast(t("session.running_block"), error=True)
             return
         # 删会话后清掉它的任务/闹钟记录与界面缓存；任务页立即刷新
+        self._cancel_pending_confirms(sid)
         self._live_buf.pop(sid, None)
         self._live_base.pop(sid, None)
         self._unread_sids.discard(sid)
@@ -10637,10 +10679,29 @@ def main(splash=None):
     from single_instance import InstanceLock
     inst_lock = InstanceLock()
     if not inst_lock.acquire():
-        try:
-            inst_lock.request_show()
-        except Exception as e:
-            error_log.swallow("harness_gui.main", e)
+        if getattr(inst_lock, "last_error", ""):
+            msg = f"Local Harness: single-instance lock failed: {inst_lock.last_error}"
+            try:
+                print(msg, file=sys.stderr)
+            except Exception as e:
+                error_log.swallow("harness_gui.main", e)
+            # 启动早期 error_log 尚未初始化；把原因同时写到 launcher_error.log，
+            # 避免 Finder/快捷方式双击时只表现为“闪退、没反应”。
+            for lp in (Path(__file__).resolve().parent / "launcher_error.log",
+                       app_paths.user_dir() / "launcher_error.log"):
+                try:
+                    lp.parent.mkdir(parents=True, exist_ok=True)
+                    lp.write_text(
+                        time.strftime("%Y-%m-%d %H:%M:%S") + " " + msg + "\n",
+                        encoding="utf-8")
+                    break
+                except Exception:
+                    continue
+        else:
+            try:
+                inst_lock.request_show()
+            except Exception as e:
+                error_log.swallow("harness_gui.main", e)
         if splash is not None:
             try:
                 splash.destroy()

@@ -5095,6 +5095,43 @@ class SingleInstanceTests(unittest.TestCase):
         self.assertTrue(c.acquire())
         c.release()
 
+    def test_lock_failure_is_fail_closed(self):
+        from single_instance import InstanceLock
+        with tempfile.TemporaryDirectory(prefix="lh_inst_err_") as td:
+            lock = InstanceLock(pathlib.Path(td))
+            with mock.patch("builtins.open", side_effect=OSError("lock open failed")):
+                self.assertFalse(lock.acquire())
+            self.assertIn("lock open failed", lock.last_error)
+
+    def test_busy_vs_facility_error_classification(self):
+        import errno
+        from single_instance import _is_busy_error
+        self.assertTrue(_is_busy_error(BlockingIOError()))
+        self.assertTrue(_is_busy_error(OSError(errno.EAGAIN, "busy")))
+        self.assertFalse(_is_busy_error(OSError(errno.ENOLCK, "no locks")))
+
+        class WinOSError(OSError):
+            pass
+
+        denied = WinOSError(errno.EACCES, "access denied")
+        denied.winerror = 5  # ERROR_ACCESS_DENIED: lock facility failure
+        self.assertFalse(_is_busy_error(denied))
+        for code in (32, 33):  # sharing / lock violation: another instance
+            busy = WinOSError(errno.EACCES, "busy")
+            busy.winerror = code
+            self.assertTrue(_is_busy_error(busy))
+
+    @unittest.skipIf(os.name == "nt", "POSIX flock only")
+    def test_flock_facility_error_is_reported(self):
+        import errno
+        from single_instance import InstanceLock
+        with tempfile.TemporaryDirectory(prefix="lh_inst_err_") as td:
+            lock = InstanceLock(pathlib.Path(td))
+            with mock.patch("fcntl.flock",
+                            side_effect=OSError(errno.ENOLCK, "no locks")):
+                self.assertFalse(lock.acquire())
+            self.assertIn("no locks", lock.last_error)
+
 
 class ConfigHelperTests(unittest.TestCase):
     def test_inline_comments_are_stripped(self):
@@ -5114,6 +5151,46 @@ class ConfigHelperTests(unittest.TestCase):
         self.assertEqual(parsed.get("HARNESS_SANDBOX_BWRAP"), "")
         self.assertEqual(parsed.get("HARNESS_SANDBOX_FALLBACK"), "confirm")
 
+    def test_save_values_serializes_concurrent_writes(self):
+        import config_store as cs
+        with tempfile.TemporaryDirectory(prefix="lh_cfg_") as td:
+            path = pathlib.Path(td) / ".env"
+            active: list[int] = []
+            max_active = [0]
+            guard = threading.Lock()
+            orig = cs.atomic_write
+
+            def slow_write(target, text, **kwargs):
+                with guard:
+                    active.append(1)
+                    max_active[0] = max(max_active[0], len(active))
+                try:
+                    time.sleep(0.04)
+                    orig(target, text, **kwargs)
+                finally:
+                    with guard:
+                        active.pop()
+
+            old_env = {k: os.environ.get(k) for k in cs.DEFAULTS}
+            try:
+                with mock.patch.object(cs, "atomic_write", side_effect=slow_write):
+                    t1 = threading.Thread(
+                        target=cs.save_values,
+                        args=({"HARNESS_BLOCK_KEYWORDS": ".env,sk-"}, str(path)))
+                    t2 = threading.Thread(
+                        target=cs.save_values,
+                        args=({"HARNESS_BLOCK_KEYWORDS": "token"}, str(path)))
+                    t1.start(); t2.start(); t1.join(); t2.join()
+                self.assertEqual(max_active[0], 1)
+                self.assertTrue(path.is_file())
+                self.assertIn("HARNESS_BLOCK_KEYWORDS=", path.read_text(encoding="utf-8"))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
     def test_close_to_background_defaults_and_override(self):
         import config_store as cs
         self.assertTrue(cs.close_to_background({}, "darwin"))
@@ -5129,6 +5206,108 @@ class ConfigHelperTests(unittest.TestCase):
             {"CLOSE_TO_BACKGROUND": "off"}, "darwin"))
         self.assertIn("CLOSE_TO_BACKGROUND", cs.DEFAULTS)
         self.assertIn("HARNESS_CHILD_TIMEOUT", cs.DEFAULTS)
+
+
+class BootstrapUvTests(unittest.TestCase):
+    def test_uv_asset_mapping_is_pinned(self):
+        import bootstrap
+        cases = [
+            ("darwin", "arm64", "uv-aarch64-apple-darwin.tar.gz"),
+            ("darwin", "x86_64", "uv-x86_64-apple-darwin.tar.gz"),
+            ("linux", "x86_64", "uv-x86_64-unknown-linux-gnu.tar.gz"),
+            ("linux", "aarch64", "uv-aarch64-unknown-linux-gnu.tar.gz"),
+            ("win32", "AMD64", "uv-x86_64-pc-windows-msvc.zip"),
+            ("win32", "ARM64", "uv-aarch64-pc-windows-msvc.zip"),
+        ]
+        for plat, machine, asset in cases:
+            got, sha = bootstrap._uv_asset_for(plat, machine)
+            self.assertEqual(got, asset)
+            self.assertEqual(sha, bootstrap.UV_SHA256[asset])
+            self.assertEqual(len(sha), 64)
+        with self.assertRaises(RuntimeError):
+            bootstrap._uv_asset_for("linux", "mips64")
+
+    def test_python_command_preserves_spaced_paths(self):
+        import bootstrap
+        spaced = "/tmp/My Home/hb/bin/python3.13"
+        self.assertEqual(bootstrap._python_command(spaced), [spaced])
+        self.assertEqual(bootstrap._python_command(r"C:\Windows\py.exe -3"),
+                         [r"C:\Windows\py.exe", "-3"])
+        self.assertEqual(bootstrap._python_command(r"C:\Windows\py.bat -3"),
+                         [r"C:\Windows\py.bat", "-3"])
+        self.assertEqual(bootstrap._python_command(r"C:\My Tools\python.exe"),
+                         [r"C:\My Tools\python.exe"])
+
+    def test_safe_extract_tar_rejects_traversal(self):
+        import io
+        import tarfile
+        import bootstrap
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("../escaped")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"x"))
+        with tempfile.TemporaryDirectory(prefix="lh_tar_") as td:
+            dest = pathlib.Path(td) / "extract"
+            dest.mkdir()
+            with tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode="r:gz") as tf:
+                with self.assertRaises(RuntimeError):
+                    bootstrap._safe_extract_tar(tf, dest)
+            self.assertFalse((dest.parent / "escaped").exists())
+
+    def test_uv_download_checks_sha256(self):
+        import hashlib
+        import io
+        import tarfile
+        import bootstrap
+        payload = b"#!/bin/sh\necho uv\n"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("uv-test/uv")
+            ti.size = len(payload)
+            ti.mode = 0o755
+            tf.addfile(ti, io.BytesIO(payload))
+        blob = buf.getvalue()
+        good = hashlib.sha256(blob).hexdigest()
+
+        class _Resp(io.BytesIO):
+            def geturl(self):
+                return "https://example.invalid/uv-test.tar.gz"
+
+        with tempfile.TemporaryDirectory(prefix="lh_uv_test_") as td:
+            dest = pathlib.Path(td) / "uv"
+            with mock.patch.object(bootstrap, "_uv_asset_for",
+                                   return_value=("uv-test.tar.gz", good)), \
+                 mock.patch.object(bootstrap.urllib.request, "urlopen",
+                                   return_value=_Resp(blob)):
+                bootstrap._download_verified_uv(dest)
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), payload)
+            bad_dest = pathlib.Path(td) / "uv"
+            bad_dest.unlink()
+            with mock.patch.object(bootstrap, "_uv_asset_for",
+                                   return_value=("uv-test.tar.gz", "0" * 64)), \
+                 mock.patch.object(bootstrap.urllib.request, "urlopen",
+                                   return_value=_Resp(blob)):
+                with self.assertRaises(RuntimeError):
+                    bootstrap._download_verified_uv(bad_dest)
+            self.assertFalse(bad_dest.exists())
+
+    def test_launchers_do_not_pipe_unverified_uv_installer(self):
+        root = pathlib.Path(__file__).resolve().parent
+        sh = (root / "ensure_python.sh").read_text(encoding="utf-8")
+        ps = (root / "ensure_python.ps1").read_text(encoding="utf-8-sig")
+        boot = (root / "bootstrap.py").read_text(encoding="utf-8")
+        for text in (sh, ps, boot):
+            self.assertNotIn("astral.sh", text)
+            self.assertNotIn("install.sh", text)
+            self.assertNotIn("install.ps1", text)
+        for asset, sha in __import__("bootstrap").UV_SHA256.items():
+            self.assertIn(sha, sh + ps + boot)
+            self.assertIn(asset, sh + ps + boot)
+        self.assertIn("Get-FileHash", ps)
+        self.assertIn("_file_sha256", sh)
+        self.assertIn("_download_verified_uv", boot)
 
 
 class WindowsLauncherTests(unittest.TestCase):
@@ -9631,7 +9810,7 @@ class MultiSessionGuiTests(unittest.TestCase):
         self.assertNotIn(sid_b, gui.running_sids)
         self.assertIn(sid_b, gui._unread_sids)
 
-    def test_modal_confirm_queue_no_silent_reject(self):
+    def test_modal_confirm_queue_scoped_per_session(self):
         root, ag, gui, _env = self._make_gui()
         sid_a = ag.active_session_id()
         sid_b = ag.new_session("会话 B")["id"]
@@ -9643,33 +9822,45 @@ class MultiSessionGuiTests(unittest.TestCase):
         gui.q.put(("confirm_exec", ("bash", "echo one", ev1, box1, sid_b)))
         gui.q.put(("confirm_exec", ("bash", "echo two", ev2, box2, sid_a)))
         gui._poll(once=True)
-        self.assertIsNotNone(gui._confirm_active)
-        self.assertEqual(gui._confirm_active.get("detail"), "echo one")
-        self.assertFalse(ev1.is_set())
-        self.assertFalse(ev2.is_set())
-        # 弹窗标注来源会话标题
-        self.assertIn("会话 B", gui._confirm_msg_lbl.cget("text"))
-        gui._confirm_yes()
-        self.assertTrue(ev1.is_set())
-        self.assertTrue(box1["ok"])
-        self.assertFalse(ev2.is_set())
-        # 第二个确认自动接着弹出
+        # 正在看 A：只弹 A 的确认；B 的确认留在 B 的队列里不抢焦点
         self.assertIsNotNone(gui._confirm_active)
         self.assertEqual(gui._confirm_active.get("detail"), "echo two")
+        self.assertFalse(ev1.is_set())
+        self.assertFalse(ev2.is_set())
+        gui._confirm_yes()
+        self.assertTrue(ev2.is_set())
+        self.assertTrue(box2["ok"])
+        self.assertFalse(ev1.is_set())
+        self.assertIsNone(gui._confirm_active)
+        # B 的确认仍在等待，但不阻塞 A 自己的本地确认
+        ran_a = []
+        gui._confirm("A 本地确认？", lambda: ran_a.append(1))
+        self.assertEqual(gui._confirm_active.get("type"), "local")
+        gui._confirm_yes()
+        self.assertEqual(ran_a, [1])
+        self.assertIsNone(gui._confirm_active)
+        # 切到 B 才弹出 B 的确认，并标注来源会话标题
+        gui._refresh_sessions()
+        self._pump(root, gui)
+        gui._on_session_click(gui.session_sids.index(sid_b))
+        self._pump(root, gui)
+        self.assertIsNotNone(gui._confirm_active)
+        self.assertEqual(gui._confirm_active.get("detail"), "echo one")
+        self.assertIn("会话 B", gui._confirm_msg_lbl.cget("text"))
         # 弹窗进行中排入本地确认：不顶掉，等前一个处理完
         ran = []
         gui._confirm("本地确认？", lambda: ran.append(1))
-        self.assertEqual(gui._confirm_active.get("detail"), "echo two")
-        gui._hide_confirm()
-        self.assertTrue(ev2.is_set())
-        self.assertFalse(box2["ok"])
+        self.assertEqual(gui._confirm_active.get("detail"), "echo one")
+        gui._confirm_yes()
+        self.assertTrue(ev1.is_set())
+        self.assertTrue(box1["ok"])
         self.assertEqual(gui._confirm_active.get("type"), "local")
         gui._confirm_yes()
         self.assertEqual(ran, [1])
         self.assertIsNone(gui._confirm_active)
         # 选择卡在弹窗未处理前排队，不会被 modal 的 grab 卡死/覆盖
         ev3, box3 = threading.Event(), {"ok": False}
-        gui.q.put(("confirm_exec", ("bash", "echo three", ev3, box3, "")))
+        gui.q.put(("confirm_exec", ("bash", "echo three", ev3, box3, sid_b)))
         gui._poll(once=True)
         evc, boxc = threading.Event(), {"answer": ""}
         gui.q.put(("choice", ("选哪个？", ["A", "B"], evc, boxc)))
@@ -9684,6 +9875,24 @@ class MultiSessionGuiTests(unittest.TestCase):
         gui._pick_choice("B")
         self.assertTrue(evc.is_set())
         self.assertEqual(boxc["answer"], "B")
+
+    def test_cancel_pending_confirm_on_session_delete(self):
+        root, ag, gui, _env = self._make_gui()
+        sid_a = ag.active_session_id()
+        sid_b = ag.new_session("会话 B")["id"]
+        ag.switch_session(sid_a)
+        gui._reload_chat()
+        self._pump(root, gui)
+        ev, box = threading.Event(), {"ok": True}
+        gui._enqueue_confirm({
+            "type": "exec", "kind": "bash", "detail": "echo pending",
+            "event": ev, "box": box, "session_id": sid_b})
+        self.assertFalse(ev.is_set())
+        self.assertIsNone(gui._confirm_active)
+        gui._cancel_pending_confirms(sid_b)
+        self.assertTrue(ev.is_set())
+        self.assertFalse(box["ok"])
+        self.assertNotIn(sid_b, gui._confirm_queues)
 
     def test_stop_with_pending_wake_does_not_restart_turn(self):
         root, ag, gui, _env = self._make_gui()

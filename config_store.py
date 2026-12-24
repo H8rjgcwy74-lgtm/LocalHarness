@@ -15,10 +15,12 @@ import sys
 import json
 import hashlib
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("harness")
+_CONFIG_LOCK = threading.RLock()
 
 import app_paths
 from atomic_write import atomic_write
@@ -305,56 +307,61 @@ def _parse(text: str) -> dict[str, str]:
 
 def read_values(path: str | None = None) -> dict[str, str]:
     """读配置：.env 优先（override），没写的值用默认 / 进程环境。"""
-    p = env_path(path)
-    file_vals: dict[str, str] = {}
-    if p.is_file():
-        try:
-            file_vals = _parse(p.read_text(encoding="utf-8"))
-        except Exception as e:
-            log.warning("read .env failed: %s", e)
-    # 与旧行为一致：.env 里的值覆盖进程环境
-    for k, v in file_vals.items():
-        os.environ[k] = v
-    vals = dict(DEFAULTS)
-    for k in vals:
-        envv = os.environ.get(k)
-        if envv is not None and envv != "":
-            vals[k] = envv
-    return vals
+    with _CONFIG_LOCK:
+        p = env_path(path)
+        file_vals: dict[str, str] = {}
+        if p.is_file():
+            try:
+                file_vals = _parse(p.read_text(encoding="utf-8"))
+            except Exception as e:
+                log.warning("read .env failed: %s", e)
+        # 与旧行为一致：.env 里的值覆盖进程环境
+        for k, v in file_vals.items():
+            os.environ[k] = v
+        vals = dict(DEFAULTS)
+        for k in vals:
+            envv = os.environ.get(k)
+            if envv is not None and envv != "":
+                vals[k] = envv
+        return vals
 
 
 def save_values(values: dict[str, str], path: str | None = None) -> Path:
-    """把配置写回 .env（保留未知键和注释），并让当前进程立即生效。"""
-    p = env_path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    lines: list[str] = []
-    if p.is_file():
-        try:
-            lines = p.read_text(encoding="utf-8").splitlines()
-        except Exception:
-            lines = []
-    known = set(DEFAULTS)
-    out: list[str] = []
-    seen: set[str] = set()
-    for line in lines:
-        s = line.strip()
-        if s and not s.startswith("#") and "=" in s:
-            k = s.split("=", 1)[0].strip()
-            if k in known:
-                if k in seen:
+    """把配置写回 .env（保留未知键和注释），并让当前进程立即生效。
+
+    读-改-写全程持锁，避免多个线程同时保存时互相覆盖（last-write-wins 丢更新）。
+    """
+    with _CONFIG_LOCK:
+        p = env_path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        if p.is_file():
+            try:
+                lines = p.read_text(encoding="utf-8").splitlines()
+            except Exception:
+                lines = []
+        known = set(DEFAULTS)
+        out: list[str] = []
+        seen: set[str] = set()
+        for line in lines:
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k = s.split("=", 1)[0].strip()
+                if k in known:
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    v = str(values.get(k, DEFAULTS[k]))
+                    out.append(f"{k}={v}")
                     continue
-                seen.add(k)
-                v = str(values.get(k, DEFAULTS[k]))
-                out.append(f"{k}={v}")
-                continue
-        out.append(line)
-    for k in DEFAULTS:
-        if k not in seen:
-            out.append(f"{k}={str(values.get(k, DEFAULTS[k]))}")
-    atomic_write(p, "\n".join(out).rstrip() + "\n", mode=0o600, unique=False)
-    for k in DEFAULTS:
-        os.environ[k] = str(values.get(k, DEFAULTS[k]))
-    return p
+            out.append(line)
+        for k in DEFAULTS:
+            if k not in seen:
+                out.append(f"{k}={str(values.get(k, DEFAULTS[k]))}")
+        atomic_write(p, "\n".join(out).rstrip() + "\n", mode=0o600, unique=False)
+        for k in DEFAULTS:
+            os.environ[k] = str(values.get(k, DEFAULTS[k]))
+        return p
 
 
 def local_config(values: dict[str, str]):

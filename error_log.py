@@ -214,7 +214,10 @@ def swallowed_summary(ws: Path | None = None, limit: int = 30) -> dict:
 def install_hooks(ws: Path, audit: Any = None):
     """安装未捕获异常兜底（sys / thread / unraisable）。Tk 回调在 GUI 里另装。"""
     global _AUDIT
-    _ensure(ws)
+    try:
+        _ensure(ws)
+    except Exception:
+        pass
     if audit is not None:
         _AUDIT = audit
 
@@ -262,7 +265,10 @@ def report_error(component: str, operation: str, exc: BaseException | None = Non
     ws = _WS
     if ws is None:
         return {}
-    _ensure(ws)
+    try:
+        _ensure(ws)
+    except Exception:
+        pass
     lvl = str(level or "warning").lower()
     rec = {
         "ts": round(time.time(), 3),

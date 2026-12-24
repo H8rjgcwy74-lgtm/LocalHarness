@@ -7,6 +7,7 @@ param([string]$Root = (Get-Location).Path)
 $ErrorActionPreference = "Continue"
 $ProgressPreference = "SilentlyContinue"
 $PY_VERSION = "3.13.15"
+$UV_VERSION = "0.14.0"
 
 function Write-Diag([string]$text) {
     [Console]::Error.WriteLine($text)
@@ -65,20 +66,80 @@ if (-not $py) {
     }
 }
 
-# 没有就下载 uv（官方单文件）+ 固定版本独立 Python，不碰系统目录
+# 没有就下载固定版本 uv（校验 SHA-256）+ 固定版本独立 Python，不碰系统目录
 if (-not $py) {
-    Write-Diag "未检测到 Python 3.12+，正在自动下载独立 Python $PY_VERSION（uv，免管理员）..."
+    Write-Diag "未检测到 Python 3.12+，正在自动下载独立 Python $PY_VERSION（uv $UV_VERSION，固定版本 + SHA-256 校验，免管理员）..."
     $tools = Join-Path $Root '.tools'
     if (-not (Test-Path -LiteralPath $tools)) { New-Item -ItemType Directory -Force -Path $tools | Out-Null }
-    $env:UV_INSTALL_DIR = $tools
-    try {
-        $installer = Invoke-RestMethod -Uri 'https://astral.sh/uv/install.ps1'
-        & ([scriptblock]::Create([string]$installer)) 2>&1 | ForEach-Object { Write-Diag ([string]$_) }
-    } catch {
-        Write-Diag "❌ uv 下载失败，请手动安装 Python 3.12+ 后重试。"
-        exit 1
-    }
     $uv = Join-Path $tools 'uv.exe'
+    $uvOk = $false
+    if (Test-Path -LiteralPath $uv) {
+        try {
+            $verOut = @(& $uv --version 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $verOut.Count -gt 0) {
+                $firstLine = ([string]$verOut[0]).Trim()
+                $tokens = @($firstLine -split '\s+')
+                if ($tokens.Count -ge 2 -and $tokens[0] -eq 'uv' -and $tokens[1] -eq $UV_VERSION) {
+                    $uvOk = $true
+                }
+            }
+        } catch {}
+    }
+    if (-not $uvOk) {
+        if (Test-Path -LiteralPath $uv) {
+            Write-Diag "检测到旧版 uv，正在替换为固定版本 uv $UV_VERSION（SHA-256 校验）..."
+        }
+        $asset = $null
+        $expected = $null
+        $arch = $env:PROCESSOR_ARCHITECTURE
+        if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+        switch (([string]$arch).ToUpperInvariant()) {
+            'AMD64' {
+                $asset = 'uv-x86_64-pc-windows-msvc.zip'
+                $expected = '4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f'
+            }
+            'ARM64' {
+                $asset = 'uv-aarch64-pc-windows-msvc.zip'
+                $expected = '8499027486706f43a068b484e8ff22cc2eafe84d9207da46de848832544ff404'
+            }
+        }
+        if (-not $asset -or -not $expected) {
+            Write-Diag "❌ 当前 CPU 架构没有可校验的 uv 发布包，请手动安装 Python 3.12+ 后重试。"
+            exit 1
+        }
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("lh_uv_" + [Guid]::NewGuid().ToString("N"))
+        $tmpUv = "$uv.tmp." + [Guid]::NewGuid().ToString("N")
+        try {
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            $zip = Join-Path $tmp $asset
+            $url = "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$asset"
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                try {
+                    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 300
+                    break
+                } catch {
+                    if ($attempt -ge 2) { throw }
+                    Start-Sleep -Seconds 2
+                }
+            }
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+                throw "SHA-256 mismatch (expected $expected, got $actual)"
+            }
+            $extract = Join-Path $tmp 'x'
+            Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+            $found = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'uv.exe' -File | Select-Object -First 1
+            if (-not $found) { throw "uv.exe not found in archive" }
+            Copy-Item -LiteralPath $found.FullName -Destination $tmpUv -Force
+            Move-Item -LiteralPath $tmpUv -Destination $uv -Force
+        } catch {
+            Write-Diag "❌ uv 下载或校验失败：$($_.Exception.Message)。请手动安装 Python 3.12+ 后重试。"
+            exit 1
+        } finally {
+            Remove-Item -LiteralPath $tmpUv -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (-not (Test-Path -LiteralPath $uv)) {
         Write-Diag "❌ uv 未找到，请手动安装 Python 3.12+ 后重试。"
         exit 1

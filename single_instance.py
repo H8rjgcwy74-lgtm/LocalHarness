@@ -10,10 +10,31 @@
 from __future__ import annotations
 import error_log
 
+import errno
 import os
 from pathlib import Path
 
 import app_paths
+
+
+def _report_error(operation: str, exc: BaseException) -> None:
+    try:
+        error_log.report_error("single_instance", operation, exc, level="error")
+    except Exception as e:
+        error_log.swallow("single_instance._report_error", e)
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    """True only when the lock is held by another instance, not on lock failure."""
+    if isinstance(exc, BlockingIOError):
+        return True
+    win = getattr(exc, "winerror", None)
+    if win is not None:
+        # On Windows an OSError also carries errno=EACCES for ACCESS_DENIED (5);
+        # only sharing/lock-violation codes mean "another instance holds it".
+        return win in (32, 33)  # ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+    code = getattr(exc, "errno", None)
+    return code in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK)
 
 
 class InstanceLock:
@@ -23,54 +44,75 @@ class InstanceLock:
         self.req_path = self.dir / "show_window.request"
         self._fh = None
         self.held = False
+        self.last_error = ""
 
     def acquire(self) -> bool:
         """尝试拿锁。成功返回 True（持有直到 release / 进程退出）。
 
-        锁设施本身出错时放行（返回 True），不因为文件系统问题挡住启动。
+        锁设施本身出错时 fail-closed（返回 False 并记录 last_error），
+        避免单实例保护静默失效开出两个实例；已持有锁时 last_error 为空。
         """
+        self.last_error = ""
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
-            fh = open(self.lock_path, "a+", encoding="utf-8")
-        except Exception:
-            return True
+            try:
+                fh = open(self.lock_path, "r+b")
+            except FileNotFoundError:
+                fh = open(self.lock_path, "w+b")
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            _report_error("open_lock", e)
+            return False
         try:
+            # 只在文件为空时补占位字节（此时还没有实例能持锁）；拿到锁后
+            # 先写 PID 再截断，避免 Windows 上出现“先截断到 0”被另一实例
+            # 写入触发误判的竞态。
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
             if os.name == "nt":
                 import msvcrt
-                # msvcrt.locking 锁 1 个字节：空文件先写一个字节占位
-                fh.seek(0, os.SEEK_END)
-                if fh.tell() == 0:
-                    fh.write("\n")
-                    fh.flush()
-                fh.seek(0)
                 try:
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                except OSError:
+                except OSError as e:
                     fh.close()
+                    if _is_busy_error(e):
+                        return False
+                    self.last_error = f"{type(e).__name__}: {e}"
+                    _report_error("lock", e)
                     return False
             else:
                 import fcntl
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
+                except OSError as e:
                     fh.close()
+                    if _is_busy_error(e):
+                        return False
+                    self.last_error = f"{type(e).__name__}: {e}"
+                    _report_error("lock", e)
                     return False
             try:
+                payload = str(os.getpid()).encode("ascii")
                 fh.seek(0)
-                fh.truncate()
-                fh.write(str(os.getpid()))
+                fh.write(payload)
+                fh.truncate(len(payload))
                 fh.flush()
             except Exception as e:
                 error_log.swallow("single_instance.InstanceLock.acquire", e)
             self._fh = fh
             self.held = True
             return True
-        except Exception:
+        except Exception as e:
             try:
                 fh.close()
-            except Exception as e:
-                error_log.swallow("single_instance.InstanceLock.acquire", e)
-            return True
+            except Exception as e2:
+                error_log.swallow("single_instance.InstanceLock.acquire", e2)
+            self.last_error = f"{type(e).__name__}: {e}"
+            _report_error("acquire", e)
+            return False
 
     def release(self) -> None:
         if self._fh is None:

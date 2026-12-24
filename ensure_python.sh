@@ -66,18 +66,118 @@ if [ -z "$PY_BOOT" ]; then
     done
 fi
 
-# 3) 没有就下载 uv（官方单文件），再用 uv 装固定版本 3.13.15，全程不碰系统目录
+# 3) 没有就下载固定版本 uv（校验 SHA-256），再用 uv 装固定版本 3.13.15，不碰系统目录
+UV_VERSION="0.14.0"
+UV_BASE_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"
+
+_uv_asset() {
+    local os arch
+    os="$(uname -s 2>/dev/null || echo unknown)"
+    arch="$(uname -m 2>/dev/null || echo unknown)"
+    case "${os}:${arch}" in
+        Darwin:arm64) echo "uv-aarch64-apple-darwin.tar.gz" ;;
+        Darwin:x86_64) echo "uv-x86_64-apple-darwin.tar.gz" ;;
+        Linux:x86_64) echo "uv-x86_64-unknown-linux-gnu.tar.gz" ;;
+        Linux:aarch64|Linux:arm64) echo "uv-aarch64-unknown-linux-gnu.tar.gz" ;;
+        *) return 1 ;;
+    esac
+}
+
+_uv_sha() {
+    case "$1" in
+        uv-aarch64-apple-darwin.tar.gz)
+            echo "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1" ;;
+        uv-x86_64-apple-darwin.tar.gz)
+            echo "07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45" ;;
+        uv-aarch64-unknown-linux-gnu.tar.gz)
+            echo "8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef" ;;
+        uv-x86_64-unknown-linux-gnu.tar.gz)
+            echo "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9" ;;
+        *) return 1 ;;
+    esac
+}
+
+_file_sha256() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    else
+        echo ""
+    fi
+}
+
+_download_uv() {
+    local asset sha tmp archive actual found
+    asset="$(_uv_asset)" || {
+        echo "❌ 当前系统/架构没有可校验的 uv 发布包，请手动安装 Python 3.13.15。"
+        return 1
+    }
+    sha="$(_uv_sha "$asset")" || {
+        echo "❌ 缺少 uv 校验值，请手动安装 Python 3.13.15。"
+        return 1
+    }
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/lh_uv.XXXXXX" 2>/dev/null)" || {
+        echo "❌ 无法创建临时目录，请手动安装 Python 3.13.15。"
+        return 1
+    }
+    archive="$tmp/$asset"
+    if ! curl -fL --connect-timeout 20 --max-time 300 --retry 2 -o "$archive" "$UV_BASE_URL/$asset"; then
+        rm -rf "$tmp"
+        echo "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
+        return 1
+    fi
+    actual="$(_file_sha256 "$archive" | tr 'A-F' 'a-f')"
+    if [ "$actual" != "$sha" ]; then
+        rm -rf "$tmp"
+        echo "❌ uv SHA-256 校验失败，已拒绝安装；请手动安装 Python 3.13.15。"
+        return 1
+    fi
+    if ! tar -xzf "$archive" -C "$tmp" 2>/dev/null; then
+        rm -rf "$tmp"
+        echo "❌ uv 解压失败，请手动安装 Python 3.13.15。"
+        return 1
+    fi
+    found="$(find "$tmp" -type f -name uv 2>/dev/null | head -n 1)"
+    if [ -z "$found" ]; then
+        rm -rf "$tmp"
+        echo "❌ uv 发布包内未找到可执行文件，请手动安装 Python 3.13.15。"
+        return 1
+    fi
+    mkdir -p "$TOOLS"
+    if ! cp "$found" "$UV.tmp.$$" || ! chmod 755 "$UV.tmp.$$" || ! mv -f "$UV.tmp.$$" "$UV"; then
+        rm -f "$UV.tmp.$$"
+        rm -rf "$tmp"
+        echo "❌ uv 安装失败，请手动安装 Python 3.13.15。"
+        return 1
+    fi
+    rm -rf "$tmp"
+    return 0
+}
+
+_uv_ok() {
+    local out
+    [ -x "$UV" ] || return 1
+    out="$("$UV" --version 2>/dev/null || true)"
+    case "$out" in
+        "uv ${UV_VERSION}"|"uv ${UV_VERSION} "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 if [ -z "$PY_BOOT" ]; then
     echo "未检测到 Python 3.13.15，正在自动下载独立 Python（uv，免管理员）..."
     TOOLS="$ROOT/.tools"
     mkdir -p "$TOOLS"
     UV="$TOOLS/uv"
-    if [ ! -x "$UV" ]; then
+    if ! _uv_ok; then
+        if [ -e "$UV" ]; then
+            echo "检测到旧版 uv，正在替换为固定版本 uv ${UV_VERSION}（SHA-256 校验）..."
+        fi
         if ! command -v curl >/dev/null 2>&1; then
             _fail "❌ 自动安装需要 curl，请先装 curl 或手动安装 Python 3.13.15。"
         fi
-        # 官方安装脚本，UV_INSTALL_DIR 让 uv 只落在本文件夹里
-        curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$TOOLS" sh || _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
+        _download_uv || _fail "❌ uv 下载或校验失败，请手动安装 Python 3.13.15 后重试。"
     fi
     if [ ! -x "$UV" ]; then
         _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
