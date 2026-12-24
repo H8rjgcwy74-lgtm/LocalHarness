@@ -7952,11 +7952,12 @@ class AgentMediaToolTests(Base):
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0][3], "media")
             self.assertTrue(items[0][2])
-            self.assertIn("generated/agent_media.png", items[0][1])
+            expected_rel = str(pathlib.Path("generated") / "agent_media.png")
+            self.assertIn(expected_rel, items[0][1])
             ag._drain_inbox_into_history(lambda s: None, sid=sid)
             last = ag.history[-1]
             self.assertIn("[MEDIA_RESULT_", getattr(last, "content", ""))
-            self.assertIn("generated/agent_media.png", getattr(last, "content", ""))
+            self.assertIn(expected_rel, getattr(last, "content", ""))
             self.assertFalse(ag.runner.running_count(sid))
 
     def test_media_tool_cancel_and_failure_delivery(self):
