@@ -5215,14 +5215,22 @@ class WindowsLauncherTests(unittest.TestCase):
             (root / "ensure_python.ps1").write_text(
                 "Write-Output 'PowerShell module load failed: Get-ExecutionPolicy'\n"
                 "exit 1\n", encoding="utf-8-sig")
+            # 用假 powershell.cmd 固定探测输出与退出码，避免依赖 CI 机器上真实
+            # PowerShell 的模块初始化行为；精确复现“输出一行错误后退出 1”。
+            (root / "powershell.cmd").write_bytes(
+                ("@echo off\r\n"
+                 "echo PowerShell module load failed: Get-ExecutionPolicy\r\n"
+                 "exit /b 1\r\n").encode("utf-8"))
             (root / "bootstrap.py").write_text(
                 "open('bootstrap_ran.txt', 'w').write('ran')\n", encoding="utf-8")
             script = root / "start.bat"
             self.assertTrue(script.is_file())
             self.assertTrue((root / "ensure_python.ps1").is_file())
+            env = dict(os.environ)
+            env["PATH"] = str(root) + os.pathsep + env.get("PATH", "")
             r = subprocess.run(["cmd", "/d", "/c", str(script)], cwd=str(root),
                                input="\r\n", capture_output=True, text=True,
-                               timeout=30)
+                               timeout=30, env=env)
             out = (r.stdout or "") + (r.stderr or "")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("PowerShell module load failed: Get-ExecutionPolicy", out,
