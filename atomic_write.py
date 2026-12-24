@@ -41,7 +41,13 @@ def _replace_loop(tmp: Path, target: Path, text: str, *, encoding: str,
     last: OSError | None = None
     for attempt in range(max(1, attempts)):
         try:
-            tmp.write_text(text, encoding=encoding)
+            if mode is not None:
+                # 从创建起就用目标权限（不被 umask 放宽），避免 tmp 短暂全局可读
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                with os.fdopen(fd, "w", encoding=encoding) as f:
+                    f.write(text)
+            else:
+                tmp.write_text(text, encoding=encoding)
             if mode is not None:
                 try:
                     tmp.chmod(mode)

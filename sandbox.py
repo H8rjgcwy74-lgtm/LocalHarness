@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +87,18 @@ def _under(path: Path, root: Path) -> bool:
         root = root.resolve()
     except Exception:
         return False
-    return path == root or root in path.parents
+    if path == root or root in path.parents:
+        return True
+    try:
+        if path.exists() and root.exists() and os.path.samefile(path, root):
+            return True
+    except OSError as e:
+        error_log.swallow("sandbox._under.samefile", e)
+    pk = unicodedata.normalize("NFC", os.path.normpath(str(path)))
+    rk = unicodedata.normalize("NFC", os.path.normpath(str(root)))
+    if sys.platform in ("darwin", "win32"):
+        pk, rk = pk.casefold(), rk.casefold()
+    return pk == rk or pk.startswith(rk.rstrip(os.sep) + os.sep)
 
 
 def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, list[Path]]:
@@ -105,6 +117,7 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
         env, env.with_name(env.name + ".tmp"),
         ud / "mcp.json", ud / "mcp.json.tmp", ud / "mcp_logs",
         ud / "plugins.json", ud / "plugins.json.tmp", ud / "plugin_logs",
+        ws / "hooks.json", ws / "hooks.json.tmp", ws / "hooks.json.lock",
         ws / "audit", ws / "sessions", ws / "logs",
         db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"),
     ]

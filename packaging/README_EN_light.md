@@ -94,7 +94,7 @@ No Python runtime is bundled (only a few MB); a **native shell** points at `.ven
 - Context compacts automatically at 80%; you can also click "Compress context". Send, compress and upload are disabled with no session.
 - Long sessions render only the latest page, with "Load earlier" at the top. Tool blocks expand on click and release their content when collapsed again.
 - Chat Markdown renders math formulas (`$...$` / `\(...\)` inline, `$$...$$` / `\[...\]` display) offline to images with matplotlib mathtext; right-click a formula to copy LaTeX; failures fall back to raw text.
-- Background/media tasks are managed in Tasks; skills are imported and trusted in Skills; logs are filtered and exported in Security → Logs; observer and canary settings live in Security → Monitoring.
+- Background/media tasks are managed in Tasks; skills are imported and trusted in Skills; logs are filtered and exported in Security → Logs; observer and canary settings live in Security → Monitoring; reminder hooks live in Security → Hooks; a built-in Network / Git safety hook is on by default, reminding before egress/Git commands and best-effort blocking common sensitive files and `git add .`/`-A`; this is not a complete security boundary and still relies on confirmations, the sandbox and permission switches. Hooks combine inline text, skill references or a specific memory reference; they only remind and never run commands or bypass safety gates, and referenced skill/memory content is wrapped in a nonce-delimited `UNTRUSTED REFERENCE DATA` block. The agent can manage them with `manage_hooks`, and every change follows the same approval mode as Bash with a confirmation dialog.
 
 ## 4. Settings
 
@@ -235,6 +235,7 @@ Manual GUI-only actions; never registered as agent tools:
 | `sessions/` | session metadata `index.json` + `<sid>.jsonl` (export/compat) | protected, unreadable by agent |
 | `logs/` | `errors.jsonl` (unexpected errors + traceback), `swallowed.jsonl` (exceptions swallowed by except, rate-limited/aggregated, rotated), `harness.log` (rotating runtime log) | protected, unreadable by agent |
 | `memory/` | long-term memory: `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **read-only**; only the memory tools and the panel can write |
+| `hooks.json` | reminder hook config (0600; inline text + skill/single-memory references) | protected; only via `manage_hooks` + confirmation or Security → Hooks |
 | `workspace/sessions/<sid>/` | per-session folder (`workspace/` + `uploads/`), organization by convention | read/write (not a permission boundary) |
 | `task_runs/` | background task records | internal, invisible to the agent |
 | `cloud_cache/` | cloud call cache | internal |
@@ -290,6 +291,7 @@ Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX
 ## Audit log (all persisted, verifiable)
 
 - `data/audit/events.jsonl` is the unified event stream (primary record): `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`. **Every entry is chained to the previous hash and HMAC-signed**; SQLite `audit_events` is a mirror. `verify_chain()` checks both copies and both chains, detecting single edits, middle deletions, seq/prev discontinuities and dual-write mismatches; **tail truncation and rollback** are caught by an external anchor outside `data/` (`audit_state/`; the HMAC key lives in the macOS Keychain or a 0600 state file), and the signed chain cannot be recomputed without the key.
+  Accepting a historical issue: "Mark as OK" on the Logs page is user-only and requires GUI confirmation (not an agent tool). It never rewrites the old JSONL; the signed anchor records the accepted baseline and reason, so historical records are skipped while new records remain strictly verified and new issues alert again. The baseline is derived only from a valid signed anchor (or a fully hash+HMAC verified chain), never from an unverified tail; unparseable JSONL is rejected on confirm.
 - Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.cmd/exec.python` (code/Shell execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.memory_write` (compaction memory/summary — char counts, upto, chunks and token estimate), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
 - **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
 - Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
@@ -562,6 +564,7 @@ Six switches — five permission switches plus the read-only auto-approval — e
 | `sessions/` (session history) | tamper-proofing, no history exfiltration |
 | `.env` (API keys) | prevent self-escalation / key leakage |
 | `mcp.json` / `mcp_logs/` (same level as `.env`) | prevent the agent from ticking tools or swapping a server command (that would be self-escalation + arbitrary command execution) |
+| `hooks.json` (under `data/`) | prevent silent rewrites of injected reminders; only via `manage_hooks` with the same approval mode as Bash |
 | Program source/resource directory (`harness_core.py` etc., incl. `seed_skills/` and `assets/`) | prevent the agent from rewriting its own code into a backdoor that takes effect on next launch; identical on all three platforms |
 | `data/memory/` (long-term memory) | **Read-only**: writable only through the memory tools and the panel; otherwise full file access would let the agent bypass the gate and edit memory directly (durable prompt poisoning) |
 

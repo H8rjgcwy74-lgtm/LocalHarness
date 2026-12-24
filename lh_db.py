@@ -270,6 +270,35 @@ def import_audit(conn: sqlite3.Connection, path: Path) -> int:
     return n
 
 
+def sync_audit_records(conn: sqlite3.Connection, records: list[dict]) -> int:
+    """把给定记录中 SQLite 缺失的 seq 补进 audit_events；不覆盖已有行。"""
+    try:
+        existing = {int(r["seq"]) for r in conn.execute(
+            "SELECT seq FROM audit_events").fetchall()}
+    except Exception as e:
+        error_log.swallow("lh_db.sync_audit_records", e)
+        return 0
+    n = 0
+    try:
+        for rec in records or []:
+            try:
+                if not isinstance(rec, dict):
+                    continue
+                seq = int(rec.get("seq", 0) or 0)
+                if seq in existing:
+                    continue
+                if insert_audit(conn, rec):
+                    n += 1
+                    existing.add(seq)
+            except Exception:
+                continue
+        if n:
+            commit(conn)
+    except Exception as e:
+        error_log.swallow("lh_db.sync_audit_records", e)
+    return n
+
+
 def sync_audit(conn: sqlite3.Connection, path: Path) -> int:
     """把 JSONL 中 SQLite 缺失的 seq 补进 audit_events（JSONL 为主、SQLite 为镜像）。
 
@@ -278,13 +307,7 @@ def sync_audit(conn: sqlite3.Connection, path: Path) -> int:
     """
     if not path.exists():
         return 0
-    try:
-        existing = {int(r["seq"]) for r in conn.execute(
-            "SELECT seq FROM audit_events").fetchall()}
-    except Exception as e:
-        error_log.swallow("lh_db.sync_audit", e)
-        return 0
-    n = 0
+    records: list[dict] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -292,20 +315,13 @@ def sync_audit(conn: sqlite3.Connection, path: Path) -> int:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line)
-                    seq = int(rec.get("seq", 0) or 0)
-                    if seq in existing:
-                        continue
-                    if insert_audit(conn, rec):
-                        n += 1
-                        existing.add(seq)
+                    records.append(json.loads(line))
                 except Exception:
                     continue
-        if n:
-            commit(conn)
     except Exception as e:
         error_log.swallow("lh_db.sync_audit", e)
-    return n
+        return 0
+    return sync_audit_records(conn, records)
 
 
 def _audit_row_rec(r: sqlite3.Row) -> dict | None:

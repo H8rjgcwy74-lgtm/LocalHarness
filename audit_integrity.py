@@ -322,17 +322,89 @@ def verify_anchor(anchor: dict, key: bytes) -> tuple[bool, str]:
     return True, ""
 
 
+def _clean_acceptances(items: object) -> list[dict]:
+    """规范化用户确认过的历史异常基线；只保留结构完整的最近 20 条。"""
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    for it in items[-20:]:
+        if not isinstance(it, dict):
+            continue
+        try:
+            seq = int(it.get("seq", -1))
+        except Exception:
+            continue
+        h = str(it.get("hash") or "")
+        if seq < 0 or len(h) != 64 or any(c not in "0123456789abcdefABCDEF" for c in h):
+            continue
+        try:
+            cnt = int(it.get("count", -1))
+            off = int(it.get("offset", -1))
+        except Exception:
+            continue
+        jh = str(it.get("history_sha256") or "")
+        dh = str(it.get("db_history_sha256") or "")
+        if (cnt < 0 or off < 0 or len(jh) != 64 or len(dh) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in jh + dh)):
+            continue
+        try:
+            dv = int(it.get("digest_v", 1) or 1)
+        except Exception:
+            dv = 1
+        if dv not in (1, 2):
+            dv = 1
+        clean = {"v": 1, "seq": seq, "hash": h, "count": cnt, "offset": off,
+                 "history_sha256": jh, "db_history_sha256": dh}
+        if dv >= 2:
+            clean["digest_v"] = dv
+        try:
+            clean["at"] = round(float(it.get("at") or 0), 3)
+        except Exception:
+            clean["at"] = 0.0
+        if str(it.get("by") or ""):
+            clean["by"] = str(it.get("by"))[:32]
+        tr = str(it.get("trusted") or "")
+        if tr:
+            clean["trusted"] = tr[:32]
+        reason = str(it.get("reason") or "")[:300]
+        if reason:
+            clean["reason"] = reason
+        try:
+            trimmed = max(0, int(it.get("db_trimmed", 0) or 0))
+        except Exception:
+            trimmed = 0
+        if trimmed:
+            clean["db_trimmed"] = trimmed
+        if str(it.get("evidence") or ""):
+            clean["evidence"] = str(it.get("evidence"))[:500]
+        out.append(clean)
+    return out
+
+
 def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
-                 key: bytes, legacy_backfill: dict | None = None) -> Path:
+                 key: bytes, legacy_backfill: dict | None = None,
+                 acceptances: list[dict] | None = None) -> Path:
     """原子写入锚点并签名。失败会抛异常（调用方标记降级）。
 
     legacy_backfill：一次性旧版补签的持久标记（含 count/seq_first/seq_last/at）。
     只要它出现在签名锚点里，后续启动就不再允许自动补签（避免长期信任
     任意新增的无签名记录）；该标记用于保留补签历史与一次性提示，校验通过后
     GUI 不再持续显示“含补签”。
+
+    acceptances：用户显式确认过的历史异常基线（``seq``/``hash`` 为跳过校验的
+    历史段落终点；后续仍强校验）。不传时自动保留当前锚点里的记录，避免普通写入
+    把用户确认弄丢。锚点整体带 HMAC 签名，旧日志与原始事件不被改写。
     """
     p = anchor_path(ws)
     _ensure_dir(p.parent)
+    if acceptances is None:
+        try:
+            old = read_anchor(ws)
+            if isinstance(old, dict) and isinstance(old.get("accepted_issues"), list):
+                acceptances = old.get("accepted_issues")
+        except Exception as e:
+            error_log.swallow("audit_integrity.write_anchor.acceptances", e)
+            acceptances = None
     anchor = {
         "v": ANCHOR_VERSION,
         "seq": int(seq),
@@ -341,6 +413,9 @@ def write_anchor(ws: Path, *, seq: int, hash_: str, hmac_from: int,
         "key_fp": key_fingerprint(key),
         "updated_at": round(time.time(), 3),
     }
+    acc = _clean_acceptances(acceptances)
+    if acc:
+        anchor["accepted_issues"] = acc
     if isinstance(legacy_backfill, dict):
         try:
             cnt = int(legacy_backfill.get("count", 0) or 0)

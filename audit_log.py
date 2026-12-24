@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import logging
 import hashlib
+import secrets
 import threading
 try:
     import fcntl
@@ -129,10 +131,16 @@ def _read_jsonl_records(path: Path) -> tuple[list[dict], str]:
     return records, ""
 
 
-def _verify_records(records: list[dict], source: str, key: bytes = b"",
-                    hmac_from: int | None = None) -> tuple[bool, str]:
-    """校验一串审计记录自身的哈希链 / HMAC / seq 连续性。"""
-    prev, seq, count = "0" * 64, 0, 0
+def _is_hex64(value: str) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdefABCDEF" for c in value))
+
+
+def _verify_records_tail(records: list[dict], source: str, key: bytes = b"",
+                         hmac_from: int | None = None, base_seq: int = 0,
+                         base_hash: str = "0" * 64) -> tuple[bool, str]:
+    """校验基线之后一段记录的哈希链 / HMAC / seq 连续性。"""
+    prev, seq = base_hash, int(base_seq)
     for idx, rec in enumerate(records, 1):
         if not isinstance(rec, dict):
             return False, f"{source} record {idx}: invalid record"
@@ -156,7 +164,331 @@ def _verify_records(records: list[dict], source: str, key: bytes = b"",
                 return False, f"{source} seq {rseq}: hmac mismatch"
         elif hmac_from is not None and rseq >= int(hmac_from):
             return False, f"{source} seq {rseq}: missing hmac"
-        prev, seq, count = got_hash, rseq, count + 1
+        prev, seq = got_hash, rseq
+    return True, ""
+
+
+def _verify_records(records: list[dict], source: str, key: bytes = b"",
+                    hmac_from: int | None = None) -> tuple[bool, str]:
+    """校验一串审计记录自身的哈希链 / HMAC / seq 连续性。"""
+    return _verify_records_tail(records, source, key, hmac_from, 0, "0" * 64)
+
+
+def _acceptance_baseline(anchor: Any) -> tuple[dict | None, str]:
+    """读取锚点里用户显式确认的历史异常基线（最近一条），并校验整组单调合法。
+
+    基线在签名锚点内，篡改会触发锚点 MAC 校验失败。未确认过返回 (None, "")；
+    结构损坏或顺序回退则 fail-closed 返回错误，不能当作“没有基线”继续。
+    """
+    if not isinstance(anchor, dict) or "accepted_issues" not in anchor:
+        return None, ""
+    items = anchor.get("accepted_issues")
+    if not isinstance(items, list) or not items:
+        return None, "accepted issue records invalid"
+    prev_seq, prev_count, prev_off = -1, -1, -1
+    for it in items:
+        if not isinstance(it, dict):
+            return None, "accepted issue record invalid"
+        try:
+            seq = int(it.get("seq", -1))
+            cnt = int(it.get("count", -1))
+            off = int(it.get("offset", -1))
+        except Exception:
+            return None, "accepted baseline invalid"
+        h = str(it.get("hash") or "")
+        jh = str(it.get("history_sha256") or "")
+        dh = str(it.get("db_history_sha256") or "")
+        try:
+            dv = int(it.get("digest_v", 1) or 1)
+        except Exception:
+            return None, "accepted baseline invalid"
+        if (seq < 0 or not _is_hex64(h) or (seq == 0 and h != "0" * 64)
+                or cnt < 0 or off < 0 or dv not in (1, 2)
+                or not _is_hex64(jh) or not _is_hex64(dh)):
+            return None, "accepted baseline invalid"
+        if seq < prev_seq or cnt < prev_count or off < prev_off:
+            return None, "accepted baselines not monotonic"
+        prev_seq, prev_count, prev_off = seq, cnt, off
+    return items[-1], ""
+
+
+def _verify_jsonl_after(records: list[dict], key: bytes,
+                        hmac_from: int | None, base: dict) -> tuple[bool, str]:
+    """只强校验已确认基线之后新增的 JSONL 记录。
+
+    基线本身来自签名锚点或完整 hash+HMAC 验证过的链尾（见 _select_trusted_baseline）；
+    这里按确认时记录的 JSONL 条数 ``count`` 切掉全部历史段落，避免旧尾部伪造记录
+    影响新链，也不依赖旧基线记录继续留在文件里。
+    """
+    try:
+        base_seq = int(base.get("seq", -1))
+        base_count = int(base.get("count", -1))
+    except Exception:
+        return False, "accepted baseline invalid"
+    base_hash = str(base.get("hash") or "")
+    if base_seq < 0 or base_count < 0 or not _is_hex64(base_hash):
+        return False, "accepted baseline invalid"
+    if base_count > len(records):
+        return False, (f"jsonl accepted history truncated: {len(records)} records "
+                       f"< accepted count {base_count}")
+    hist_digest = str(base.get("history_sha256") or "")
+    try:
+        digest_v = int(base.get("digest_v", 1) or 1)
+    except Exception:
+        digest_v = 1
+    if _history_digest(records[:base_count], full=(digest_v >= 2)) != hist_digest:
+        return False, "jsonl accepted history modified"
+    return _verify_records_tail(records[base_count:], "jsonl", key, hmac_from,
+                                base_seq, base_hash)
+
+
+def _verify_one_record(rec: Any, key: bytes, hmac_from: int | None,
+                       prev_hash: str, prev_seq: int) -> tuple[bool, str, str, int]:
+    """验证单条记录能否接在 (prev_seq, prev_hash) 之后，返回 (ok, err, hash, seq)。"""
+    if not isinstance(rec, dict):
+        return False, "invalid record", "", -1
+    try:
+        rseq = int(rec.get("seq", -1))
+    except Exception:
+        rseq = -1
+    got_hash = str(rec.get("hash") or "")
+    if audit_integrity.record_hash(rec) != got_hash:
+        return False, f"seq {rec.get('seq')}: hash mismatch", "", rseq
+    if str(rec.get("prev_hash") or "") != prev_hash:
+        return False, f"seq {rec.get('seq')}: prev_hash mismatch", "", rseq
+    if rseq != int(prev_seq) + 1:
+        return False, f"seq {rec.get('seq')}: seq mismatch", "", rseq
+    got_hmac = str(rec.get("hmac") or "")
+    if got_hmac:
+        if not key or not audit_integrity.verify_hmac(rec, key):
+            return False, f"seq {rseq}: hmac mismatch", "", rseq
+    elif hmac_from is not None and rseq >= int(hmac_from):
+        return False, f"seq {rseq}: missing hmac", "", rseq
+    return True, "", got_hash, rseq
+
+
+def _history_digest(records: list[dict], full: bool = True) -> str:
+    """已确认历史段落的规范摘要：确认后旧 JSONL/镜像历史不得再被改动或删行。
+
+    full=True 包含 hash/hmac 等全部字段；仅兼容旧确认记录时用 full=False。
+    """
+    h = hashlib.sha256()
+    for rec in records:
+        if not isinstance(rec, dict):
+            h.update(b"!invalid!\n")
+            continue
+        if full:
+            body = json.dumps(rec, ensure_ascii=False, sort_keys=True,
+                              separators=(",", ":"), default=str)
+        else:
+            body = audit_integrity.canonical_record(rec)
+        h.update(body.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _db_history_digest(records: list[dict], base_seq: int, full: bool = True) -> str:
+    old: list[dict] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            old.append(rec)
+            continue
+        try:
+            rseq = int(rec.get("seq", -1))
+        except Exception:
+            rseq = -1
+        if rseq <= int(base_seq):
+            old.append(rec)
+    return _history_digest(old, full=full)
+
+
+def _select_trusted_baseline(records: list[dict], key: bytes, anchor: Any,
+                             file_size: int) -> tuple[dict | None, str]:
+    """为“标为正常”选择可信基线，绝不把未验证的 JSONL 尾行当基线。
+
+    来源只允许两种：
+      1) 已通过 HMAC 签名校验的旧锚点（并可沿其后连续且 hash+HMAC 均有效的记录延伸）；
+      2) 旧锚点无效/缺失时，整条 JSONL 链 hash 连续且尾部带有效 HMAC 签名。
+    返回值含 seq/hash（新链起点）、count（历史 JSONL 条数，校验时整段跳过）、
+    offset（确认时文件字节数，供并发进程同步写位置）。
+    """
+    if not key:
+        return None, "hmac key unavailable"
+    count = len(records)
+    offset = max(0, int(file_size or 0))
+    anchor_ok = False
+    if anchor is not None:
+        try:
+            anchor_ok, _ = audit_integrity.verify_anchor(anchor, key)
+        except Exception:
+            anchor_ok = False
+    if anchor_ok:
+        try:
+            aseq = int(anchor.get("seq", 0) or 0)
+            ahash = str(anchor.get("hash") or "")
+            hmac_from = max(1, int(anchor.get("hmac_from") or 1))
+        except Exception:
+            return None, "anchor fields invalid"
+        if aseq < 0 or not _is_hex64(ahash):
+            return None, "anchor fields invalid"
+        base_seq, base_hash, trusted = aseq, ahash, "anchor"
+        # 沿锚点之后的连续有效记录前移（只接受 hash+HMAC 都通过的记录）
+        start_idx = 0
+        can_extend = True
+        if aseq > 0:
+            idx = None
+            for i, rec in enumerate(records):
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    if int(rec.get("seq", -1)) == aseq:
+                        idx = i
+                        break
+                except Exception:
+                    continue
+            if idx is None:
+                can_extend = False
+            else:
+                rec = records[idx]
+                ok_rec = (str(rec.get("hash") or "") == ahash
+                          and audit_integrity.record_hash(rec) == ahash
+                          and (aseq < hmac_from or audit_integrity.verify_hmac(rec, key)))
+                if not ok_rec:
+                    can_extend = False
+                else:
+                    start_idx = idx + 1
+        if can_extend:
+            cur_hash, cur_seq = ahash, aseq
+            for rec in records[start_idx:]:
+                ok, _err, rh, rs = _verify_one_record(rec, key, hmac_from,
+                                                      cur_hash, cur_seq)
+                if not ok:
+                    break
+                cur_hash, cur_seq = rh, rs
+                base_seq, base_hash, trusted = cur_seq, cur_hash, "anchor+tail"
+        return {"seq": base_seq, "hash": base_hash, "count": count,
+                "offset": offset, "trusted": trusted,
+                "history_sha256": _history_digest(records[:count])}, ""
+
+    # 无有效签名锚点：只接受整条 hash 链连续且尾部带有效 HMAC 的日志
+    if not records:
+        if anchor is None:
+            return {"seq": 0, "hash": "0" * 64, "count": 0,
+                    "offset": offset, "trusted": "empty",
+                    "history_sha256": _history_digest([])}, ""
+        return None, "anchor invalid and no verified chain baseline"
+    first_hmac_seq = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            return None, "jsonl record invalid"
+        if rec.get("hmac"):
+            try:
+                first_hmac_seq = int(rec.get("seq", 0) or 0)
+            except Exception:
+                first_hmac_seq = 0
+            break
+    if not first_hmac_seq:
+        return None, "no verified anchor or HMAC-signed chain to baseline"
+    ok, err = _verify_records(records, "jsonl", key, first_hmac_seq)
+    if not ok:
+        return None, f"cannot establish trusted baseline: {err}"
+    last = records[-1]
+    try:
+        lseq = int(last.get("seq", 0) or 0)
+    except Exception:
+        lseq = 0
+    lh = str(last.get("hash") or "")
+    if lseq <= 0 or not _is_hex64(lh):
+        return None, "jsonl tail invalid"
+    return {"seq": lseq, "hash": lh, "count": count,
+            "offset": offset, "trusted": "chain",
+            "history_sha256": _history_digest(records[:count])}, ""
+
+def _records_after(records: list[dict], base_seq: int) -> list[dict]:
+    """取 seq 严格大于基线的记录（历史已确认段落跳过）。"""
+    out: list[dict] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            out.append(rec)
+            continue
+        try:
+            rseq = int(rec.get("seq", -1))
+        except Exception:
+            rseq = -1
+        if rseq > int(base_seq):
+            out.append(rec)
+    return out
+
+
+_ACCEPT_TOKENS: dict[str, tuple[str, tuple, float]] = {}
+_ACCEPT_TOKENS_LOCK = threading.RLock()
+
+
+def _norm_expected_baseline(expected: Any) -> dict | None:
+    if not isinstance(expected, dict):
+        return None
+    try:
+        seq = int(expected.get("seq", -1))
+        count = int(expected.get("count", -1))
+        offset = int(expected.get("offset", -1))
+    except Exception:
+        return None
+    h = str(expected.get("hash") or "")
+    jh = str(expected.get("history_sha256") or "")
+    if seq < 0 or count < 0 or offset < 0 or not _is_hex64(h) or not _is_hex64(jh):
+        return None
+    return {"seq": seq, "hash": h, "count": count, "offset": offset,
+            "history_sha256": jh}
+
+
+def _ui_caller_ok() -> bool:
+    """确认令牌只能由 GUI 确认流程铸造（阻止 agent 脚本直接申请令牌）。"""
+    try:
+        caller = sys._getframe(1).f_back
+        name = Path(caller.f_code.co_filename).name.lower()
+        return name == "harness_gui.py"
+    except Exception:
+        return False
+
+
+def mint_accept_token(ws: Path, expected: dict) -> str:
+    """由 GUI 在用户明确确认后铸造的一次性“标为正常”令牌（120 秒有效）。"""
+    if not _ui_caller_ok():
+        raise PermissionError("audit accept token must be minted by the GUI confirmation flow")
+    exp = _norm_expected_baseline(expected)
+    if exp is None:
+        raise ValueError("invalid expected audit baseline")
+    now = time.monotonic()
+    tok = secrets.token_urlsafe(24)
+    with _ACCEPT_TOKENS_LOCK:
+        for k, (_w, _e, until) in list(_ACCEPT_TOKENS.items()):
+            if until < now:
+                _ACCEPT_TOKENS.pop(k, None)
+        _ACCEPT_TOKENS[tok] = (str(Path(ws).resolve()), tuple(exp.items()), now + 120.0)
+    return tok
+
+
+def _consume_accept_token(ws: Path, expected: Any, token: Any) -> tuple[bool, str]:
+    if not token or not expected:
+        return False, "user confirmation required"
+    exp = _norm_expected_baseline(expected)
+    if exp is None:
+        return False, "expected baseline invalid"
+    tok = str(token)
+    with _ACCEPT_TOKENS_LOCK:
+        rec = _ACCEPT_TOKENS.get(tok)
+        if rec is None:
+            return False, "confirmation token invalid or already used"
+        ws0, exp0, until = rec
+        now = time.monotonic()
+        if now > until:
+            _ACCEPT_TOKENS.pop(tok, None)
+            return False, "confirmation token expired"
+        if ws0 != str(Path(ws).resolve()):
+            return False, "confirmation token workspace mismatch"
+        if dict(exp0) != exp:
+            return False, "confirmation baseline changed; please confirm again"
+        _ACCEPT_TOKENS.pop(tok, None)
     return True, ""
 
 
@@ -303,6 +635,7 @@ class AuditLogger:
         self.hmac_backfilled = 0
         self.hmac_backfill_info: dict = {}
         self._legacy_backfill: dict = {}
+        self._accepted_issues: list[dict] = []
         self._anchor_broken = False
         self._key_preexisting = False
         self._disk_sig = None
@@ -488,12 +821,24 @@ class AuditLogger:
             if rec.get("hmac") and not first_hmac_seq:
                 first_hmac_seq = rseq
 
+        accepted: dict | None = None
+        acc_err = ""
+        anchor_pre_ok = False
         if anchor is not None:
             try:
                 self._hmac_from = max(1, int(anchor.get("hmac_from") or 1))
             except Exception:
                 self._hmac_from = 1
             self._legacy_backfill = _normalize_backfill(anchor.get("legacy_backfill"))
+            try:
+                anchor_pre_ok, _ = audit_integrity.verify_anchor(anchor, self._key)
+            except Exception:
+                anchor_pre_ok = False
+            if anchor_pre_ok:
+                accepted, acc_err = _acceptance_baseline(anchor)
+                if accepted is not None:
+                    self._accepted_issues = audit_integrity._clean_acceptances(
+                        anchor.get("accepted_issues"))
         elif first_hmac_seq:
             self._hmac_from = first_hmac_seq
         elif tail_seq > 0:
@@ -514,10 +859,34 @@ class AuditLogger:
                 error_log.report_error("audit", "init_anchor", e, level="error")
                 self._mark_degraded(f"anchor write failed: {type(e).__name__}: {str(e)[:120]}")
 
-        # 迁移/启动校验：尚无锚点时允许旧的纯哈希链（hmac_from=None 不做强制）
-        ok_jsonl, err_jsonl = _verify_records(
-            records, "jsonl", self._key,
-            self._hmac_from if anchor is not None else None)
+        # 已确认基线：旧尾部（可能含伪造高 seq 行）不属于新链，写位置按新链尾部/基线恢复
+        if accepted is not None:
+            try:
+                _acc_cnt = int(accepted.get("count", 0) or 0)
+            except Exception:
+                _acc_cnt = -1
+            if 0 <= _acc_cnt <= len(records):
+                _tail_acc = records[_acc_cnt:]
+                if _tail_acc:
+                    _last = _tail_acc[-1]
+                    try:
+                        tail_seq = int(_last.get("seq", 0) or 0)
+                    except Exception:
+                        tail_seq = 0
+                    tail_hash = str(_last.get("hash") or tail_hash)
+                else:
+                    tail_seq = int(accepted.get("seq", 0) or 0)
+                    tail_hash = str(accepted.get("hash") or "0" * 64)
+
+        # 迁移/启动校验：尚无锚点时允许旧的纯哈希链（hmac_from=None 不做强制）。
+        # 用户显式确认过历史异常时，只强校验确认基线之后的记录。
+        if accepted is not None and anchor_pre_ok and not acc_err:
+            ok_jsonl, err_jsonl = _verify_jsonl_after(
+                records, self._key, self._hmac_from, accepted)
+        else:
+            ok_jsonl, err_jsonl = _verify_records(
+                records, "jsonl", self._key,
+                self._hmac_from if anchor is not None else None)
         if parse_err:
             ok_jsonl, err_jsonl = False, parse_err
 
@@ -526,7 +895,7 @@ class AuditLogger:
         # 链、镜像、锚点都自洽时自动补签并推进锚点，避免永久卡在 missing hmac；
         # 任何异常迹象（锚点内缺签、链/镜像不一致、锚点无效等）一律不代签。
         if (not ok_jsonl and not parse_err and anchor is not None
-                and "missing hmac" in str(err_jsonl or "")):
+                and accepted is None and "missing hmac" in str(err_jsonl or "")):
             sealed, info = self._seal_legacy_missing_hmac(records, anchor)
             if sealed:
                 self.hmac_backfilled = int(info.get("count", 0) or 0)
@@ -546,12 +915,32 @@ class AuditLogger:
         # SQLite 多出/不一致的行不在这里掩盖，由 verify_chain 报告。
         if ok_jsonl and self.db is not None:
             try:
-                n = lh_db.sync_audit(self.db, self.path)
+                if accepted is not None:
+                    # 已确认基线：只补新链尾部缺失行；绝不把旧历史里被跳过的
+                    # 伪造/无签名/尾部多余记录重新导入 SQLite 镜像。
+                    _cnt = int(accepted.get("count", 0) or 0)
+                    _tail = records[_cnt:] if 0 <= _cnt <= len(records) else []
+                    n = lh_db.sync_audit_records(self.db, _tail)
+                else:
+                    n = lh_db.sync_audit(self.db, self.path)
                 if n:
                     self.startup_repaired = n
             except Exception as e:
                 error_log.report_error("audit", "sync_sqlite", e, level="error")
                 self._mark_degraded(f"sqlite sync failed: {type(e).__name__}: {str(e)[:120]}")
+
+        # 已确认基线：启动时也核对 SQLite 旧历史摘要，避免旧行被改后仅 GUI 校验发现
+        if ok_jsonl and accepted is not None and self.db is not None:
+            try:
+                _acc_seq = int(accepted.get("seq", 0) or 0)
+                _dv = int(accepted.get("digest_v", 1) or 1)
+                _db_all = lh_db.all_audit(self.db)
+                if (_db_history_digest(_db_all, _acc_seq, full=(_dv >= 2))
+                        != str(accepted.get("db_history_sha256") or "")):
+                    self.startup_issue = self.startup_issue or "sqlite accepted history modified"
+                    self._mark_degraded("sqlite accepted history modified")
+            except Exception as e:
+                error_log.swallow("audit_log.AuditLogger._init_integrity.db_history", e)
 
         # 旧数据迁移 vs 锚点被删：
         # 只有「首次升级的旧纯哈希链（无 HMAC 记录，且本次启动前没有 HMAC 密钥）」才允许
@@ -576,6 +965,8 @@ class AuditLogger:
         # 否则会把被截断的证据洗掉。发现异常就标记 broken，后续 log() 不再更新锚点。
         if anchor is not None and ok_jsonl:
             ok_a, err_a = audit_integrity.verify_anchor(anchor, self._key)
+            if ok_a and acc_err:
+                ok_a, err_a = False, acc_err
             if not ok_a:
                 self._anchor_broken = True
                 self.startup_issue = self.startup_issue or f"anchor invalid: {err_a}"
@@ -585,15 +976,37 @@ class AuditLogger:
                     ahash = str(anchor.get("hash") or "")
                 except Exception:
                     aseq, ahash = -1, ""
+                base_seq_chk = int(accepted.get("seq", 0) or 0) if accepted else 0
+                base_hash_chk = str(accepted.get("hash") or "") if accepted else ""
+                acc_count_chk = int(accepted.get("count", 0) or 0) if accepted else 0
+                tail_records = (records[acc_count_chk:]
+                                if accepted is not None and 0 <= acc_count_chk <= len(records)
+                                else records)
+                rec_at_anchor = None
+                if aseq > 0:
+                    for _r in (tail_records if accepted is not None else records):
+                        try:
+                            if int(_r.get("seq", -1)) == aseq:
+                                rec_at_anchor = _r
+                                break
+                        except Exception:
+                            continue
                 if aseq < 0:
                     self._anchor_broken = True
                     self.startup_issue = self.startup_issue or "anchor fields invalid"
-                elif aseq > tail_seq:
+                elif accepted is not None and aseq < base_seq_chk:
+                    self._anchor_broken = True
+                    self.startup_issue = self.startup_issue or "anchor below accepted baseline"
+                elif accepted is not None and aseq == base_seq_chk:
+                    if ahash != base_hash_chk:
+                        self._anchor_broken = True
+                        self.startup_issue = self.startup_issue or f"anchor mismatch at seq {aseq}"
+                elif accepted is None and aseq > tail_seq:
                     self._anchor_broken = True
                     self.startup_issue = self.startup_issue or (
                         f"tail truncated or rolled back: anchor seq {aseq} > chain last seq {tail_seq}")
-                elif aseq > 0 and (aseq - 1 >= len(records)
-                                   or str(records[aseq - 1].get("hash") or "") != ahash):
+                elif aseq > 0 and (rec_at_anchor is None
+                                   or str(rec_at_anchor.get("hash") or "") != ahash):
                     self._anchor_broken = True
                     self.startup_issue = self.startup_issue or f"anchor mismatch at seq {aseq}"
             if self._anchor_broken:
@@ -609,8 +1022,12 @@ class AuditLogger:
             except Exception as e:
                 error_log.swallow("audit_log.AuditLogger._init_integrity", e)
 
-        # 恢复 seq / prev：JSONL 为主；JSONL 为空时回退 SQLite
-        if records:
+        # 恢复 seq / prev：JSONL 为主；已确认基线且尚无新记录时从基线继续
+        if (accepted is not None and not parse_err
+                and len(records) == int(accepted.get("count", 0) or 0)):
+            self._seq = int(accepted.get("seq", 0) or 0)
+            self._prev = str(accepted.get("hash") or "0" * 64)
+        elif records:
             self._seq, self._prev = tail_seq, tail_hash
         elif self.db is not None:
             try:
@@ -634,6 +1051,48 @@ class AuditLogger:
             except Exception as e:
                 error_log.swallow("audit_log.AuditLogger._init_integrity.backfill_log", e)
 
+    def _refresh_anchor_locked(self, file_size: int) -> bool:
+        """在持有文件锁时从磁盘刷新已确认基线；JSONL 尚未追加时返回 True（已有可靠写位置）。
+
+        普通 log() 写锚点前必须以此为准，不能拿进程内陈旧 accepted_issues 覆盖另一
+        进程刚写入的新基线（正式版/BETA 共用数据目录的真实并发路径）。
+        """
+        try:
+            anchor = audit_integrity.read_anchor(self.ws)
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger._refresh_anchor_locked.read", e)
+            return False
+        if not isinstance(anchor, dict):
+            return False
+        try:
+            ok_a, _ = audit_integrity.verify_anchor(anchor, self._key)
+        except Exception:
+            ok_a = False
+        if not ok_a:
+            return False
+        acc, acc_err = _acceptance_baseline(anchor)
+        if acc_err:
+            return False
+        try:
+            self._hmac_from = max(1, int(anchor.get("hmac_from") or self._hmac_from or 1))
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger._refresh_anchor_locked.hmac_from", e)
+        if acc is None:
+            self._accepted_issues = []
+            return False
+        self._accepted_issues = audit_integrity._clean_acceptances(
+            anchor.get("accepted_issues"))
+        try:
+            base_seq = int(acc.get("seq", 0) or 0)
+            base_hash = str(acc.get("hash") or "0" * 64)
+            acc_off = int(acc.get("offset", -1))
+        except Exception:
+            return False
+        if int(file_size) == acc_off:
+            self._seq, self._prev = base_seq, base_hash
+            return True
+        return False
+
     def _sync_tail_from_disk_locked(self) -> None:
         """在已持有审计文件锁时，把 _seq/_prev 同步到 JSONL 尾部（跨进程追加）。"""
         try:
@@ -643,6 +1102,14 @@ class AuditLogger:
             self._disk_sig = None
             return
         sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        try:
+            at_accepted_baseline = self._refresh_anchor_locked(st.st_size)
+        except Exception as e:
+            error_log.swallow("audit_log.AuditLogger._sync_tail_from_disk_locked.anchor", e)
+            at_accepted_baseline = False
+        if at_accepted_baseline:
+            self._disk_sig = sig
+            return
         if sig == getattr(self, "_disk_sig", None):
             return
         try:
@@ -755,6 +1222,233 @@ class AuditLogger:
                                                extra={"event": event})
                 return rec
 
+    def _prev_acceptances_locked(self, anchor: Any) -> tuple[list[dict] | None, dict | None, str]:
+        """读取当前签名锚点里已有的确认基线；畸形基线 fail-closed。"""
+        if not isinstance(anchor, dict):
+            return [], None, ""
+        try:
+            ok_a, _ = audit_integrity.verify_anchor(anchor, self._key)
+        except Exception:
+            ok_a = False
+        if not ok_a:
+            return [], None, ""
+        acc, err = _acceptance_baseline(anchor)
+        if err:
+            return None, None, err
+        items = list(anchor.get("accepted_issues") or []) if acc is not None else []
+        return items, acc, ""
+
+    def accept_preview(self) -> dict:
+        """只读预览“标为正常”将采用的**可信基线**（供 GUI 弹窗展示并与确认绑定）。"""
+        with self._lock:
+            with self._file_lock:
+                records, parse_err = _read_jsonl_records(self.path)
+                if parse_err:
+                    return {"ok": False,
+                            "error": f"事件日志含无法解析的行，无法确认基线：{parse_err}"}
+                try:
+                    file_size = self.path.stat().st_size if self.path.exists() else 0
+                except OSError:
+                    file_size = 0
+                anchor = audit_integrity.read_anchor(self.ws)
+                base, berr = _select_trusted_baseline(records, self._key, anchor, file_size)
+                if base is None:
+                    return {"ok": False, "error": berr or "cannot establish trusted baseline"}
+                _items, prev, perr = self._prev_acceptances_locked(anchor)
+                if perr:
+                    return {"ok": False, "error": perr}
+                if prev is not None:
+                    try:
+                        if (int(base["seq"]) < int(prev.get("seq", 0))
+                                or int(base["count"]) < int(prev.get("count", 0))
+                                or int(base["offset"]) < int(prev.get("offset", 0))):
+                            return {"ok": False,
+                                    "error": "accepted baseline cannot move backwards"}
+                    except Exception:
+                        return {"ok": False, "error": "accepted baseline invalid"}
+                return {"ok": True, "baseline": base}
+
+    def accept_issue(self, reason: str = "", expected: dict | None = None,
+                     confirmation: str | None = None) -> dict:
+        """用户显式确认当前历史异常并把校验基线前移到**可信**检查点。
+
+        仅 GUI 红色确认弹窗可调用：需要一次性 confirmation 令牌 + 与弹窗一致的
+        expected(seq/hash/count/offset)。基线只取自 HMAC 签名有效的旧锚点（可沿其后
+        连续 hash+HMAC 有效的记录延伸），或旧锚点不可用但整条 JSONL 链已通过 hash+HMAC
+        校验的尾部；绝不直接信任未验证的 JSONL 尾行。旧 JSONL 不改写；此后按确认时
+        记录的 JSONL 条数跳过全部历史段落，只强校验新增记录。若 SQLite 镜像多出基线
+        之后的旧行，先备份到 audit_state/accepted_evidence/，用事务删除并随锚点原子提交。
+        """
+        okc, errc = _consume_accept_token(self.ws, expected, confirmation)
+        if not okc:
+            return {"ok": False, "error": errc}
+        exp = _norm_expected_baseline(expected)
+        if exp is None:
+            return {"ok": False, "error": "expected baseline invalid"}
+        with self._lock:
+            with self._file_lock:
+                records, parse_err = _read_jsonl_records(self.path)
+                if parse_err:
+                    return {"ok": False,
+                            "error": f"事件日志含无法解析的行，无法确认基线：{parse_err}"}
+                v = verify_chain(self.ws)
+                if v.get("ok") and not self.degraded:
+                    return {"ok": False, "error": "audit chain is already ok"}
+                err = str(v.get("error") or "")
+                if self.degraded and str(self.degraded_reason or ""):
+                    if self.degraded_reason not in err:
+                        err = (err + ": " if err else "") + self.degraded_reason
+                if not err:
+                    err = str(reason or self.startup_issue or "audit issue")
+                if not self._key:
+                    return {"ok": False, "error": "hmac key unavailable"}
+                try:
+                    file_size = self.path.stat().st_size if self.path.exists() else 0
+                except OSError:
+                    file_size = 0
+                anchor = audit_integrity.read_anchor(self.ws)
+                base, berr = _select_trusted_baseline(records, self._key, anchor, file_size)
+                if base is None:
+                    return {"ok": False, "error": berr or "cannot establish trusted baseline"}
+                try:
+                    base_seq = int(base["seq"])
+                    base_hash = str(base["hash"])
+                    base_count = int(base["count"])
+                    base_offset = int(base["offset"])
+                except Exception:
+                    return {"ok": False, "error": "trusted baseline invalid"}
+                prev_accs, prev, perr = self._prev_acceptances_locked(anchor)
+                if perr:
+                    return {"ok": False, "error": perr}
+                if prev_accs is None:
+                    prev_accs = []
+                if prev is not None:
+                    try:
+                        if (base_seq < int(prev.get("seq", 0))
+                                or base_count < int(prev.get("count", 0))
+                                or base_offset < int(prev.get("offset", 0))):
+                            return {"ok": False,
+                                    "error": "accepted baseline cannot move backwards"}
+                    except Exception:
+                        return {"ok": False, "error": "accepted baseline invalid"}
+                # 弹窗展示的基线必须与落盘基线一致（防停留期间追加/篡改）
+                if any(exp[k] != base[k] for k in (
+                        "seq", "hash", "count", "offset", "history_sha256")):
+                    return {"ok": False,
+                            "error": "audit log changed while confirming; please confirm again"}
+
+                # SQLite 镜像若在基线之后还有旧行：先完整备份，再在事务里删掉；
+                # 锚点写失败会回滚，避免“库已裁剪但确认失败”的非原子状态。
+                extra: list[dict] = []
+                all_db: list[dict] = []
+                read_db = self.db
+                tmp_db = None
+                if read_db is None and lh_db.db_path(self.ws).exists():
+                    try:
+                        tmp_db = lh_db.connect(self.ws)
+                        read_db = tmp_db
+                    except Exception as e:
+                        error_log.swallow("audit_log.accept_issue.open_db", e)
+                if read_db is not None:
+                    try:
+                        all_db = lh_db.all_audit(read_db)
+                        for r in all_db:
+                            try:
+                                if int(r.get("seq", 0) or 0) > base_seq:
+                                    extra.append(r)
+                            except Exception:
+                                extra.append(r)
+                    except Exception as e:
+                        return {"ok": False,
+                                "error": f"sqlite read failed: {type(e).__name__}: {str(e)[:120]}"}
+                    finally:
+                        if tmp_db is not None:
+                            try:
+                                tmp_db.close()
+                            except Exception as e:
+                                error_log.swallow("audit_log.accept_issue.close_db", e)
+                db_hist = _db_history_digest(all_db, base_seq, full=True)
+                evidence = ""
+                if extra:
+                    try:
+                        d = audit_integrity.state_dir(self.ws) / "accepted_evidence"
+                        d.mkdir(parents=True, exist_ok=True)
+                        evp = d / f"{time.time_ns()}-{os.getpid()}.json"
+                        payload = {"at": round(time.time(), 3),
+                                   "reason": err[:300],
+                                   "baseline_seq": base_seq, "rows": extra}
+                        audit_integrity._atomic_write_fsync(
+                            evp, json.dumps(payload, ensure_ascii=False, default=str),
+                            mode=0o600)
+                        evidence = str(evp)
+                    except Exception as e:
+                        return {"ok": False,
+                                "error": f"evidence backup failed: {type(e).__name__}: {str(e)[:120]}"}
+
+                item = {"v": 1, "at": round(time.time(), 3), "by": "user",
+                        "seq": base_seq, "hash": base_hash, "count": base_count,
+                        "offset": base_offset, "trusted": str(base.get("trusted") or ""),
+                        "history_sha256": str(base.get("history_sha256") or ""),
+                        "db_history_sha256": db_hist,
+                        "digest_v": 2,
+                        "reason": err[:300]}
+                if extra:
+                    item["db_trimmed"] = len(extra)
+                    item["evidence"] = evidence
+                accs = (list(prev_accs) + [item])[-20:]
+                hf = 1
+                if isinstance(anchor, dict):
+                    try:
+                        ok_a, _ = audit_integrity.verify_anchor(anchor, self._key)
+                        if ok_a:
+                            hf = max(1, int(anchor.get("hmac_from") or 1))
+                    except Exception:
+                        hf = 1
+                new_hmac_from = min(hf, base_seq + 1)
+                db_mutated = False
+                try:
+                    if self.db is not None and extra:
+                        self.db.execute(
+                            "DELETE FROM audit_events WHERE seq > ?", (base_seq,))
+                        db_mutated = True
+                    audit_integrity.write_anchor(
+                        self.ws, seq=base_seq, hash_=base_hash,
+                        hmac_from=new_hmac_from, key=self._key,
+                        legacy_backfill=self._legacy_backfill or None,
+                        acceptances=accs)
+                    if db_mutated:
+                        self.db.commit()
+                except Exception as e:
+                    if self.db is not None:
+                        try:
+                            self.db.rollback()
+                        except Exception as e2:
+                            error_log.swallow("audit_log.accept_issue.rollback", e2)
+                    return {"ok": False,
+                            "error": f"anchor/sqlite commit failed: {type(e).__name__}: {str(e)[:120]}"}
+
+                v2 = verify_chain(self.ws)
+                if not v2.get("ok"):
+                    self._anchor_broken = True
+                    self._mark_degraded(
+                        f"accepted baseline verification failed: {v2.get('error', '')}")
+                    return {"ok": False,
+                            "error": str(v2.get("error") or "verification failed after baseline")}
+
+                self._accepted_issues = audit_integrity._clean_acceptances(accs)
+                self._hmac_from = new_hmac_from
+                self._seq, self._prev = base_seq, base_hash
+                self._anchor_broken = False
+                self.degraded = False
+                self.degraded_reason = ""
+                self.startup_issue = ""
+                try:
+                    st = self.path.stat()
+                    self._disk_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                except OSError:
+                    self._disk_sig = None
+                return {"ok": True, "accepted_issue": item, "verify": v2}
+
 _AUDITORS: dict[str, AuditLogger] = {}
 _AUDITORS_LOCK = threading.RLock()
 
@@ -801,12 +1495,14 @@ def read_events(ws: Path, limit: int = 200) -> list[dict]:
 def verify_chain(ws: Path) -> dict:
     """校验审计链：JSONL 与 SQLite 双写一致性 + HMAC + data/ 之外的外部锚点。
 
+    用户显式确认过历史异常时，锚点内会记录已确认基线（seq/hash）；基线及之前的
+    历史段落跳过强校验，之后的新增记录仍按完整哈希链/HMAC/双写一致性/锚点校验。
     不修改任何文件；返回 {"ok", "count", "error", "anchored", "hmac", "anchor_seq"}。
     """
     ws = Path(ws).resolve()
     result: dict[str, Any] = {"ok": False, "count": 0, "error": "",
                               "anchored": False, "hmac": False, "anchor_seq": 0,
-                              "legacy_backfilled": {}}
+                              "legacy_backfilled": {}, "accepted_issue": {}}
     try:
         jsonl_path = ws / "audit" / "events.jsonl"
         if jsonl_path.exists():
@@ -818,7 +1514,14 @@ def verify_chain(ws: Path) -> dict:
             return result
         key = audit_integrity.load_key(ws)
         anchor = audit_integrity.read_anchor(ws)
+        max_seq = 0
+        for _r in records:
+            try:
+                max_seq = max(max_seq, int(_r.get("seq", 0) or 0))
+            except Exception:
+                continue
         hmac_from = None
+        accepted: dict | None = None
         if anchor is not None:
             ok_a, err_a = audit_integrity.verify_anchor(anchor, key)
             if not ok_a:
@@ -830,17 +1533,45 @@ def verify_chain(ws: Path) -> dict:
             except Exception:
                 result["error"] = "anchor fields invalid"
                 return result
+            accepted, acc_err = _acceptance_baseline(anchor)
+            if acc_err:
+                result["error"] = acc_err
+                return result
+            if accepted is not None:
+                result["accepted_issue"] = dict(accepted)
             result["anchored"] = True
 
-        # 1) JSONL 自身的链
-        if records:
-            ok, err = _verify_records(records, "jsonl", key, hmac_from)
-            if not ok:
-                result["error"] = err
+        base_seq = 0
+        base_hash = "0" * 64
+        base_count = 0
+        jsonl_tail: list[dict] = records
+        if accepted is not None:
+            try:
+                base_seq = int(accepted.get("seq", 0) or 0)
+                base_hash = str(accepted.get("hash") or "0" * 64)
+                base_count = int(accepted.get("count", 0) or 0)
+            except Exception:
+                result["error"] = "accepted baseline invalid"
                 return result
+            if base_count < 0 or base_count > len(records):
+                result["error"] = (f"jsonl accepted history truncated: "
+                                   f"{len(records)} records < accepted count {base_count}")
+                return result
+            # 确认时记录的历史 JSONL 条数之后才是新链（旧尾部伪造/无签名行整段跳过）
+            jsonl_tail = records[base_count:]
+
+        # 1) JSONL 自身的链（已确认基线之前跳过；之后强校验）
+        if accepted is not None:
+            ok, err = _verify_jsonl_after(records, key, hmac_from, accepted)
+        else:
+            ok, err = _verify_records(records, "jsonl", key, hmac_from)
+        if not ok:
+            result["error"] = err
+            return result
+        if records:
             result["hmac"] = any(isinstance(r, dict) and r.get("hmac") for r in records)
 
-        # 2) SQLite 镜像自身的链
+        # 2) SQLite 镜像自身的链（已确认基线之前跳过）
         db_records: list[dict] = []
         if lh_db.db_path(ws).exists():
             try:
@@ -856,18 +1587,35 @@ def verify_chain(ws: Path) -> dict:
                 error_log.report_error("audit", "verify_db", e, level="error")
                 result["error"] = f"sqlite read failed: {type(e).__name__}: {str(e)[:120]}"
                 return result
-        if db_records:
-            ok, err = _verify_records(db_records, "sqlite", key, hmac_from)
+        if accepted is not None:
+            try:
+                _dv = int(accepted.get("digest_v", 1) or 1)
+            except Exception:
+                _dv = 1
+            db_old_digest = _db_history_digest(db_records, base_seq, full=(_dv >= 2))
+            if db_old_digest != str(accepted.get("db_history_sha256") or ""):
+                result["error"] = "sqlite accepted history modified"
+                return result
+            db_tail = _records_after(db_records, base_seq)
+            ok, err = _verify_records_tail(db_tail, "sqlite", key, hmac_from,
+                                           base_seq, base_hash)
             if not ok:
                 result["error"] = err
                 return result
+        else:
+            db_tail = db_records
+            if db_records:
+                ok, err = _verify_records(db_records, "sqlite", key, hmac_from)
+                if not ok:
+                    result["error"] = err
+                    return result
 
-        # 3) 双写一致性：两份必须逐条对齐（不静默偏向 SQLite）
-        if len(records) != len(db_records):
-            result["error"] = (f"sqlite/jsonl mismatch: jsonl={len(records)} "
-                               f"sqlite={len(db_records)}")
+        # 3) 双写一致性：确认基线之后两份必须逐条对齐（不静默偏向 SQLite）
+        if len(jsonl_tail) != len(db_tail):
+            result["error"] = (f"sqlite/jsonl mismatch: jsonl={len(jsonl_tail)} "
+                               f"sqlite={len(db_tail)}")
             return result
-        for i, (jr, sr) in enumerate(zip(records, db_records), 1):
+        for i, (jr, sr) in enumerate(zip(jsonl_tail, db_tail), 1):
             if (str(jr.get("seq")) != str(sr.get("seq"))
                     or str(jr.get("hash") or "") != str(sr.get("hash") or "")
                     or audit_integrity.canonical_record(jr)
@@ -886,18 +1634,53 @@ def verify_chain(ws: Path) -> dict:
         else:
             aseq = int(result["anchor_seq"])
             ahash = str(anchor.get("hash") or "")
-            if aseq > count:
-                result["error"] = (f"tail truncated or rolled back: anchor seq {aseq} "
-                                   f"> chain last seq {count}")
-                return result
-            if aseq > 0:
-                rec = records[aseq - 1]
-                if str(rec.get("hash") or "") != ahash:
-                    result["error"] = f"anchor mismatch at seq {aseq}"
+            if accepted is not None:
+                if aseq < base_seq:
+                    result["error"] = "anchor below accepted baseline"
                     return result
+                if aseq == base_seq:
+                    # 基线本身由签名锚点承载（旧锚点或已验证链尾），无需依赖旧 JSONL 行
+                    if ahash != base_hash:
+                        result["error"] = f"anchor mismatch at seq {aseq}"
+                        return result
+                else:
+                    rec = None
+                    for _r in jsonl_tail:
+                        try:
+                            if int(_r.get("seq", -1)) == aseq:
+                                rec = _r
+                                break
+                        except Exception:
+                            continue
+                    if rec is None:
+                        result["error"] = f"anchor mismatch at seq {aseq}"
+                        return result
+                    if str(rec.get("hash") or "") != ahash:
+                        result["error"] = f"anchor mismatch at seq {aseq}"
+                        return result
+            else:
+                if aseq > max_seq:
+                    result["error"] = (f"tail truncated or rolled back: anchor seq {aseq} "
+                                       f"> chain last seq {max_seq}")
+                    return result
+                if aseq > 0:
+                    rec = None
+                    for _r in records:
+                        try:
+                            if int(_r.get("seq", -1)) == aseq:
+                                rec = _r
+                                break
+                        except Exception:
+                            continue
+                    if rec is None:
+                        result["error"] = f"anchor mismatch at seq {aseq}"
+                        return result
+                    if str(rec.get("hash") or "") != ahash:
+                        result["error"] = f"anchor mismatch at seq {aseq}"
+                        return result
 
         legacy_bf = _normalize_backfill(anchor.get("legacy_backfill")) if anchor else {}
-        if not legacy_bf:
+        if not legacy_bf and accepted is None:
             legacy_bf = legacy_backfill_from_records(records)
         if legacy_bf:
             result["legacy_backfilled"] = legacy_bf

@@ -158,7 +158,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
 - 对话区 Markdown 支持数学公式：行内 `$...$` / `\(...\)`，独立块 `$$...$$` / `\[...\]`；使用 matplotlib mathtext 离线渲染为图片，右键公式图片可复制 LaTeX 原文，解析/渲染失败自动回退为原始 LaTeX。
-- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」。
+- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」；生命周期提醒钩子在「安全 → 钩子」。
 
 ## 4. 设置
 
@@ -307,6 +307,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容） | 保护，agent 不可读 |
 | `logs/` | `errors.jsonl`（未预期错误 + traceback）、`swallowed.jsonl`（被 except 吞掉的异常，限流聚合、轮转）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
 | `memory/` | 长期记忆：`main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **只读**；唯一写入口是记忆工具与面板 |
+| `hooks.json` | 生命周期提醒钩子配置（0600，提醒文本 + skill/单条记忆引用） | 保护；只能经 `manage_hooks` + 用户确认或「安全 → 钩子」修改 |
 | `workspace/sessions/<sid>/` | 每会话独立目录（`workspace/` + `uploads/`），组织约定 | 读写（不是权限边界） |
 | `task_runs/` | 后台任务记录 | 内部，agent 不可见 |
 | `cloud_cache/` | 云调用缓存 | 内部 |
@@ -362,6 +363,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流（主记录）：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`。**每条都挂在前一条的哈希上并带 HMAC 签名**；SQLite `audit_events` 是镜像。`verify_chain()` 同时核对两份记录与链：可发现单条修改、中间删除、seq/prev 不连续、双写不一致；**尾部截断与回滚**由 `data/` 之外的外部锚点（`audit_state/`，HMAC 密钥在 macOS 系统钥匙串或 0600 状态文件）发现，没有密钥无法重算带签名的链。
+  确认历史异常：日志页的「标为正常」只由用户在 GUI 二次确认后触发（不是 agent 工具）；它不改写/删除旧 JSONL，而是在签名锚点记录确认基线与原因，此后跳过基线及之前的历史段落、继续强校验新增记录，出现新异常仍会告警。无法解析的 JSONL 点击确认会被拒绝；基线只取自签名有效的旧锚点（或整条 hash+HMAC 均验证通过的链），不会信任未验证的尾行；镜像多出的旧尾部会先备份到 `audit_state/accepted_evidence/` 再清理。
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
@@ -490,6 +492,17 @@ v1.0.6-BETA 新增的实验性兼容接口：让 **DeepSeek Harness（DSH）风�
 **超时与取消**：单次插件调用默认 120 秒超时；`execute(args, options)` 会收到真实的 `AbortSignal`（`options.signal` / `options.callId`）。超时返回 `[DSH_PLUGIN_TIMEOUT]`，用户点「停止」或调用方取消时向 sidecar 发 `cancel` 并返回 `[DSH_PLUGIN_CANCELLED]`；即使插件不理会 `signal`，sidecar 的调用包装也会按时返回，不会卡住对话回合。若插件同步阻塞事件循环导致 sidecar 无法响应（超时后探活失败），会自动回收并重启 sidecar（内存态 `storage` 会丢失）。
 
 **进程与限制**：sidecar 是独立 Node 进程组，关闭总开关、应用退出、重新加载时整组回收（`kill_process_tree`），日志写到 `plugin_logs/host.log`（对 agent 不可读）。**插件运行在 sidecar 中，以当前用户权限运行；默认套与 MCP 相同的窄口径路径保护（普通用户文件可读写，只屏蔽 `.env`、审计/会话/日志、配置与程序源码写入等应用敏感路径）+ 环境清洗，且 `ctx.workspace` 与 sidecar cwd 只指向用户 `workspace/` 子目录。** 可在「安全 → 插件」选择 DSH 读写范围（follow/strict/narrow/off；strict 会自动只读放行插件目录，外部数据/缓存需加入额外授权文件夹）；Windows 上同样使用 AppContainer/受限令牌允许列表（`strict` 与 `narrow` 等效）；沙箱不可用时拒绝启动，需显式选择 `off`。兼容层只覆盖常见无界面工具插件，不保证兼容全部 DSH 生态插件。
+
+## 提醒钩子（Reminder Hooks）
+
+内置一条默认开启的「出网 / Git 安全提醒」：每次模型调用前注入检查清单，并在 shell/spawn_job/run_python 执行前确定性拦截常见出网/Git 写法中对 `.env`、`.ssh`、私钥、凭据变量、URL 凭据的引用，以及 `git add .` / `git add -A` / `git add -u` / `git commit -am` 等宽泛暂存；可在「安全 → 钩子」停用。边界：它是「提醒 + 尽力而为的第一道闸门」，覆盖多行/分号、`sh -c`、Python `subprocess` 与常见网络库，但不是完整安全边界——间接变量、编码/混淆脚本、自写程序、MCP/DSH 等路径仍依赖人工确认、执行沙箱与权限开关。
+
+「安全 → 钩子」管理生命周期提醒钩子：agent 在 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PreCompact`、`Stop` 节点把**预先由你确认过的提醒**注入给自己（system prompt 中的 `[HOOK_REMINDERS]` 块）。每条钩子可组合：内联提醒文本（txt）、引用 skill（触发时注入名称、描述与信任状态，不展开全文）、引用某一条具体记忆（4–6 位十六进制 ID，触发时读取该条最新内容，不是整个 memory 文件）；`PreToolUse` / `PostToolUse` 可按逗号分隔的工具名或 `*` 匹配。
+
+- **只提醒，不执行**：钩子不运行命令、不改变权限，也不能绕过确认、沙箱、关键词、禁区或源码保护；引用的 skill/memory 内容会包在带随机 nonce 的 `UNTRUSTED REFERENCE DATA` 数据块中，不能覆盖当前用户指令与安全规则。找不到的引用跳过并写 `hook.resolve_failed` 审计；`hooks.json` 损坏时按空配置处理，不阻断对话。
+- **触发语义**：`SessionStart` 仅在会话首条用户消息前触发；`UserPromptSubmit` 每轮用户消息触发；`PreToolUse` / `PostToolUse` 在每次工具调用前后触发；`PreCompact` 提醒会进入压缩提示，并保留到下一回合；`Stop` 在本轮答复结束前触发，若有提醒最多自动续跑 2 轮（防止死循环），最终答复取最后一次结果。
+- **agent 可改，但必须经确认**：`manage_hooks(action, hook_id, event, tool, text, skills, memories, enabled)` 支持 `list`（只读）、`save`（`hook_id` 为空新建，非空整体替换旧定义）、`enable` / `disable` / `delete`。每次变更都走与 Bash 相同的审批模式（`manual` 弹窗 / `observer` 观察员审批 / `allow_all` 跟随 Bash 放行）并写 `hook.*` 审计；子代理不能修改钩子，也不能绕过确认。确认弹窗展示事件、工具匹配、完整提醒文本、引用与旧/新差异。
+- **存储与边界**：配置在 `data/hooks.json`（0600，位于 `workspace/` 之外）；普通文件工具不能读写，只能经 `manage_hooks` 或 GUI「安全 → 钩子」新增/编辑/启停/删除。子代理不继承主会话的提醒注入，也不触发工具钩子。
 
 ## 疑似被投毒警告（默认开启）
 
@@ -649,6 +662,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 | `sessions/`（会话历史） | 防篡改、防历史外带 |
 | `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
 | `mcp.json` / `mcp_logs/`（与 `.env` 同级） | 防 agent 自己勾工具、换 server 命令（等于自我提权 + 任意命令执行） |
+| `hooks.json`（`data/` 下） | 防 agent 静默改写提醒注入；只能经 `manage_hooks` 并走与 Bash 相同的审批模式 |
 | 程序源码/资源目录（`harness_core.py` 等，含 `seed_skills/`、`assets/`） | 防 agent 改写自己的代码，下次启动生效的持久后门；三个平台一致 |
 | `data/memory/`（长期记忆） | **只读**：只能经记忆工具与面板写；否则开了全文件访问就能绕过闸门直接改记忆，等于长期投毒 |
 

@@ -4876,6 +4876,9 @@ class HarnessGUI:
                                      parent_bg=CARD, radius=12, padx=12, pady=7,
                                      font=(UI_FONT, 9, "bold"))
         self.chain_lbl.pack(side="left", padx=10)
+        self.chain_accept_btn = self._btn(
+            bar, t("chain.accept_btn"), self._confirm_accept_audit,
+            parent_bg=CARD, radius=10, padx=12)
         self._btn(bar, t("refresh"), self._render_audit, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=(4, 12), pady=8)
         self._btn(bar, t("export"), self._export_log, parent_bg=CARD,
@@ -4888,9 +4891,10 @@ class HarnessGUI:
         perm_page = tk.Frame(body, bg=BG)
         logs_page = tk.Frame(body, bg=BG)
         plugins_page = tk.Frame(body, bg=BG)
+        hooks_page = tk.Frame(body, bg=BG)
         monitor_page = tk.Frame(body, bg=BG)
         maint_page = tk.Frame(body, bg=BG)
-        for p in (perm_page, logs_page, plugins_page, monitor_page, maint_page):
+        for p in (perm_page, logs_page, plugins_page, hooks_page, monitor_page, maint_page):
             p.place(relx=0, rely=0, relwidth=1, relheight=1)
 
         # ---- 子页 1：权限 ----
@@ -4979,7 +4983,12 @@ class HarnessGUI:
         plug_sb.bind("<MouseWheel>", _plug_wheel)
         self._build_plugins_page(plug_content)
 
-        # ---- 子页 4：监控（观察员 + 蜜罐诱饵，独立保存）----
+        # ---- 子页 4：钩子（生命周期提醒，独立管理）----
+        hooks_page_wrap = tk.Frame(hooks_page, bg=BG)
+        hooks_page_wrap.pack(fill="both", expand=True)
+        self._build_hooks_page(hooks_page_wrap)
+
+        # ---- 子页 5：监控（观察员 + 蜜罐诱饵，独立保存）----
         self._build_monitor_page(monitor_page)
 
         # ---- 子页 5：更新与维护（检查更新 + 清理应用垃圾）----
@@ -5004,8 +5013,8 @@ class HarnessGUI:
         maint_sb.bind("<MouseWheel>", _maint_wheel)
         self._build_maintenance_page(maint_content)
 
-        sec_pages = {"perm": perm_page, "logs": logs_page, "plugins": plugins_page,
-                     "monitor": monitor_page, "maint": maint_page}
+        sec_pages = {"perm": perm_page, "plugins": plugins_page, "hooks": hooks_page,
+                     "monitor": monitor_page, "logs": logs_page, "maint": maint_page}
         sub_buttons = {}
         def show_sec_sub(key):
             if key not in sec_pages:
@@ -5015,10 +5024,16 @@ class HarnessGUI:
             for k, b in sub_buttons.items():
                 b.configure(style=("Settings.SubActive.TButton" if k == key
                                    else "Settings.Sub.TButton"))
+            if key == "hooks":
+                try:
+                    self._refresh_hooks_page()
+                except Exception as e:
+                    error_log.swallow("harness_gui.show_sec_sub.hooks", e)
         for i, (key, label) in enumerate((("perm", t("security.sub.perm")),
-                                          ("logs", t("security.sub.logs")),
                                           ("plugins", t("security.sub.plugins")),
+                                          ("hooks", t("security.sub.hooks")),
                                           ("monitor", t("security.sub.monitor")),
+                                          ("logs", t("security.sub.logs")),
                                           ("maint", t("security.sub.maint")))):
             b = ttk.Button(sub_bar, text=label, style="Settings.Sub.TButton",
                            command=lambda k=key: show_sec_sub(k), takefocus=0)
@@ -5295,6 +5310,426 @@ class HarnessGUI:
                   kind="accent", parent_bg=CARD, radius=10, padx=16, pady=7,
                   font=(UI_FONT, 10, "bold")).pack(side="right")
 
+    def _build_hooks_page(self, page: tk.Frame):
+        """安全 → 钩子：仿技能页的上表格 / 下预览布局。"""
+        card = tk.Frame(page, bg=CARD)
+        card.pack(fill="both", expand=True)
+        bar = tk.Frame(card, bg=CARD)
+        bar.pack(side="top", fill="x", pady=(10, 4))
+        tk.Label(bar, text=t("hooks.title"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 15, "bold")).pack(side="left", padx=14, pady=8)
+        self._hooks_count_lbl = tk.Label(bar, text="", bg=CARD_ALT, fg=MUTED,
+                                         font=(UI_FONT, 8), padx=8, pady=2)
+        self._hooks_count_lbl.pack(side="left", padx=(0, 8))
+        self._btn(bar, t("hooks.add"), self._open_hook_dialog,
+                  kind="accent", parent_bg=CARD, radius=10, padx=14, pady=6,
+                  font=(UI_FONT, 10, "bold")).pack(side="right", padx=12, pady=8)
+
+        tk.Label(card, text=t("hooks.hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", anchor="w",
+                 wraplength=900).pack(fill="x", padx=14, pady=(0, 6))
+
+        pane = tk.PanedWindow(card, orient="vertical", bg=BG, sashwidth=6)
+        pane.pack(fill="both", expand=True)
+        top = tk.Frame(pane, bg=CARD)
+        bottom = tk.Frame(pane, bg=CARD)
+        pane.add(top, minsize=140)
+        pane.add(bottom, minsize=220)
+        self._hooks_pane = pane
+        self._hooks_sash_init = False
+        top.columnconfigure(0, weight=1)
+        top.rowconfigure(0, weight=1)
+
+        self._hooks_tree = ttk.Treeview(
+            top, columns=("state", "kind", "event", "name", "summary"),
+            show="headings", height=7, takefocus=0, style="Skill.Treeview",
+            selectmode="browse")
+        for col, key, width in (
+                ("state", "hooks.col.state", 70),
+                ("kind", "hooks.col.kind", 78),
+                ("event", "hooks.col.event", 150),
+                ("name", "hooks.col.name", 190),
+                ("summary", "hooks.col.summary", 360)):
+            self._hooks_tree.heading(col, text=t(key))
+            self._hooks_tree.column(col, width=width, anchor="w",
+                                    stretch=(col == "summary"))
+        self._hooks_tree.grid(row=0, column=0, sticky="nsew", padx=(10, 0), pady=10)
+        sb = tk.Scrollbar(top, orient="vertical", command=self._hooks_tree.yview,
+                          bg=CARD, troughcolor=CARD, bd=0, highlightthickness=0)
+        sb.grid(row=0, column=1, sticky="ns", pady=10, padx=(0, 2))
+        sb.grid_remove()
+        self._hooks_tree_sb = sb
+        self._hooks_tree.configure(yscrollcommand=sb.set)
+        self._hooks_tree.tag_configure("odd", background=CARD_ALT)
+        self._hooks_tree.tag_configure("even", background=CARD)
+        self._hooks_tree.bind("<<TreeviewSelect>>", self._hook_selected)
+        self._hooks_tree.bind("<Button-1>", self._no_focus, add="+")
+        self._hooks_tree_map: dict[str, tuple[str, dict]] = {}
+        self._hooks_list_frame = self._hooks_tree
+
+        prev_head = tk.Frame(bottom, bg=CARD)
+        prev_head.pack(side="top", fill="x", padx=14, pady=(8, 2))
+        tk.Label(prev_head, text=t("hooks.preview"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 10)).pack(side="left")
+        self._hook_actions = tk.Frame(prev_head, bg=CARD)
+        self._hook_actions.pack(side="right")
+        self._hook_view = scrolledtext.ScrolledText(
+            bottom, wrap="word", font=(UI_FONT, 10), bg=CARD, fg=TEXT,
+            relief="flat", borderwidth=0, padx=14, pady=6, takefocus=0)
+        self._hook_view.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._hook_view.configure(selectbackground=SELECT_BG,
+                                  selectforeground=SELECT_FG,
+                                  inactiveselectbackground=SELECT_BG)
+        self._hook_view.bind("<KeyPress>", self._readonly_key, add="+")
+        self._hook_view.bind("<Button-1>", self._no_focus, add="+")
+        pane.bind("<Configure>", self._init_hooks_sash)
+        self._refresh_hooks_page()
+
+    def _init_hooks_sash(self, event=None):
+        """首次布局时把上方列表压到约 38%，保证下方详情预览可见。"""
+        if getattr(self, "_hooks_sash_init", False) or \
+                getattr(self, "_hooks_sash_busy", False):
+            return
+        try:
+            pane = getattr(self, "_hooks_pane", None)
+            if pane is None:
+                return
+            h = int(getattr(event, "height", 0) or 0) or pane.winfo_height()
+            if h > 200:
+                self._hooks_sash_busy = True
+                try:
+                    pane.sash_place(0, 0, max(140, min(int(h * 0.38), h - 220)))
+                    self._hooks_sash_init = True
+                finally:
+                    self._hooks_sash_busy = False
+        except Exception as e:
+            error_log.swallow("harness_gui._init_hooks_sash", e)
+
+    @staticmethod
+    def _hook_row_summary(h: dict) -> str:
+        txt = " ".join(str(h.get("text") or "").split())
+        refs: list[str] = []
+        ev = str(h.get("event") or "")
+        if ev in ("PreToolUse", "PostToolUse"):
+            matcher = str(h.get("tool") or "*")
+            if matcher not in ("", "*"):
+                refs.append("tool:" + matcher)
+        if h.get("skills"):
+            refs.append("skill:" + ",".join(str(x) for x in h["skills"]))
+        if h.get("memories"):
+            refs.append("memory:" + ",".join(str(x) for x in h["memories"]))
+        if txt and refs:
+            s = txt[:70] + "  ·  " + "  ".join(refs)
+        elif txt:
+            s = txt
+        else:
+            s = "  ".join(refs)
+        return s[:100]
+
+    def _refresh_hooks_page(self):
+        tree = getattr(self, "_hooks_tree", None)
+        if tree is None:
+            return
+        try:
+            hooks = self.agent.hooks.list_hooks()
+        except Exception as e:
+            hooks = []
+            self._toast(t("hooks.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
+        try:
+            builtins = self.agent.hooks.list_builtin_hooks()
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_hooks_page.builtins", e)
+            builtins = []
+        total = len(hooks)
+        enabled = sum(1 for h in hooks if h.get("enabled", True))
+        try:
+            self._hooks_count_lbl.configure(
+                text=t("hooks.count", total=total, enabled=enabled))
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_hooks_page.count", e)
+        try:
+            current = tree.selection()[0] if tree.selection() else ""
+        except Exception:
+            current = ""
+        prefer = str(getattr(self, "_hooks_prefer_iid", "") or "")
+        self._hooks_prefer_iid = ""
+        for iid in tree.get_children():
+            tree.delete(iid)
+        self._hooks_tree_map = {}
+        rows: list[tuple[str, dict, str]] = []
+        for b in builtins:
+            rows.append(("builtin", b, f"builtin:{b.get('key', '')}"))
+        for h in hooks:
+            rows.append(("user", h, f"user:{h.get('id', '')}"))
+        for idx, (kind, obj, iid) in enumerate(rows):
+            on = bool(obj.get("enabled", True))
+            state = t("hooks.state.enabled" if on else "hooks.state.disabled")
+            if kind == "builtin":
+                values = (state, t("hooks.kind.builtin"),
+                          str(obj.get("event_label") or ""),
+                          str(obj.get("name") or ""),
+                          " ".join(str(obj.get("desc") or "").split())[:100])
+            else:
+                ev = str(obj.get("event") or "")
+                values = (state, t("hooks.kind.custom"),
+                          self.agent.hooks.event_label(ev),
+                          str(obj.get("id") or ""),
+                          self._hook_row_summary(obj))
+            tree.insert("", "end", iid=iid, values=values,
+                        tags=("odd" if idx % 2 else "even",))
+            self._hooks_tree_map[iid] = (kind, obj)
+        children = tree.get_children()
+        target = prefer if prefer in self._hooks_tree_map else current
+        if target not in self._hooks_tree_map:
+            target = children[0] if children else ""
+        try:
+            tsb = getattr(self, "_hooks_tree_sb", None)
+            if tsb is not None:
+                if len(rows) > 7:
+                    tsb.grid()
+                else:
+                    tsb.grid_remove()
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_hooks_page.sb", e)
+        if target:
+            tree.selection_set(target)
+            tree.focus(target)
+        self._hook_selected()
+
+    def _set_hook_view(self, text: str):
+        view = getattr(self, "_hook_view", None)
+        if view is None:
+            return
+        try:
+            view.delete("1.0", "end")
+            view.insert("1.0", str(text))
+            view.update_idletasks()
+            vbar = getattr(view, "vbar", None)
+            if vbar is not None:
+                first, last = view.yview()
+                if first <= 0.0 and last >= 0.999:
+                    if vbar.winfo_manager():
+                        vbar.pack_forget()
+                else:
+                    if not vbar.winfo_manager():
+                        vbar.pack(side="right", fill="y")
+        except Exception as e:
+            error_log.swallow("harness_gui._set_hook_view", e)
+
+    def _hook_selected(self, _event=None):
+        tree = getattr(self, "_hooks_tree", None)
+        if tree is None:
+            return
+        for w in list(getattr(self, "_hook_actions", []).winfo_children() if
+                      getattr(self, "_hook_actions", None) is not None else []):
+            try:
+                w.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui._hook_selected.actions", e)
+        sel = tree.selection()
+        if not sel:
+            self._set_hook_view(t("hooks.preview.none"))
+            return
+        kind, obj = self._hooks_tree_map.get(sel[0], ("", {}))
+        if not obj:
+            self._set_hook_view(t("hooks.preview.none"))
+            return
+        on = bool(obj.get("enabled", True))
+        act = self._hook_actions
+        if kind == "builtin":
+            self._btn(act, t("hooks.disable" if on else "hooks.enable"),
+                      lambda x=obj, want=not on: self._toggle_builtin_hook(x, want),
+                      parent_bg=CARD, radius=8, padx=10, pady=3,
+                      font=(UI_FONT, 9)).pack(side="left")
+            lines = [
+                f"{t('hooks.builtin.badge')} · {obj.get('name', '')}",
+                t("hooks.desc.event", event=obj.get("event_label", "")),
+                t("hooks.desc.state", state=t(
+                    "hooks.state.enabled" if on else "hooks.state.disabled")),
+                "",
+                str(obj.get("desc") or ""),
+                "",
+                t("hooks.preview.raw"),
+                str(obj.get("text") or ""),
+            ]
+            self._set_hook_view("\n".join(lines))
+            return
+        hid = str(obj.get("id") or "")
+        self._btn(act, t("hooks.edit"),
+                  lambda x=obj: self._open_hook_dialog(x),
+                  parent_bg=CARD, radius=8, padx=10, pady=3,
+                  font=(UI_FONT, 9)).pack(side="left", padx=(0, 4))
+        self._btn(act, t("hooks.disable" if on else "hooks.enable"),
+                  lambda x=obj, want=not on: self._toggle_hook(x, want),
+                  parent_bg=CARD, radius=8, padx=10, pady=3,
+                  font=(UI_FONT, 9)).pack(side="left", padx=(0, 4))
+        self._btn(act, t("hooks.delete"),
+                  lambda x=obj: self._confirm(
+                      t("hooks.confirm_delete", id=str(x.get("id") or "")),
+                      lambda i=str(x.get("id") or ""): self._delete_hook(i)),
+                  parent_bg=CARD, radius=8, padx=10, pady=3,
+                  font=(UI_FONT, 9)).pack(side="left")
+        try:
+            desc = self.agent.hooks.describe(obj, include_state=True)
+        except Exception as e:
+            error_log.swallow("harness_gui._hook_selected.desc", e)
+            desc = ""
+        self._set_hook_view(f"ID: {hid}\n{desc}")
+
+    def _toggle_builtin_hook(self, hook: dict, enabled: bool):
+        try:
+            self.agent.hooks.set_builtin_enabled(str(hook.get("key") or ""),
+                                                 bool(enabled), actor="user")
+        except Exception as e:
+            self._toast(t("hooks.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
+            return
+        self._render_audit()
+        self._refresh_hooks_page()
+        self._toast(t("hooks.saved"))
+
+    def _toggle_hook(self, hook: dict, enabled: bool):
+        try:
+            self.agent.hooks.set_enabled(str(hook.get("id") or ""), bool(enabled),
+                                         actor="user")
+        except Exception as e:
+            self._toast(t("hooks.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
+            return
+        self._render_audit()
+        self._refresh_hooks_page()
+        self._toast(t("hooks.saved"))
+
+    def _delete_hook(self, hook_id: str):
+        try:
+            self.agent.hooks.delete_hook(hook_id, actor="user")
+        except Exception as e:
+            self._toast(t("hooks.fail", e=f"{type(e).__name__}: {str(e)[:120]}"),
+                        error=True)
+            return
+        self._render_audit()
+        self._refresh_hooks_page()
+        self._toast(t("hooks.deleted"))
+
+    def _open_hook_dialog(self, hook: dict | None = None):
+        """手动新增/编辑提醒钩子（用户直接保存，不需要再走 agent 确认弹窗）。"""
+        import hooks as hooks_mod
+        editing = isinstance(hook, dict) and bool(hook.get("id"))
+        hid = str(hook.get("id") or "") if editing else ""
+        win = tk.Toplevel(self.root)
+        win.title(t("hooks.dialog.edit", id=hid) if editing else t("hooks.dialog.add"))
+        win.geometry("700x640")
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        body = tk.Frame(win, bg=CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=(14, 8))
+
+        tk.Label(body, text=t("hooks.field.event"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 10, "bold"), anchor="w").pack(fill="x", pady=(0, 3))
+        event_values = list(hooks_mod.EVENTS)
+        event_labels = [f"{self.agent.hooks.event_label(ev)}  ({ev})"
+                        for ev in event_values]
+        event_cb = ttk.Combobox(body, values=event_labels, state="readonly",
+                                style="Media.TCombobox")
+        event_cb.pack(fill="x")
+        cur_event = str(hook.get("event") or "UserPromptSubmit") if editing \
+            else "UserPromptSubmit"
+        try:
+            event_cb.current(event_values.index(cur_event))
+        except Exception:
+            event_cb.current(0)
+
+        tk.Label(body, text=t("hooks.field.tool"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 10, "bold"), anchor="w").pack(fill="x", pady=(10, 3))
+        tool_var = tk.StringVar(value=str((hook or {}).get("tool") or "*")
+                                if editing else "*")
+        ttk.Entry(body, textvariable=tool_var, style="Settings.TEntry").pack(fill="x")
+        tk.Label(body, text=t("hooks.tool_hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", anchor="w", wraplength=650).pack(
+            fill="x", pady=(2, 0))
+
+        tk.Label(body, text=t("hooks.field.text"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 10, "bold"), anchor="w").pack(fill="x", pady=(10, 3))
+        text_box = tk.Text(body, height=5, wrap="word", bg=ENTRY_BG, fg=TEXT,
+                           insertbackground=TEXT, relief="flat",
+                           highlightthickness=1, highlightbackground=ENTRY_BORDER,
+                           highlightcolor=ENTRY_BORDER, font=(UI_FONT, 10),
+                           padx=8, pady=6)
+        text_box.pack(fill="x")
+        if editing:
+            text_box.insert("1.0", str(hook.get("text") or ""))
+
+        tk.Label(body, text=t("hooks.field.skills"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 10, "bold"), anchor="w").pack(fill="x", pady=(10, 3))
+        skills_var = tk.StringVar(value=", ".join(hook.get("skills") or [])
+                                  if editing else "")
+        ttk.Entry(body, textvariable=skills_var, style="Settings.TEntry").pack(fill="x")
+        try:
+            avail = [s.get("name") for s in skill_manager.list_skills(self.ws)]
+        except Exception:
+            avail = []
+        names = ", ".join(str(x) for x in avail if x)[:300] if avail else t("hooks.skills_none")
+        tk.Label(body, text=t("hooks.skills_hint", names=names), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", anchor="w", wraplength=650).pack(
+            fill="x", pady=(2, 0))
+
+        tk.Label(body, text=t("hooks.field.memories"), bg=CARD, fg=HEADING_FG,
+                 font=(UI_FONT, 10, "bold"), anchor="w").pack(fill="x", pady=(10, 3))
+        mem_var = tk.StringVar(value=", ".join(hook.get("memories") or [])
+                               if editing else "")
+        ttk.Entry(body, textvariable=mem_var, style="Settings.TEntry").pack(fill="x")
+        tk.Label(body, text=t("hooks.memories_hint"), bg=CARD, fg=MUTED,
+                 font=(UI_FONT, 9), justify="left", anchor="w", wraplength=650).pack(
+            fill="x", pady=(2, 0))
+
+        enabled_var = tk.BooleanVar(
+            value=bool(hook.get("enabled", True)) if editing else True)
+        ttk.Checkbutton(body, text=t("hooks.field.enabled"), variable=enabled_var,
+                        style="Settings.TCheckbutton").pack(anchor="w", pady=(10, 2))
+        err_lbl = tk.Label(body, text="", bg=CARD, fg=WARN_FG, font=(UI_FONT, 9),
+                           justify="left", anchor="w", wraplength=650)
+        err_lbl.pack(fill="x", pady=(4, 0))
+        footer = tk.Frame(body, bg=CARD)
+        footer.pack(fill="x", side="bottom", pady=(10, 0))
+
+        def _save():
+            try:
+                idx = int(event_cb.current())
+            except Exception:
+                idx = 0
+            ev = event_values[idx] if 0 <= idx < len(event_values) else event_values[0]
+            txt = text_box.get("1.0", "end").strip()
+            try:
+                rec = self.agent.hooks.save_hook(
+                    hid, event=ev, tool=tool_var.get(), text=txt,
+                    skills=skills_var.get(), memories=mem_var.get(),
+                    enabled=bool(enabled_var.get()), actor="user")
+            except Exception as e:
+                err_lbl.configure(text=f"{type(e).__name__}: {str(e)[:240]}")
+                return
+            self._hooks_prefer_iid = f"user:{rec.get('id', '')}"
+            self._render_audit()
+            self._refresh_hooks_page()
+            self._toast(t("hooks.saved"))
+            try:
+                win.grab_release()
+            except Exception as e:
+                error_log.swallow("harness_gui._open_hook_dialog.grab_release", e)
+            win.destroy()
+
+        self._btn(footer, t("cancel"), win.destroy, parent_bg=CARD, radius=9,
+                  padx=12, pady=6).pack(side="right", padx=(8, 0))
+        self._btn(footer, t("confirm"), _save, kind="accent", parent_bg=CARD,
+                  radius=9, padx=14, pady=6,
+                  font=(UI_FONT, 10, "bold")).pack(side="right")
+        win.bind("<Escape>", lambda e: win.destroy())
+        try:
+            win.grab_set()
+            win.focus_force()
+        except Exception as e:
+            error_log.swallow("harness_gui._open_hook_dialog.grab", e)
+
     def _build_monitor_page(self, page: tk.Frame):
         """安全 → 监控：疑似被投毒警告、独立观察员与蜜罐诱饵设置。"""
         if not hasattr(self, "setting_vars"):
@@ -5454,6 +5889,18 @@ class HarnessGUI:
 
     def _on_log_line(self, s: str):
         s = str(s or "")
+        if s.startswith("[hooks_changed]"):
+            try:
+                self._refresh_hooks_page()
+            except Exception as e:
+                error_log.swallow("harness_gui._on_log_line.hooks", e)
+            return
+        if s.startswith("[builtin_hook_blocked]"):
+            self._security_warning(t("hooks.builtin.blocked", detail=s[:200]))
+            return
+        if s.startswith("[hook_config_blocked]"):
+            self._security_warning(t("hooks.config_blocked", detail=s[:200]))
+            return
         if s.startswith("[keyword_blocked]"):
             self._security_warning(t("security.blocked_keyword", detail=s[:160]))
         elif s.startswith("[source_blocked]"):
@@ -5488,8 +5935,9 @@ class HarnessGUI:
             error_log.swallow("harness_gui.HarnessGUI._close_confirm_dialog", e)
 
     def _open_confirm_dialog(self, message, *, yes_text, danger=False,
-                             yes_cmd=None, cancel_cmd=None):
-        """弹出模态确认窗：文字按宽度换行，按钮固定在底部，长文案不会把按钮挤出可视区。"""
+                             yes_cmd=None, cancel_cmd=None, scroll=False):
+        """弹出模态确认窗：文字按宽度换行，按钮固定在底部，长文案不会把按钮挤出可视区。
+        scroll=True 用只读滚动文本框展示长详情（如钩子变更的完整文本/差异）。"""
         self._close_confirm_dialog()
         root = self.root
         win = tk.Toplevel(root)
@@ -5518,11 +5966,22 @@ class HarnessGUI:
         wrap = width - pad * 2
         outer = tk.Frame(win, bg=CARD)
         outer.pack(fill="both", expand=True, padx=pad, pady=(18, 14))
-        lbl = ttk.Label(
-            outer, text=message,
-            style="Danger.TLabel" if danger else "Field.TLabel",
-            wraplength=wrap, justify="left", anchor="w")
-        lbl.pack(side="top", fill="x", anchor="w")
+        lbl = None
+        if scroll:
+            box = scrolledtext.ScrolledText(
+                outer, height=14, wrap="word", font=(UI_FONT, 10),
+                bg=CARD, fg=WARN_FG if danger else TEXT, relief="flat",
+                borderwidth=0, highlightthickness=1, highlightbackground=LINE,
+                padx=4, pady=4, takefocus=0)
+            box.insert("1.0", str(message))
+            box.configure(state="disabled")
+            box.pack(side="top", fill="both", expand=True)
+        else:
+            lbl = ttk.Label(
+                outer, text=message,
+                style="Danger.TLabel" if danger else "Field.TLabel",
+                wraplength=wrap, justify="left", anchor="w")
+            lbl.pack(side="top", fill="x", anchor="w")
         footer = tk.Frame(outer, bg=CARD)
         footer.pack(side="bottom", fill="x", pady=(16, 0))
         cancel_btn = self._btn(footer, t("cancel"), cancel_cmd, parent_bg=CARD)
@@ -5591,14 +6050,18 @@ class HarnessGUI:
                 detail = str(req.get("detail") or "")
                 label = t(f"confirm.kind.{kind}") if kind in (
                     "bash", "cmd", "python", "memory", "mcp", "dsh_plugin",
-                    "poison") else kind
+                    "poison", "hook") else kind
                 high = _is_high_risk(kind, detail)
-                if kind == "poison":
+                if kind == "hook":
+                    preview = str(detail)
+                elif kind == "poison":
                     preview = detail.replace("\n", " ")[:420]
                 else:
                     preview = detail.replace("\n", " ")[:(300 if high else 180)]
                 if kind == "poison":
                     tpl = "confirm.poison_warning"
+                elif kind == "hook":
+                    tpl = "confirm.hook"
                 elif kind == "history":
                     tpl = "confirm.history"
                 elif high:
@@ -5614,15 +6077,18 @@ class HarnessGUI:
                     body,
                     yes_text=t("confirm.allow_anyway") if high else t("confirm"),
                     danger=high, yes_cmd=self._confirm_yes,
-                    cancel_cmd=self._hide_confirm)
+                    cancel_cmd=self._hide_confirm,
+                    scroll=(kind == "hook"))
                 return
             if rtype == "local":
                 self._confirm_active = req
                 self._pending_action = req.get("action")
-                self._open_confirm_dialog(str(req.get("message") or ""),
-                                          yes_text=t("confirm"), danger=False,
-                                          yes_cmd=self._confirm_yes,
-                                          cancel_cmd=self._hide_confirm)
+                self._open_confirm_dialog(
+                    str(req.get("message") or ""),
+                    yes_text=req.get("yes_text") or t("confirm"),
+                    danger=bool(req.get("danger")),
+                    yes_cmd=self._confirm_yes,
+                    cancel_cmd=self._hide_confirm)
                 return
         self._confirm_active = None
         self._show_next_choice()
@@ -8026,16 +8492,42 @@ class HarnessGUI:
         # 历史锚点标记（legacy_backfilled）会永久存在；只有本次进程真的补签过
         # （hmac_backfilled > 0）才提示一次。
         backfilled_now = int(v.get("hmac_backfilled", 0) or 0) > 0
+        accepted = v.get("accepted_issue") if isinstance(v.get("accepted_issue"), dict) else {}
         if ok:
             # 历史补签只保留在锚点/审计事件里，首次补签时已提示过；
             # 校验通过后恢复正常绿色徽标，不再永久标黄或展示“含补签”。
-            self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
+            if accepted:
+                try:
+                    acc_seq = int(accepted.get("seq", 0) or 0)
+                except Exception:
+                    acc_seq = 0
+                self.chain_lbl.set_text(t("chain.ok_accepted",
+                                          n=v.get("count", 0), seq=acc_seq))
+            else:
+                self.chain_lbl.set_text(t("chain.ok", n=v.get("count", 0)))
         else:
             self.chain_lbl.set_text(t("chain.fail_detail", e=err[:60])
                                     if err else t("chain.fail"))
         warn_chain = not ok
         self.chain_lbl.set_colors(fill=WARN_BG if warn_chain else OK_BG,
                                   fg=WARN_FG if warn_chain else CYAN_DARK)
+        try:
+            btn = getattr(self, "chain_accept_btn", None)
+            if btn is not None:
+                can_accept = False
+                if warn_chain:
+                    try:
+                        pv = self.agent.audit_accept_preview()
+                        can_accept = bool(isinstance(pv, dict) and pv.get("ok"))
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._render_audit.accept_preview", e)
+                if can_accept:
+                    if not btn.winfo_manager():
+                        btn.pack(side="left", padx=(6, 0))
+                elif btn.winfo_manager():
+                    btn.pack_forget()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._render_audit.accept_btn", e)
         if ok and backfilled_now and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
             self._audit_backfill_notified = True
             try:
@@ -8071,6 +8563,55 @@ class HarnessGUI:
             self.audit_view.insert(
                 "end", t("no.events") + "\n", "log_time")
         self.audit_view.see("end")
+
+    def _confirm_accept_audit(self):
+        """日志页“标为正常”：只确认当前历史异常，不跳过后续新记录校验。"""
+        try:
+            v = self.agent.verify_audit()
+        except Exception as e:
+            self._toast(t("chain.accept_fail",
+                          e=f"{type(e).__name__}: {str(e)[:120]}"), error=True)
+            return
+        if v.get("ok"):
+            self._render_audit()
+            return
+        err = str(v.get("error") or "")
+        try:
+            pv = self.agent.audit_accept_preview()
+        except Exception as e:
+            pv = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+        if not pv.get("ok"):
+            self._render_audit()
+            self._toast(t("chain.accept_fail",
+                          e=str(pv.get("error") or "cannot establish trusted baseline")[:160]),
+                        error=True)
+            return
+        base = dict(pv.get("baseline") or {})
+        seq = int(base.get("seq", 0) or 0)
+        n = int(base.get("count", 0) or 0)
+        msg = t("chain.accept_confirm", e=err[:240], seq=seq, n=n)
+        self._enqueue_confirm({
+            "type": "local", "message": msg,
+            "action": lambda exp=base: self._do_accept_audit(exp),
+            "danger": True, "yes_text": t("chain.accept_yes")})
+
+    def _do_accept_audit(self, expected=None):
+        try:
+            import audit_log
+            if not isinstance(expected, dict):
+                raise ValueError("missing expected baseline")
+            token = audit_log.mint_accept_token(self.ws, expected)
+            res = self.agent.accept_audit_issue(expected=expected, confirmation=token)
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"}
+        if res.get("ok"):
+            item = res.get("accepted_issue") if isinstance(res.get("accepted_issue"), dict) else {}
+            self._render_audit()
+            self._toast(t("chain.accepted_toast", seq=item.get("seq", 0)))
+        else:
+            self._render_audit()
+            self._toast(t("chain.accept_fail", e=str(res.get("error") or "")[:160]),
+                        error=True)
 
     def _export_log(self):
         path = filedialog.asksaveasfilename(

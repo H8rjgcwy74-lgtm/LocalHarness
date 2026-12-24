@@ -94,7 +94,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 - 上下文到 80% 自动压缩，也可手动点「压缩上下文」。空会话下发送、压缩、上传均禁用。
 - 长会话只渲染最近一页，顶部「加载更早」；工具块点击展开，再次折叠会释放内容。
 - 对话区 Markdown 支持数学公式（`$...$` / `\(...\)` 行内，`$$...$$` / `\[...\]` 块级），matplotlib mathtext 离线渲染图片；右键公式可复制 LaTeX，失败自动回退原始文本。
-- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」。
+- 后台/媒体任务在「任务」页查看或取消；技能在「技能」页导入和切换信任；日志在「安全 → 日志」页筛选、导出；观察员与蜜罐设置在「安全 → 监控」；提醒钩子在「安全 → 钩子」；内置「出网 / Git 安全提醒」默认开启，出网/Git 命令前提醒并尽力拦截常见敏感文件与 `git add .`/`-A`；不是完整安全边界，仍依赖确认、沙箱与权限开关。钩子在内联文本、skill 引用或单条记忆引用之间组合，只做提醒，不执行命令也不绕过安全闸门；引用的 skill/记忆内容会包在带随机 nonce 的 `UNTRUSTED REFERENCE DATA` 块中；agent 可用 `manage_hooks` 增删改，每次变更走与 Bash 相同的审批模式并弹窗确认。
 
 ## 4. 设置
 
@@ -235,6 +235,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 | `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容） | 保护，agent 不可读 |
 | `logs/` | `errors.jsonl`（未预期错误 + traceback）、`swallowed.jsonl`（被 except 吞掉的异常，限流聚合、轮转）、`harness.log`（轮转运行日志） | 保护，agent 不可读 |
 | `memory/` | 长期记忆：`main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **只读**；唯一写入口是记忆工具与面板 |
+| `hooks.json` | 提醒钩子配置（0600，内联文本 + skill/单条记忆引用） | 保护；只能经 `manage_hooks` + 确认或「安全 → 钩子」修改 |
 | `workspace/sessions/<sid>/` | 每会话独立目录（`workspace/` + `uploads/`），组织约定 | 读写（不是权限边界） |
 | `task_runs/` | 后台任务记录 | 内部，agent 不可见 |
 | `cloud_cache/` | 云调用缓存 | 内部 |
@@ -290,6 +291,7 @@ agent 可发起的两类后台任务，都立即返回 run_id、结果回流到�
 ## 审计日志（全部落盘，可校验）
 
 - `data/audit/events.jsonl` 是统一事件流（主记录）：`seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`。**每条都挂在前一条的哈希上并带 HMAC 签名**；SQLite `audit_events` 是镜像。`verify_chain()` 同时核对两份记录与链：可发现单条修改、中间删除、seq/prev 不连续、双写不一致；**尾部截断与回滚**由 `data/` 之外的外部锚点（`audit_state/`，HMAC 密钥在 macOS 系统钥匙串或 0600 状态文件）发现，没有密钥无法重算带签名的链。
+  确认历史异常：日志页的「标为正常」只由用户在 GUI 二次确认后触发（不是 agent 工具）；不改写旧 JSONL，只在签名锚点记录确认基线与原因，此后跳过历史段落、继续强校验新增记录，出现新异常仍会告警；无法解析的 JSONL 点击确认会被拒绝；基线只取自签名有效的旧锚点（或整条 hash+HMAC 均验证通过的链）。
 - 事件类型：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/exec.cmd/exec.python`（代码/Shell 执行，只记哈希与返回码）、`keyword.blocked`（所有工具的关键词拦截，记 tool/kind/关键词）、`skill.create`（agent 新建技能，只记名称与哈希）、`web.fetch/web.blocked`（网页抓取与拦截，只记域名/状态码/哈希）、`cloud.*`（allowed / cache_hit / denied_* / error…）、`config.local_update/cloud_update`、`skill.import/trust/delete/reinstall_seed`、`file.upload/save_as`、`log.export`、`warning`、`chat.error`、`context.memory_write`（压缩写入 memory/summary，记字符数、upto、块数与 token 估算）、`history.search/read/blocked`（历史回查，只记摘要）、`memory.*`（长期记忆的写入/读取/归档/迁移，只记 file / id / 字符数 / sha，**不记正文**，见「跨会话长期记忆 v2」）。
 - **敏感正文不进审计**：`query` / `content` / `spec` / `answer` / API key 等字段只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 - warning 捕获到 `data/audit/warnings.log` + `events.jsonl`；云事件同时进 `events.jsonl`（带 session_id），`calls.jsonl` 保留兼容。
@@ -562,6 +564,7 @@ ComfyUI、LM Studio 一类模型服务、TTS 都不在应用内运行；应用�
 | `sessions/`（会话历史） | 防篡改、防历史外带 |
 | `.env`（含 API key） | 防 agent 自行提权 / 泄露密钥 |
 | `mcp.json` / `mcp_logs/`（与 `.env` 同级） | 防 agent 自己勾工具、换 server 命令（等于自我提权 + 任意命令执行） |
+| `hooks.json`（`data/` 下） | 防 agent 静默改写提醒注入；只能经 `manage_hooks` 并走与 Bash 相同的审批模式 |
 | 程序源码/资源目录（`harness_core.py` 等，含 `seed_skills/`、`assets/`） | 防 agent 改写自己的代码，下次启动生效的持久后门；三个平台一致 |
 | `data/memory/`（长期记忆） | **只读**：只能经记忆工具与面板写；否则开了全文件访问就能绕过闸门直接改记忆，等于长期投毒 |
 
