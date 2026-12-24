@@ -86,10 +86,10 @@ DEFAULTS = {
     # 沙箱额外授权文件夹：JSON 列表（Windows 始终生效；macOS/Linux 仅 strict 模式）
     # [{"path": "D:\\work", "read_only": false}]
     "HARNESS_SANDBOX_EXTRA_DIRS": "[]",
-    # MCP / DSH 外部扩展进程的读写范围：follow=跟随主 agent 执行沙箱；
+    # MCP / DSH 外部扩展进程的读写范围：follow=跟随主 agent 执行沙箱（默认）；
     # strict=仅工作区/临时目录/额外授权文件夹/运行时；narrow=普通用户文件可读写，只拒绝
-    # .env、审计/会话/日志、配置、程序源码写入等敏感路径（默认）；off=全放开。
-    # 修改后对之后启动或重启的 MCP server / DSH sidecar 生效。
+    # .env、审计/会话/日志、配置、程序源码写入等敏感路径（仅 macOS/Linux；Windows 与 strict
+    # 等效）；off=全放开。修改后对之后启动或重启的 MCP server / DSH sidecar 生效。
     "HARNESS_MCP_FS_MODE": "follow",
     "HARNESS_DSH_FS_MODE": "follow",
     # MCP / DSH 子进程默认剔除密钥类环境变量；这里用逗号/分号/空白分隔列出显式保留的变量名。

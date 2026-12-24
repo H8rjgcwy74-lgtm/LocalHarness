@@ -328,7 +328,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 - 治理链与 Bash / `web_fetch` 同一套：关键词闸门 → **每次调用 GUI 确认**（无确认通道一律拒绝）→ 结果包进 `[MCP_RESULT_<nonce>]` 不可信数据块 → 暴露名 `mcp_<server>_<tool>`（规范化、≤64 字符、重名加后缀）→ 审计 `mcp.start/stop/fail/call/killed/error`（入参与结果只记长度 + SHA256）。
 - 终止时杀整个进程组，**不自动重启**，再次调用返回 `[MCP_SERVER_KILLED]`，需在「任务」页手动重启；关闭总开关或退出时杀掉全部 server。stderr 写到 `mcp_logs/<server>.log`（agent 不可读）。零新增依赖；`npx` / `uvx` 所需运行时需自备。从 Finder 启动时会自动补充登录 shell PATH 与常见 bin 目录。
 - 读写范围 `HARNESS_MCP_FS_MODE`（每 server 可用 `"fs_mode"` 覆盖）与 DSH 共用四个档位 `follow | strict | narrow | off`，默认 `follow`（跟随主 agent 的实际执行沙箱）。`narrow` 只拒绝敏感路径与源码写入；`strict` 只允许工作区、专用临时目录、额外授权文件夹与运行时（MCP 本地脚本自动只读放行）；`off` 完全放开。修改在「安全 → 插件」保存，对之后启动/重启的进程生效。Windows 上 `narrow` 与 `strict` 均使用 AppContainer / 受限令牌允许列表；沙箱不可用时 fail-closed，需显式选 `off`。
-- 局限：MCP server 是以你的账户权限运行的外部进程，窄口径路径保护不是完整沙箱（不拦网络与普通家目录文件）。只连你信任的 server。
+- 局限：MCP server 是以你的账户权限运行的外部进程，默认跟随主沙箱套用系统路径策略（macOS seatbelt / Linux bwrap / Windows AppContainer 或受限令牌），但不是完整沙箱：不拦网络；macOS/Linux 的 `narrow` 会放行普通家目录文件，Windows 上 `narrow` 与 `strict` 等效。只连你信任的 server。
 
 ### DSH / Cordis 插件兼容层（BETA，默认关）
 
@@ -424,7 +424,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 - `strict`（默认）：仅允许工作区、专用临时目录（`user_dir()/sandbox_tmp`；Linux 另挂私有 tmpfs `/tmp`）、Python 运行时、系统只读目录，以及「沙箱额外授权文件夹」`HARNESS_SANDBOX_EXTRA_DIRS`（JSON 列表，支持只读）。`narrow`：默认放行，只拒绝关键路径。strict 时权限页隐藏「禁止访问的文件夹」，改显示「沙箱额外授权文件夹」；narrow 下保存的禁止文件夹在 strict 下仍会阻塞对应子路径。strict 下子进程 cwd 为 workspace，临时目录指向 `sandbox_tmp`。
 - Windows 上 AppContainer 始终是允许列表模式，`narrow` 与 `strict` 等效。AppContainer 不可用时自动降级为**受限令牌**（`effective=restricted`）：先尝试 `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` + 限制 SID；某些交互桌面无法初始化时改用 `WRITE_RESTRICTED` 回退（禁用 INTERACTIVE 会话 SID，并在受限子进程运行期间对 `.env` / 源码 / 禁止文件夹加当前用户临时 DENY(read) ACE，结束或超时后恢复；临时 ACE 生效期间同用户 GUI 也不能读这些路径）。两种策略都用限制 SID 放行授权目录，移除受保护路径上的通用/会话 SID 与合成 SID ACE 并保护 DACL；限制列表不含当前用户 / Administrators。工作区外显式授予通用/会话 SID 读权限的共享文件仍可读，不属完整默认拒绝。
 - 完全不可用时按 `HARNESS_SANDBOX_FALLBACK` 处理：`confirm`（默认）退回逐条确认，`fail` 直接拒绝执行。安全 → 权限 显示实际生效模式；执行审计记录 `sandbox=narrow|strict|appcontainer|restricted|off`（具体实现由 `provider` 区分）。
-- **始终是路径级限制的边界**：macOS / Linux 的拒绝是路径级的，家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖允许路径下预建的硬链接；沙箱不保护 GUI 主进程，也不阻止合法命令联网。`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
+- **始终是路径级限制的边界**：macOS / Linux 由 seatbelt / bwrap 强制路径策略，但策略仍是路径级的，家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖允许路径下预建的硬链接；沙箱不保护 GUI 主进程，也不阻止合法命令联网。`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
 - **额外授权文件夹**：Windows 可访问工作区外目录时，在「安全 → 权限 → 沙箱额外授权文件夹」添加 `HARNESS_SANDBOX_EXTRA_DIRS`（如 `[{"path": "D:\\work", "read_only": false}]`）；不能包含 `.env` / 审计 / 会话 / 日志 / 程序源码等受保护路径，禁止文件夹始终优先；请勿授权 `~/.ssh`、`~/.aws`、`~/.gitconfig` 等凭据目录。降级受限令牌时同样按允许列表授权；未授权路径仍被拒。
 
 ## 禁区与账号边界

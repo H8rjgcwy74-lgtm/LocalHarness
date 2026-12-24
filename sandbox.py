@@ -1426,11 +1426,12 @@ def extension_sandbox(ws: Path, env_path: str | Path | None = None,
                       mode: str | None = None) -> SandboxStatus:
     """MCP/DSH 子进程的路径保护模式。
 
-    * follow：跟随主 agent 的执行沙箱（HARNESS_EXEC_SANDBOX 的 effective 值）；
+    * follow（默认）：跟随主 agent 的执行沙箱（HARNESS_EXEC_SANDBOX 的 effective 值）；
     * strict：仅工作区、专用临时目录、额外授权文件夹与运行时（扩展专用只读路径也可加入）；
-    * narrow（默认）：普通用户文件/家目录/缓存/工作区可读写，只拒绝应用敏感路径；
+    * narrow：普通用户文件/家目录/缓存/工作区可读写，只拒绝应用敏感路径（仅 macOS/Linux）；
     * off：用户显式取消 MCP/DSH 读写区域限制。
-    Windows 暂不接入扩展进程的模式隔离（避免 AppContainer 允许列表阻断正常工作）。
+    Windows 上 strict/narrow 均使用 AppContainer/受限令牌允许列表，两者等效；
+    沙箱不可用时 fail-closed，需显式选 off。
     """
     mode = str(mode or "follow").strip().lower()
     if mode not in EXT_FS_MODES:
