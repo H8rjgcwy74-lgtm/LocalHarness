@@ -5212,8 +5212,9 @@ class WindowsLauncherTests(unittest.TestCase):
     def test_start_bat_probe_error_preserved_without_bootstrap(self):
         root = pathlib.Path(tempfile.mkdtemp(prefix="lh_launcher_"))
         try:
-            shutil.copy2(pathlib.Path(__file__).resolve().parent / "start.bat",
-                         root / "start.bat")
+            start_src = pathlib.Path(__file__).resolve().parent / "start.bat"
+            data = start_src.read_bytes().replace(b"@echo off", b"@echo on", 1)
+            (root / "start.bat").write_bytes(data)
             (root / "ensure_python.ps1").write_text(
                 "Write-Output 'PowerShell module load failed: Get-ExecutionPolicy'\n"
                 "exit 1\n", encoding="utf-8-sig")
@@ -5236,7 +5237,7 @@ class WindowsLauncherTests(unittest.TestCase):
             out = (r.stdout or "") + (r.stderr or "")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("PowerShell module load failed: Get-ExecutionPolicy", out,
-                          f"root={root} out={out!r}")
+                          f"rc={r.returncode} root={root} out={out!r}")
             self.assertNotIn("正在创建 .venv", out)
             self.assertFalse((root / "bootstrap_ran.txt").exists())
         finally:
