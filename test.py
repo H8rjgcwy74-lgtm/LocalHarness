@@ -5208,7 +5208,7 @@ class WindowsLauncherTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher integration")
     def test_start_bat_probe_error_preserved_without_bootstrap(self):
-        root = pathlib.Path(tempfile.mkdtemp(prefix="本地_launcher_"))
+        root = pathlib.Path(tempfile.mkdtemp(prefix="lh_launcher_"))
         try:
             shutil.copy2(pathlib.Path(__file__).resolve().parent / "start.bat",
                          root / "start.bat")
