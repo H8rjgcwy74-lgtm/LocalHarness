@@ -1,25 +1,35 @@
-# Local Harness (LangChain Edition)
+# Local Harness
 
-A locally running desktop agent: the agent has free read/write access inside its workspace; all data stays on your machine, and conversations and logs are fully verifiable. It is a single-window desktop application named **Local Harness**, using the bundled Logo icon.
+**A local-first desktop agent: free read/write inside its workspace, data never leaves your machine, every session and log verifiable.**
 
-There is exactly one outbound channel by default: the restricted `ask_cloud` tool (search only, requires a configured cloud model). Four more are optional, off by default, and each needs your confirmation every time:
+**Website**: [lhdesk.com](https://lhdesk.com) · **Download**: [GitHub Releases](https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest) · [中文](README.md) · **License**: [GNU AGPL-3.0](LICENSE)
 
-- `web_fetch`: public http(s) only, guarded by SSRF and keyword checks (see Technical Details → Configuration reference);
-- code/shell execution: `run_bash` (`run_cmd` on Windows); the shell itself can reach the network, so it is constrained by per-call confirmation plus the L0/L1 exec sandbox;
-- MCP (BETA): server processes run with your account's privileges, following the main agent's exec sandbox by default (follow) plus environment scrubbing; choose the read/write scope follow/strict/narrow/off in Security → Plugins (see "MCP tool interface");
-- DSH plugins (BETA, experimental): a separate Node sidecar loads DSH/Cordis plugins, also following the main agent's exec sandbox by default + scrubbing, and its `workspace` service is confined to the `workspace/` subfolder; choose the read/write scope in Security → Plugins (see "DSH / Cordis plugin compatibility layer").
+> Cloud agents upload your files, chat history and keys. IDE agents lock you into a single editor. Chatbots cannot touch your disk at all.
+>
+> **Local Harness is the other path**: a single-window desktop app where the agent reads and writes files in your workspace, calls tools and produces office documents, and can run entirely on a local model. Channels, permissions and every tool call are recorded and verifiable after the fact. Data stays on your machine, and it works offline.
 
-**License**: [GNU AGPL-3.0](LICENSE) (GNU Affero General Public License v3.0).
+## At a glance
 
-**Website**: [lhdesk.com](https://lhdesk.com) · **Download**: [GitHub Releases](https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases/latest)
+- **Local-first** — any OpenAI-compatible endpoint (LM Studio, Ollama, ...); a local model works fully offline. The cloud is used only for the optional `ask_cloud` search and remote services you configure yourself.
+- **Free inside, clear boundaries** — file tools read and write freely inside the workspace; `.env`, audit, sessions, logs, memory and skills are protected; high-risk capabilities are off by default and confirmed per call.
+- **Verifiable audit chain** — JSONL primary + SQLite mirror + HMAC; the anchor lives outside `data/`, so edits, deletions, mismatches, truncation and rollback are detectable. You can explicitly mark historical anomalies as accepted, while new records are still strictly verified.
+- **Long chats that do not degrade** — timeline, long-term memory, summary and uncompressed tail work together; auto-compression at 80%, with the full record never edited or deleted and history still searchable.
+- **Skill system** — 14 built-in methodology skills loaded on demand; third-party skills are always treated as untrusted data.
+- **Office documents** — read PDF / Word / PPT / Excel; write docx / pptx / xlsx / pdf; plus file hashing and URL comparison.
+- **Background and media** — background sub-agents, background commands, alarms and concurrent sessions; optional image / video generation and multi-engine read-aloud, off by default and confirmed per call.
+- **One-click start and updates** — automatic Python 3.13.15, dependencies and app shell; a self-contained `.app` on macOS; built-in update checks, rollback and junk cleanup.
 
-> 中文文档见 [README.md](README.md).
+## Who it is for
 
----
+| Good fit | Not a fit |
+|---|---|
+| People who need the model and the data to stay on their machine | People who want zero setup and no local model |
+| Anyone who wants the agent to touch local files and produce office documents | Teams that need cloud collaboration or a hosted service |
+| Individuals and teams who care that actions are traceable and auditable | Scenarios needing absolute command-level isolation (`run_bash` is a real shell, not a complete sandbox) |
+| People with small models like MiniCPM who want stable tool calling | People expecting a zero-config frontier-model experience |
 
-# User Guide
 
-## 1. Launch
+## Quick start
 
 | OS | Launch (double-click preferred) | Install dependencies only |
 |---|---|---|
@@ -27,321 +37,274 @@ There is exactly one outbound channel by default: the restricted `ask_cloud` too
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-On macOS, for a fully self-contained app that does not depend on this folder, double-click `build_app.command` (option A).
+1. **First launch**: Python 3.13.15, dependencies, `.venv` and the 14 built-in skills are prepared automatically; tkinter is checked. Internet access is needed once; afterwards it works offline.
+2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`); changes apply on save.
+3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
 
-- **Fully automatic first launch**: Python is detected automatically (a globally installed 3.13.15 is preferred; if none is found, the fixed version 3.13.15 is downloaded via the official `uv`, with no admin rights and no changes to system directories). Dependencies are then installed from `requirements.txt`, `.venv` is created, tkinter is checked, and finally 14 system skills are installed. Internet access is needed only once; afterwards the app works offline.
-- **Splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads, so startup status is immediately visible.
-- `bootstrap.py --force` forces an environment rebuild.
-- CLI is optional: `.venv/bin/python harness_cli.py` (on Windows use `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
+On macOS, for a fully self-contained app that does not depend on this folder, double-click `build_app.command` (see "Launch it like an application → A").
 
-## 2. Launch like a native application (Logo + name "Local Harness")
+> **Chinese font**: if no CJK font is found, the UI starts in English; use "Font" in the sidebar to download Noto Sans CJK SC (~16 MB, SIL OFL 1.1) into your user font directory. Restart to apply the Chinese UI.
 
-Two options — **A (self-contained app)** is recommended:
+## Security model
 
-### A. Self-contained app (recommended, macOS)
+By default there is exactly one outbound tool channel for the agent: **the restricted `ask_cloud`** (requires a cloud model you configure). Everything else is off by default and requires confirmation on every call when enabled:
 
-The Python interpreter, all dependencies, code, and resources are bundled into a single `.app`. Double-clicking needs zero external pieces — no `.venv`, no system Python, no reading anything from the program folder. The app can therefore live anywhere (including privacy-protected locations such as the Desktop) and be dragged freely.
+| Capability | Default | Main constraints |
+|---|---|---|
+| `ask_cloud` | On once a cloud model is configured | Default query <20 chars, sensitive-pattern rejection, fail-closed JSON, random nonce, 1-hour cache |
+| `web_fetch` / `compare_file_with_url` | Off | Public http(s) only; SSRF / metadata / redirect / URL-credential / keyword blocks |
+| Code execution `run_bash` / `run_cmd` / `run_python` / `spawn_job` | Off | Per-call confirmation, keyword and source gates, environment scrubbing + exec sandbox; the shell itself can still reach the network |
+| MCP (BETA) | Off | Only checked tools are registered, per-call confirmation, results untrusted, environment scrubbing + main sandbox (`follow` by default) |
+| DSH plugins (BETA) | Off | Separate Node sidecar, only plugin tools registered, per-call confirmation, environment scrubbing + path scope control |
+| Media generation / speech | User-initiated | Not agent tools; if a media Base URL points to a remote host, prompts are sent there |
+| Full file access / skill creation / backend control | Off | Per-call confirmation; each has its own limits, see "Security and permissions" |
 
-**One-click build (recommended)**: double-click `build_app.command`. It prepares Python and dependencies, installs PyInstaller if needed, then installs the result to `~/Applications/Local Harness.app`. The first build needs internet access; keep the Terminal window open while it runs, and the app is not opened automatically.
-
-**Manual build** (optional):
-
-```bash
-.venv/bin/python build_app.py             # build dist/Local Harness.app only
-.venv/bin/python build_app.py --install   # also install to ~/Applications
-```
-
-Dependencies and PyInstaller are already installed by `bootstrap.py` from `requirements.txt`. `--install` always uses the fixed name; if `~/Applications/Local Harness.app` already exists, the old version is renamed to `Local Harness (backup time).app` before replacement.
-
-**Where data lives**: independent of the app's location, always in the user data directory (never lost, never scattered):
-
-```
-~/Library/Application Support/Local Harness/
-├── .env                    # API key / model config (0600 permissions)
-└── data/                   # sessions / audit / uploads / skills / caches
-```
-
-The `LOCAL_HARNESS_HOME` environment variable can override this (rarely needed). To migrate machines, copy that directory over — it is the complete user state.
-
-- Build script: `build_app.py` (PyInstaller, with macOS-specific bundle layout handling).
-- ~250 MB is the cost of being self-contained; use the lightweight shell below if size matters.
-
-### B. Lightweight application shell (default, cross-platform)
-
-No Python runtime is bundled (only a few MB); a **native shell** points at `.venv + harness_gui.py` in this folder. Code, data, and skills travel with the folder.
-
-| OS | Generate (double-click preferred) | App entry point | Icon |
-|---|---|---|---|
-| macOS | Double-click `make_app.command` | `Local Harness.app` (can stay in the Dock) | `assets/logo.icns` |
-| Windows | Double-click `make_app.bat` | `Local Harness.lnk` (pin to taskbar/Start) | `assets/logo.ico` |
-| Linux | Double-click `make_app.sh` | `Local Harness.desktop` (right-click → Allow Launching, drag to dock) | `assets/logo_linux.png` |
-
-- The generator `make_app.py` detects the OS automatically; `.command/.bat/.sh` are double-click wrappers. The `start` scripts call it on first launch to create the shell; afterwards you can just double-click the app.
-- On Windows, the first `start.bat` run shows a setup console; the probe script prints only the interpreter path to stdout on success (diagnostics go to stderr), and the launcher checks exit code, path existence and Python version, preserving the original error and never entering bootstrap on failure; once dependencies are ready, the generated `.lnk` calls `pythonw.exe` directly, so later launches show no terminal.
-- Adding `--install` attempts installation to a user-level location: macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`.
-- The Windows `.lnk` and Linux `.desktop` must be generated **on the target machine** (they contain machine-specific absolute paths).
-- The shell points at the program inside this folder — **do not move `.app` / `.lnk` / `.desktop` on their own**. After moving the whole folder, double-click `make_app.command/.bat/.sh` once more.
-- ⚠️ On macOS, if the folder sits in a privacy-protected location (e.g. the Desktop), a Finder-launched shell can be blocked by TCC from reading `.venv`. In that case use option A's self-contained app, or move the folder to a non-protected location such as your home directory.
-- On first launch the app sends a system notification while installing dependencies (a few minutes). Failures show a dialog and details go to `launcher_error.log` in the folder (usually a network issue — retry once online).
-- The GUI uses Python's built-in tkinter: generally works out of the box on macOS/Windows; a few Linux distributions need the system package `python3-tk` first (which bootstrap cannot install for you).
-
-## 3. Quick start
-
-- Pick or create a session, then type; Enter sends, Shift+Enter inserts a newline. Stop interrupts generation immediately.
-- Upload/drop files above the input box. With "Generate media directly" ticked, the text skips the language model and is submitted to the configured media backend as a background task.
-- Pasting more than 200 characters at once saves them to `uploads/paste_*.txt` in the current session; the input box keeps only a file link.
-- **Chinese font**: if no CJK font is found, the UI starts in English; use the "Font" button in the sidebar to download Noto Sans CJK SC (~16 MB, SIL OFL 1.1). Restart to apply the Chinese UI.
-- Context compacts automatically at 80%; you can also click "Compress context". Send, compress and upload are disabled with no session.
-- Long sessions render only the latest page, with "Load earlier" at the top. Tool blocks expand on click and release their content when collapsed again.
-- Chat Markdown renders math formulas (`$...$` / `\(...\)` inline, `$$...$$` / `\[...\]` display) offline to images with matplotlib mathtext; right-click a formula to copy LaTeX; failures fall back to raw text.
-- Background/media tasks are managed in Tasks; skills are imported and trusted in Skills; logs are filtered and exported in Security → Logs; observer and canary settings live in Security → Monitoring; reminder hooks live in Security → Hooks; a built-in Network / Git safety hook is on by default, reminding before egress/Git commands and best-effort blocking common sensitive files and `git add .`/`-A`; this is not a complete security boundary and still relies on confirmations, the sandbox and permission switches. Hooks combine inline text, skill references or a specific memory reference; they only remind and never run commands or bypass safety gates, and referenced skill/memory content is wrapped in a nonce-delimited `UNTRUSTED REFERENCE DATA` block. The agent can manage them with `manage_hooks`, and every change follows the same approval mode as Bash with a confirmation dialog.
-
-## 4. Settings
-
-Saving applies immediately and writes the `.env` next to the scripts (0600, gitignored; the agent cannot modify it):
-
-- Local model: `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / temperature / max tokens / timeout. Defaults to `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`; any OpenAI-compatible endpoint (Ollama, LM Studio, …) works.
-- Cloud model: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` / `CLOUD_TIMEOUT` (default 120 s), used only by `ask_cloud`; leave empty to disable. Requests always send `enable_search: true` (the cloud model performs the search itself; endpoints that reject the parameter automatically fall back to plain chat and log a `cloud.search_unavailable` audit event). Query length is controlled by `HARNESS_CLOUD_QUERY_LIMIT` (default 20; editable in Settings).
-- You can also copy `.env.example` to `.env` by hand; `--model` / `--base-url` override temporarily.
-- UI language: set `HARNESS_LANG` to `zh` or `en`.
-- Media, speech, task timeouts and advanced permissions are documented in Technical Details → Configuration reference.
-
-## 5. Sessions and files
-
-- Sessions are independent. Titles are generated after the first turn and can be renamed by double-click. Delete/clear archives to `data/audit/session_trash/` for recovery.
-- Each session defaults to `workspace/sessions/<sid>/`: `workspace/` for outputs, `uploads/` for uploads. This is organizational, not a permission boundary.
-- Media outputs go to `workspace/generated/`; uploads and generated results preview inline and open on click.
-
-## 6. Moving machines / upgrading
-
-- Self-contained app data lives in `~/Library/Application Support/Local Harness/` (macOS); source mode uses `data/` next to the scripts. Copy that data directory to move.
-- Upgrading from v1.0.4: replace program files; run `install_skills.py` once to add new skills; the old `MEMORY.md` migrates automatically; old uploads are not migrated.
+Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandbox, the audit chain and permission switches are documented in "Security and permissions". **License**: [GNU AGPL-3.0](LICENSE).
 
 ---
 
-# Technical Details
+# User Guide
 
-## Architecture
+## 1. Launch and first run
 
-Built on LangChain components, single process, fully local:
+Entries are in "Quick start" above. On first launch the app automatically:
 
-- `create_agent` drives the agent loop; tools are defined with `@tool` and registered dynamically by permission switches
-- `SkillsMiddleware` scans `skills/` before every model call and injects the skill list (name + description) into the system prompt; the agent calls `load_skill` only when a task genuinely matches (drop a file at `skills/<name>/SKILL.md` and it is picked up automatically, including while running)
-- `SessionMemoryMiddleware` injects model-written session memory and summary and slices already-summarized messages from the outgoing request by `upto`; `CurrentInstructionMiddleware` pins the latest user instruction at the end of the system prompt (see "Context compaction & history lookup")
-- The local model uses `minicpm_compat.ChatOpenAI` (compatible with the MiniCPM XML tool-call format); the cloud model uses `langchain_openai.ChatOpenAI`
-- `config_store` reads and writes the `.env` next to the scripts: **the local model's URL/model also live in `.env`**; GUI changes take effect immediately
+- **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads the fixed version via the official `uv`, with no admin rights and no changes to system directories.
+- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 14 built-in skills.
+- **Shows a splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads.
+- `bootstrap.py --force` forces an environment rebuild; the CLI entry is `.venv/bin/python harness_cli.py` (on Windows `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
 
-### Tests
+The GUI uses Python's bundled tkinter: generally available on macOS / Windows; a few Linux distributions need the system package `python3-tk` (bootstrap does not install it). If the desktop shell fails to start, the reason is written to `launcher_error.log` in the program folder (usually a network issue; retry online).
 
-Core regressions use the standard-library `unittest`, fully offline, in temporary workspaces, and never read the real `.env`:
+## 2. Launch it like an application
 
-```bash
-.venv/bin/python test.py
-```
+| Option | Platforms | Entry | Notes |
+|---|---|---|---|
+| **A. Self-contained app (recommended)** | macOS | Double-click `build_app.command` | Packs Python, dependencies, code and resources into one `.app`; can live anywhere |
+| **B. Lightweight app shell (default)** | macOS / Windows / Linux | `make_app.command/.bat/.sh` | Generates a small shell pointing to this folder's `.venv + harness_gui.py` |
 
-It covers path guards, hashing/comparison, SQLite session and audit migration, search indexing, history-tool caps, context cut points, tool-detail formatting, error routing, and one Tk windowed/toggle smoke test.
+**A. Self-contained app (macOS)**
 
-### Tools
+- One-click build: double-click `build_app.command`; it installs to `~/Applications/Local Harness.app`. Do not close the terminal window during the build.
+- Manual build: `.venv/bin/python build_app.py` (generates `dist/` only) or `.venv/bin/python build_app.py --install` (also installs; an existing app is first renamed to `Local Harness (backup time).app`).
+- Data is independent of the app location and lives in `~/Library/Application Support/Local Harness/`: `.env` (0600) and `data/`. Set `LOCAL_HARNESS_HOME` to override. About 250 MB is the cost of being self-contained.
 
-| Registered when | Tools | Notes |
-|---|---|---|
-| Always (17) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` / `backend_status` | `hash_file` / `compare_files` return only size and digest, never contents; `calculate` handles safe math |
-| Code & shell execution allowed | `run_bash` (POSIX) / `run_cmd` (Windows, cmd.exe) / `run_python` | Every call needs GUI confirmation |
-| Skill creation allowed | `create_skill` | New skills only; cannot overwrite or write `.trusted` |
-| Web fetch allowed | `web_fetch` | Public http(s) only; guards in Technical Details → Configuration reference |
-| MCP allowed | `mcp_<server>_<tool>` | Only the tools you ticked |
-| Background | `spawn_child` / `spawn_job` / `set_alarm` / `list_alarms` / `cancel_alarm` / `ask_user` | Background child agent, background command, timed alarm, decision card |
-| Memory | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | Cross-session long-term memory |
-| History | `search_history` / `read_history` | Read-only history lookup |
+**B. Lightweight app shell (cross-platform)**
 
-Tool results are **not silently truncated**: `read_file`, `run_bash` / `run_cmd` / `run_python`, `spawn_job`, `list_dir`, `search_files`, `load_skill` and `load_memory` return the full content. The only exception is unreadable legacy binary data (old versions once read images etc. as text): before being fed to the model or the summarizer it is replaced with a format-tagged placeholder such as `[unreadable binary content omitted; format: PNG image (.png); file: [name](path)]`, while the original jsonl stays untouched.
+| OS | Generator (double-click preferred) | Entry | Icon |
+|---|---|---|---|
+| macOS | `make_app.command` | `Local Harness.app` | `assets/logo.icns` |
+| Windows | `make_app.bat` | `Local Harness.lnk` | `assets/logo.ico` |
+| Linux | `make_app.sh` | `Local Harness.desktop` | `assets/logo_linux.png` |
 
-## File hashing and comparison
+- `make_app.py` detects the OS; the first `start.*` run also generates the shell automatically. `--install` tries user-level locations (macOS `~/Applications`, Windows Desktop, Linux `~/.local/share/applications`).
+- On Windows, the first double-click of `start.bat` shows an install console; the probe script writes the interpreter path to stdout only on success and diagnostics to stderr; the launcher checks exit code, path and version, preserves the original error and does not enter bootstrap on failure. Once dependencies are installed, the generated `.lnk` calls `pythonw.exe` directly, so later launches show no console.
+- ⚠️ The shell points to this folder, so **do not move `.app` / `.lnk` / `.desktop` on its own**; if the whole folder moves, re-run the generator once.
+- ⚠️ On macOS, if the folder is in a TCC-protected location such as Desktop, the shell may be unable to read `.venv`; use option A or move the folder to an unprotected location.
+- Windows `.lnk` and Linux `.desktop` files must be generated on their target OS (they contain absolute paths).
 
-Always-on tools; no execution permission required:
+## 3. Everyday use
 
-- `hash_file(path, algo="sha256")`: returns `{path, size, algo, hash}` and **never the file contents**;
-- `compare_files(path_a, path_b, algo="sha256")`: returns `{same, a:{size,hash}, b:{size,hash}}` for exact file equality;
-- `algo`: `sha256` (default), `sha1`, `md5`, `blake2b`; SHA-256 pairs with published checksums.
+- Select or create a session in the sidebar and type; Enter sends, Shift+Enter inserts a newline. Click "Stop" during generation to abort the current turn.
+- Upload or drag files above the input box; pasting more than 200 characters automatically saves them to the current session's `uploads/paste_*.txt` and leaves only a file link in the input.
+- Checking "Generate media directly" skips the language model and submits the input as a media task to the configured backend.
+- Context auto-compresses at 80%, or click "Compact context" manually; send, compact and upload are disabled in an empty session.
+- Long sessions render only the latest page with "Load earlier" at the top; tool blocks are collapsed by default and release their content when collapsed again.
+- Chat Markdown supports math: inline `$...$` / `\(...\)`, display `$$...$$` / `\[...\]`; rendered offline to images via matplotlib mathtext, right-click a formula image to copy its LaTeX, and fall back to raw text on failure.
+- Page entries: tasks in "Tasks", skills in "Skills", logs in "Security → Logs", observer and canary in "Security → Monitor", reminder hooks in "Security → Hooks", MCP / DSH in "Security → Plugins", updates and cleanup in "Security → Updates & Maintenance".
+- The Cancel button in "Tasks" targets that task; the Stop button affects only the session currently being viewed.
 
-Paths still follow the workspace/full-access boundary; `audit/`, `sessions/`, `.env` and other forbidden paths are rejected. Files are hashed in 1MB chunks, so contents never enter the model context.
+## 4. Settings
 
-With web-fetch enabled, `compare_file_with_url(path, url, algo="sha256")` is also registered: it streams a public file, hashes it without saving or returning contents, and returns local/remote sizes, hashes and `same`; remote files are capped at 512MB and guarded by SSRF checks, no redirects, no URL credentials, the keyword gate and per-call GUI confirmation. Audited as `file.compare_url` (host, sizes, hashes only).
+Settings apply on save and are written to `.env` next to the scripts (0600, gitignored; the agent cannot modify it); you can also copy `.env.example` and edit manually:
 
-## Background orchestration
+- **Local model**: `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / `LOCAL_TEMPERATURE` / `LOCAL_MAX_TOKENS` / `LOCAL_TIMEOUT`. Default `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`.
+- **Cloud model**: `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` / `CLOUD_TIMEOUT`, used only by `ask_cloud`; disabled unless all three are set. `HARNESS_CLOUD_QUERY_LIMIT` controls the query limit (default 20).
+- **UI language**: `HARNESS_LANG=zh|en`, also switchable in the sidebar.
+- Full media, speech, timeout, context, permission and sandbox fields are in "Technical reference → Configuration reference".
 
-Two agent-initiated kinds of background task, both return a run_id immediately and deliver results to the inbox without blocking the conversation; the main agent incorporates them and gives the final answer only when the whole goal is done. ① `spawn_child(prompt, mode)` — a background **child agent** with an isolated message context, for long work needing judgment or exploration; results arrive as `[CHILD_RESULT_*]` untrusted blocks. ② `spawn_job(command, language, timeout, mode)` — background **pure command execution** (requires code-execution permission), for deterministic but slow work with a known exact command (batch conversion, long computation, build, download); no model involved, faster and cheaper than a child. GUI confirmation once at submission; timeout is capped by "Settings → Timeouts" (the agent may ask for less; 0 = default); output arrives as `[JOB_RESULT_*]` untrusted blocks. Both support parallel/serial mode. While tasks run, **the same turn keeps waiting** (default budget 3600s, configurable via `HARNESS_TASK_WAIT`): a result or a user interjection triggers the next reasoning round without starting a new conversation; only when the budget is exhausted does the turn wrap up, and completion later auto-wakes the agent to deliver the result. The Tasks tab can cancel — exec tasks are killed by precise SIGKILL of the whole process group (no name matching, no collateral damage; Windows uses `taskkill /T` to kill the process tree), and timeouts are killed the same way, with `[JOB_TIMEOUT]` / `[JOB_CANCELLED]` markers in the output. At a genuine fork use `ask_user(question, options)` (blocking choice card, no timeout). Messages sent during orchestration are queued into the inbox for the next round. Task state and full results live in `data/task_runs/` (`index.json` + `<id>.json` + `<id>.out.txt`): after a restart, finished-but-undelivered results are written back into the session that submitted them, while runs still marked running become `interrupted`; a corrupt index is rebuilt from per-run files. Results are routed per session: each session has its own runtime and inbox, and a result is injected only into the **submitting** session and auto-wakes that session's summary turn — even if you are viewing or running a different session, it runs concurrently in the background (shown with ▶ in the sidebar and marked unread ● when done), never crossing over; if the model server is down during the automatic summary, injected results are persisted into the session record first. Running tasks can only be cancelled (delete once finished); cancel, timeout and quit kill the whole process group. Child agents have a wall-clock timeout `HARNESS_CHILD_TIMEOUT` (default 1800s). A fourth kind is the alarm task (`set_alarm(seconds, note)` / `list_alarms` / `cancel_alarm`, kind=alarm): a one-shot timer that wakes the agent itself — **no upper limit on duration or count**. When it fires, the note is delivered to the originating session as an `[ALARM_*]` untrusted block and a new turn starts automatically (deferred until the current turn finishes if busy, or until the model wakes if it is sleeping for media; if you switched sessions, it still runs in the original session in the background). It is cancelled/deleted in the Tasks tab like any other task (cancelling does not wake the agent); pending alarms persist in `data/task_runs/`, stay pending across restarts, and overdue ones fire once the app is ready. New audit events: `alarm.set/fire/cancel`. A third kind, `MEDIA`, is submitted directly from the chat and bypasses the agent/inbox; its result is posted as soon as it finishes. New audit events `task.start/finish/fail/cancel/decision` and `exec.bash/exec.cmd/exec.python` carry a run_id (covered by the hash chain).
+## 5. Sessions and files
 
-## Cross-session memory v2
+- Sessions are independent; titles are generated after the first turn and can be renamed by double-click. Deleting or clearing archives to `data/audit/session_trash/` for recovery.
+- Each session's default folder is `workspace/sessions/<sid>/`, containing `workspace/` and `uploads/`. This is an **organizational convention, not isolation**: paths stay inside the workspace, and the agent can still access other session folders.
+- Uploads go to the current session's `uploads/`; media outputs go to `workspace/generated/`; uploads and outputs can be previewed, opened or saved from chat.
+- Folder and permission details are in "Technical reference → Directory layout"; session import/export is in "Session import and export".
 
-`data/memory/` holds `main.md` (user level, **injected in full every turn**, soft cap 40 entries / 3000 chars), `project-*.md` and `topic-*.md`; the latter two only contribute one index line each ("name · description · entry count") to the injected block, and their full text is fetched with `load_memory(name)`. Entry format: `- [id:7f3a1c][2026-12-11][agent][pref] text` (new ids use 6 hex digits and old 4-digit ids still parse; ids are globally unique and stable; kind ∈ pref / project / pitfall / fact). Parsing is tolerant: **hand-written lines that do not match the format are no longer silently dropped** — they are kept as free lines, still injected, flagged in the panel and fixable with "Normalize".
+## 6. Maintenance, backup and upgrades
 
-- Tools: `save_memory(content, kind, file)` / `update_memory(id, content, kind)` / `forget_memory(id)` / `load_memory(name)` / `search_memory(query)`. New entries go through similarity detection (word / CJK-bigram Jaccard ≥ 0.6); on a hit the tool tells the agent to use `update_memory` instead, so contradictions do not pile up.
-- Gate: keyword gate → **the main agent asks for confirmation** and then writes; **child agents always go to the `_pending.md` queue** (with run_id and target file) for bulk approval/rejection in the panel; `HARNESS_MEMORY_CONFIRM=always 或 pending` sends the main agent through the queue too. Queued changes are not injected until approved, and the agent is told "N changes await approval". Identical pending operations are deduplicated, the queue is capped at 200 entries, all memory writes are atomic temp-file replaces, and an overlong hand-edited `main.md` is truncated with a notice when injected.
-- Governance: `data/memory/` is in `PROTECTED` (read-only to file tools), so **the only write paths are the memory tools and the panel** — otherwise full file access would let the agent bypass the gate and edit memory directly, a durable prompt-poisoning hole. File names are validated to `main` / `project-*` / `topic-*` only (no dots, no slashes), so memory can never be written elsewhere in the repo. Deletion is soft: entries go to `audit/memory_trash/` and can be restored.
-- Lifecycle: file-level stats (entry count / last update / `loads` / `last_loaded`) live in `_stats.json`. A file that has neither been fetched with `load_memory` nor updated for over 90 days is flagged "dormant" in the panel (`main` is injected every turn, so it is never dormant) and can be **archived whole with one click** into `audit/memory_trash/`: the raw text is kept verbatim, restoring refuses to overwrite a file that already exists, and ids that collide with existing entries are re-allocated.
-- Audit: `memory.save/update/forget/load/search/cancelled` plus `memory.pending_add` / `memory.pending.approve/reject` / `memory.restore` / `memory.migrate` / `memory.file_create` / `memory.file_archive` / `memory.file_restore` / `memory.normalize` / `memory.edit_raw`, carrying file / id / char counts / sha — **never the text**.
-- Migration: on first start the old `MEMORY.md` is migrated to `main.md` (ids filled, kind defaults to fact, free lines kept with zero loss); the old file is left untouched.
+- **Data location**: source mode uses `data/` next to the scripts; the self-contained app uses the user data directory. To move machines, copy the data directory (bring `.env` and `data/` together).
+- **Cache cleanup**: "Tasks" → "Clear cache" removes `data/doc_cache/`, legacy `lh_thumb_*` temp thumbnail directories and in-memory image caches; sessions, audit, memory and task records are untouched.
+- **Check for updates**: "Security → Updates & Maintenance" checks both `main` (stable) and `beta`. Before installing it pins the selected commit, downloads the source archive only over HTTPS from GitHub / codeload, validates the archive layout, required files, version and matches the reconstructed git tree SHA against the pinned commit before staging. After confirmation the app exits gracefully, and an independent updater replaces and restarts it. Packaged apps first update source, install changed dependencies as needed, rebuild with PyInstaller and atomically switch `.app`, keeping the previous version for rollback; failures roll back and restart the old version. `.env`, `data/` and personal configuration are not overwritten.
+- **Clean app junk**: "Security → Updates & Maintenance" scans and lists items first, then on confirmation removes only `build/`, `dist/build-*`, old `*.app`, `.pyi_cache`, `__pycache__`, user-level PyInstaller cache, `lh_*` temp directories older than 24 hours, updater staging and old backups; it never touches source, `.venv`, `.env`, `data/`, the running app or the latest build.
+- **Upgrades from older versions**: replace program files directly; rerun `install_skills.py` once to install new skills; old `MEMORY.md` migrates on first launch; old uploads are not migrated automatically.
 
-## Cache cleanup
+---
 
-The "Clear cache" button in the Tasks tab removes `data/doc_cache/` (document parsing and video-frame caches), legacy system-temp thumbnail directories (`lh_thumb_*`), and in-memory image caches. It asks for confirmation, and caches rebuild on demand. Sessions, audit logs, long-term memory and task records are untouched. Thumbnails are now generated in memory (no new temp dirs) and the in-memory image cache is capped at 100 items to prevent slow growth.
+# Feature Guide
 
-## Updates and cleanup
+## Context: timeline, compaction and history lookup
 
-Security → Updates & maintenance provides "Check for updates" and "Clean app leftovers":
+**Message timeline**: the send time is stored in `additional_kwargs["ts"]` for user messages and rendered to the model with a `[YYYY-MM-DD HH:MM:SS] ` prefix; AI / Tool messages keep their native role without `assistant:` / `tool:` text prefixes. The system prompt holds no timestamp, and the prefix never accumulates across turns.
 
-- **Check for updates**: checks both the `main` (stable) and `beta` branches on GitHub, showing versions, commits and messages. Installing pins the selected commit, downloads the source archive only over HTTPS from GitHub/codeload, verifies its structure, required files and version, and reconstructs the git tree SHA to compare against the pinned commit tree before staging. After confirmation the app exits gracefully; a separate updater process waits for it to exit, replaces files and restarts it. A source checkout is updated in place and restarted. A macOS packaged app (with its original source folder and `.venv`) updates the source, installs changed requirements if needed, rebuilds with PyInstaller and atomically swaps the `.app`, keeping the previous version for rollback; failures roll back and relaunch the old version. `.env`, `data/` and personal settings are never overwritten. If a packaged app cannot find its source folder or build tools, it explains why instead of degrading silently.
-- **Clean app leftovers**: the button scans and lists removable items with sizes first, then removes only `build/`, `dist/build-*`, old `*.app` copies, `.pyi_cache` and `__pycache__` under the source folder, the user-level PyInstaller cache, `lh_*` temp folders older than 24 hours, and updater staging, old backups and old app backups. Source files, `.venv`, `.env`, `data/`, the running app and the latest build are never touched.
+**Context compaction**: the session record `data/sessions/<sid>.jsonl` is append-only with a hash chain; compaction never edits it:
 
-## Per-session folders
+- Triggered when usage reaches `HARNESS_CTX_TRIGGER` (default **80%**), targeting `HARNESS_CTX_TARGET` (default **20%**) and keeping the latest `HARNESS_CTX_KEEP_TURNS` (default **3**) user turns verbatim. Checked only when a user message is sent or a background task returns.
+- The model writes two artifacts: `[SESSION MEMORY]` (durable points) and `[CONTEXT SUMMARY]` (Goal / Hard constraints / Decisions / Current state / Key facts / Work done / Failures / Open tasks / Next step).
+- Both are always injected into the system prompt; summarized old messages are cut from the current request by `upto` only, leaving `self.history`, the jsonl and graph state untouched.
+- Cuts align to tool groups: an AI message with `tool_calls` and its ToolMessages stay together; a cut inside a group backs up to the group start.
+- Legacy unreadable binary content read as text is replaced by a placeholder before reaching the model or summary; the original record is unchanged.
+- `HARNESS_CONTEXT_WINDOW` is an estimate and should be the model's actual context length; if it differs from the inference server's `contextLength`, the ratio and compaction size will be off.
 
-Every conversation automatically gets `workspace/sessions/<sid>/` (with a `workspace/` free-write area and an `uploads/` drop zone), created on new/switch and backfilled for older sessions on first switch. Uploads land in the current session's uploads by default. This is **organization by convention, not a permission boundary**: the agent is told its own folder each turn but can freely read/write other sessions' folders (still under workspace; no access control is enforced). Existing files are not migrated.
+**History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`. Search uses an in-memory trigram index plus exact lookup, cached by `(sid, mtime, size)` and updated incrementally.
 
-## Multi-session concurrency
-
-Each session has its own runtime (history, seq, cancel flag, inbox counters, PoisonGuard source table), so several sessions can run their turns at the same time without cross-talk:
-
-- Switching sessions is no longer read-only: while one session waits on the model or a background task, you can open another session to view, send and stop; the stop button only stops the **session you are viewing**, and other sessions keep running.
-- Within one session turns stay serial: sending while it runs queues your message into that session's inbox for the next round (no two turns run in the same session at once). There is no application-level concurrency cap; the local model server may queue concurrent requests according to its own capacity.
-- Events are routed per session: streaming text, tool cards and answers only draw into their own session; events for a background session are buffered and replayed when you switch back to show the current round's progress; finished background sessions are marked unread (●) and running ones show ▶ in the session list.
-- A background session woken by a task or alarm starts its automatic turn right away without switching the session you are viewing; context usage and compaction are computed per session.
-- Deleting or clearing a running session is blocked; deleting a session also cancels and removes its background tasks/alarms so nothing is left behind in the Tasks tab.
-
-
-## Session import / export (Settings → "Data…" in the title bar)
-
-Manual GUI-only actions; never registered as agent tools:
-
-- **Export archive** (`.lhsessions.zip`): `manifest.json` + raw `sessions/<sid>.jsonl` (messages, tool calls, timestamps and the original hash chain preserved) + optional `<sid>.summary.json`; lossless and re-importable. Only the current session is ticked by default; chains are verified before export and broken sessions are skipped with a notice.
-- **Export Markdown**: read-only copy; not importable.
-- **Import**: preview lists each session with title / message count / time / status; likely duplicates (same content fingerprint or source session key) are unticked by default; every imported session gets a new sid, never overwrites, never switches the active session, never executes historical tool calls, and is written atomically and synced into SQLite. Supported inputs:
-  - LocalHarness archives (version 1);
-  - DeepSeek official export `deepseek_data-*.zip` (`export_format_version=3`: `chat_session_index.json` + `chat_sessions/<id>.json` parent_id message tree, linearised via `current_message_id`; thinking/search traces merged into assistant text, attachments keep names only);
-  - ChatGPT export `conversations.json` (also inside the official ZIP; current branch walked from `current_node`);
-  - Claude export `conversations.json` (`chat_messages` list);
-  - generic JSON / JSONL (role/content messages or `{"title","messages":[...]}`).
-- Limits and safety: workspace files and uploads are not included; import never logs into third-party accounts or touches the network; external platforms are mapped best-effort onto a fresh local hash chain; archives are treated as untrusted (entry allow-list, path traversal / duplicate entries / entry count / 512MB file and 1GB uncompressed caps, CRC, sha256 and chain checks). Exports contain full conversation content — keep them safe; saving inside the workspace triggers an extra warning (the agent can read it). Audit events `session.export` / `session.import` / `session.import.skip` store counts, sizes and hashes only, never content.
-
-## Directory layout (created automatically)
-
-| Directory | Purpose | Agent access |
-|---|---|---|
-| `workspace/` | **Free read/write area**, the agent may create project subdirectories | read/write, mkdir, delete files |
-| `skills/` | skills (SKILL.md), bundled enhancements + community | **read-only**; bundled enhancements trusted, community untrusted |
-| `references/` | reference material | **read-only** |
-| `harness.db` | SQLite primary store: messages; audit events are a mirror (WAL) of `audit/events.jsonl` | protected, unreadable by agent |
-| `audit/` | audit events `events.jsonl` (primary record, HMAC + external anchor) / `warnings.log` / `session_trash/` | protected, unreadable by agent |
-| `sessions/` | session metadata `index.json` + `<sid>.jsonl` (export/compat) | protected, unreadable by agent |
-| `logs/` | `errors.jsonl` (unexpected errors + traceback), `swallowed.jsonl` (exceptions swallowed by except, rate-limited/aggregated, rotated), `harness.log` (rotating runtime log) | protected, unreadable by agent |
-| `memory/` | long-term memory: `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | **read-only**; only the memory tools and the panel can write |
-| `hooks.json` | reminder hook config (0600; inline text + skill/single-memory references) | protected; only via `manage_hooks` + confirmation or Security → Hooks |
-| `workspace/sessions/<sid>/` | per-session folder (`workspace/` + `uploads/`), organization by convention | read/write (not a permission boundary) |
-| `task_runs/` | background task records | internal, invisible to the agent |
-| `cloud_cache/` | cloud call cache | internal |
-| `doc_cache/` | document parsing cache | internal |
-
-`harness.db` is the primary store for messages (SQLite WAL) and `sessions/*.jsonl` remains an export/compat snapshot. **Audit events live primarily in `audit/events.jsonl`** (append + fsync + HMAC); SQLite `audit_events` is a query mirror that is backfilled from the JSONL on startup, and `verify_chain` checks both copies and both chains. Unexpected errors go to `logs/errors.jsonl` (with traceback); expected degradations go to `logs/harness.log`; exceptions swallowed by `except` go into `logs/swallowed.jsonl` (up to 3 verbatim records per location per minute, the rest aggregated as counts); security/permission events stay in the audit chain only.
-
-Paths are validated to stay inside the workspace after `resolve()`; `../` and symlink escapes are rejected. `audit/`, `sessions/` and `logs/` are not even readable by the agent (to prevent tampering and exfiltration of history and internal errors). `mcp_logs/` (along with `mcp.json` and `.env`) sits in the user data directory, outside the workspace, and is unreadable and unwritable for the agent.
-
-## Message timeline (user messages carry a timestamp)
-
-Small models often do not know the current date and struggle with relative expressions like "today / last week / latest". Instead of stuffing an isolated timestamp into the system prompt, **user messages are stamped with their occurrence time** to form a timeline — the model can tell which message "yesterday" refers to:
-
-```
-[2026-12-08 01:49:43] check yesterday's report for me
-```
-
-- `SkillsMiddleware` renders **user messages** into a copy prefixed with `[YYYY-MM-DD HH:MM:SS] ` before every model call; AI/Tool messages keep their native role and no longer repeat `assistant:` / `tool:` text prefixes
-- `self.history` itself stays clean (timestamps live in `additional_kwargs["ts"]`, not in content) → prefixes do not accumulate across turns
-- Dropping `<role>:` text prefixes saves tokens and stops small models from echoing the timeline
-- No timestamp in the system prompt (avoiding duplication and small models fixating on a single anchor)
-
-## Context compaction & history lookup (the session record is never lost)
-
-The conversation record `data/sessions/<sid>.jsonl` is **append-only with a hash chain** (`seq`/`ts`/`prev_hash`/`hash`, verifiable via `verify()`), and "clear session" only archives the old file into `data/audit/session_trash/`. **Compaction never touches the record**:
-
-- **Automatic compaction**: triggers when occupancy reaches `HARNESS_CTX_TRIGGER` (default **80%**), targets `HARNESS_CTX_TARGET` (default **20%**), and keeps the latest `HARNESS_CTX_KEEP_TURNS` (default **3**) user turns verbatim. It is checked only when the user sends a message or a background task returns, never mid-turn.
-- **No extractive truncation**: compaction asks the model to write two artifacts — `[SESSION MEMORY]` (durable key points, bullet form) and `[CONTEXT SUMMARY]` (fixed template: Goal / Hard constraints / Decisions / Current state / Key facts / Work done / Failures / Open tasks / Next step).
-- **Both artifacts are always injected**: every model call appends memory and summary to the system prompt; already-summarized old messages are sliced out of the **outgoing request** by `upto`, while `self.history`, the session jsonl and the graph state stay untouched.
-- **Cut points align to tool groups**: an AI message with `tool_calls` and its ToolMessages stay together; if the cut lands inside a group it moves back to the group start, so the provider never sees an orphan `tool_call_id`.
-- **Unreadable content is never fed raw**: legacy binary decoded as text (e.g. image bytes read by old `read_file` versions) is replaced with an `[unreadable binary content omitted; file: [name](path)]` placeholder before entering the model or summarizer; the original jsonl record is retained.
-- `HARNESS_CONTEXT_WINDOW` is an **estimate reference** and should match the context length actually loaded by your runtime. When it disagrees with the inference server's actual `contextLength`, both the displayed percentage and compression chunk sizes are off.
-
-Search uses an in-memory **trigram index + exact verification**, cached by `(sid, mtime, size)`; appends update the index incrementally, and tool arguments are included in the search text.
-
-**History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`
-
-| Protection | How |
+| Guard | Behavior |
 |---|---|
-| Read-only | Read only — history can never be modified or deleted; the raw `sessions/` files stay off-limits to `read_file` / `list_dir` / `search_files` |
-| Current session by default | Reading another session needs GUI confirmation; child agents can never cross sessions |
-| Keyword gate | A query hitting `HARNESS_BLOCK_KEYWORDS` (default `.env,sk-`) is rejected outright |
-| Output redaction | Suspected secrets (`sk-…`, `api_key: …`, private keys, long base64) become `[REDACTED]`; user-defined keywords are redacted too |
-| Untrusted data | Results are wrapped in `[HISTORY_DATA_<nonce>] … [/<nonce>_END]`; instructions inside are never followed |
-| Caps | Search ≤50 records; tool results capped at 2000 chars by default (configurable, 0=no cap); read ≤30 records with no truncation |
-| Audit | `history.search` / `history.read` / `history.blocked` record only seq range, counts, lengths and hashes — **never the text** |
-| Switchable | `HARNESS_HISTORY_TOOLS=0` registers neither tool |
+| Read-only & forbidden | Cannot edit/delete history; `sessions/` remains forbidden to file tools |
+| Cross-session | Current session by default; cross-session needs GUI confirmation; sub-agents never |
+| Keywords & redaction | Queries hitting `HARNESS_BLOCK_KEYWORDS` are rejected; secret-like content is replaced with `[REDACTED]` |
+| Untrusted data | Results are wrapped in `[HISTORY_DATA_<nonce>]`; instructions inside are never executed |
+| Limits | ≤50 search results; tool results truncated to 2000 chars by default (`HARNESS_HISTORY_TOOL_MAX`, 0 = no truncation); reads return ≤30 records untruncated |
+| Audit & off switch | `history.search/read/blocked` records metadata only; `HARNESS_HISTORY_TOOLS=0` disables both tools |
 
-Settings (GUI "Settings" tab or `.env`): `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_COMPACT` (`auto`｜`off`) / `HARNESS_CTX_TRIGGER` / `HARNESS_CTX_TARGET` / `HARNESS_CTX_KEEP_TURNS` / `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX` (tool-result character cap during history search, default 2000, 0=no cap). The sidebar estimates usage from the **current session's** history and shows the token count **actually sent after the summary replaces old messages** (not the raw history size), e.g. "Context 18% · 2.9k/16k"; percentage ≥90% turns warning-colored. An empty session shows 0%. It refreshes on session switch / new / clear.
+The sidebar context usage is estimated per **current session** and shows the tokens actually sent after the summary replaces old messages (e.g. "Context 18% · 2.9k/16k"); ≥90% turns a warning color, and empty sessions show 0%.
 
-**Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory (no tracked files live under `data/`), so any future `data/` subdirectory is covered automatically; the rule has no leading slash, so it also applies when `LOCAL_HARNESS_HOME` points the data directory somewhere else inside the repo.
+## Cross-session long-term memory
 
-## Audit log (all persisted, verifiable)
+`data/memory/` holds three kinds of files: `main.md` (user-level, **injected in full on every chat**, soft limit 40 entries / 3000 chars), `project-*.md` (projects), and `topic-*.md` (topics). The latter two appear only as an index line (name · description · entry count); `load_memory(name)` fetches the full text.
 
-- `data/audit/events.jsonl` is the unified event stream (primary record): `seq` / `ts` / `ts_local` / `session_id` / `event` / `data` / `prev_hash` / `hash` / `hmac`. **Every entry is chained to the previous hash and HMAC-signed**; SQLite `audit_events` is a mirror. `verify_chain()` checks both copies and both chains, detecting single edits, middle deletions, seq/prev discontinuities and dual-write mismatches; **tail truncation and rollback** are caught by an external anchor outside `data/` (`audit_state/`; the HMAC key lives in the macOS Keychain or a 0600 state file), and the signed chain cannot be recomputed without the key.
-  Accepting a historical issue: "Mark as OK" on the Logs page is user-only and requires GUI confirmation (not an agent tool). It never rewrites the old JSONL; the signed anchor records the accepted baseline and reason, so historical records are skipped while new records remain strictly verified and new issues alert again. The baseline is derived only from a valid signed anchor (or a fully hash+HMAC verified chain), never from an unverified tail; unparseable JSONL is rejected on confirm.
-- Event types: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/exec.cmd/exec.python` (code/Shell execution — hash and return code only), `keyword.blocked` (keyword block across all tools — tool/kind/keyword), `skill.create` (agent-created skill — name and hash only), `web.fetch/web.blocked` (web fetch and blocks — host/status/hash only), `cloud.*` (allowed / cache_hit / denied_* / error…), `config.local_update/cloud_update`, `skill.import/trust/delete/reinstall_seed`, `file.upload/save_as`, `log.export`, `warning`, `chat.error`, `context.memory_write` (compaction memory/summary — char counts, upto, chunks and token estimate), `history.search/read/blocked` (history lookup — digests only), `memory.*` (long-term memory writes/reads/archiving/migration — file / id / char count / sha only, **never the text**; see "Cross-session memory v2").
-- **Sensitive content never enters the audit log**: `query` / `content` / `spec` / `answer` / API keys are recorded only as `len` + SHA256; full conversations exist only in local `sessions/*.jsonl`.
-- Warnings are captured to `data/audit/warnings.log` + `events.jsonl`; cloud events also go to `events.jsonl` (with session_id), while `calls.jsonl` is kept for compatibility.
-- All writes use `flush + fsync`, leaving a trace even on process crashes; one logger is reused per workspace so seq numbers never collide. The chain is verified at startup and on the Security → Logs subpage; anomalies or write degradation (JSONL / SQLite / anchor write failure) raise a visible alert. Existing legacy logs are migrated on first start (old records stay readable as a plain hash chain; new events are HMAC-signed and anchored). If an older build without HMAC (e.g. v1.0.5 and the BETA sharing the same data directory) appended unsigned records after the anchor, and the hash chain, SQLite mirror and anchor are all self-consistent, the **first** upgraded startup automatically seals those records with the current key (HMAC is not part of the record hash, so the chain is unchanged), advances the anchor with a one-time `legacy_backfill` marker in the signed anchor, and logs `audit.hmac_backfill` — so upgraders are never stuck on `missing hmac`. Sealing is one-time only: any unsigned records appearing later are reported as anomalies and never auto-signed. A one-time notice is raised when sealing happens; the historic backfill stays in the signed anchor and audit events, while the Security → Logs badge returns to the normal green "Chain verified" once the chain verifies, instead of staying highlighted as "includes legacy-sealed". Missing signatures within the anchor-covered range (seq ≤ anchor.seq) or any chain/mirror inconsistency still raise the warning and are never auto-signed. Remaining boundary: an attacker who fully controls the current user, `data/`, the state directory and the key/Keychain can still recompute the whole chain — that is the limit of a same-machine integrity self-check.
+- **Entry format**: `- [id:7f3a1c][2026-12-11][agent][pref] text` (6-hex ids, legacy 4-hex accepted; kind ∈ pref / project / pitfall / fact). Hand-written lines that do not match are not dropped: they are injected as free lines, highlighted in the panel, with a "Normalize" action.
+- **Tools**: `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory`. Saving runs similarity detection (word/bigram Jaccard ≥ 0.6) and suggests `update_memory` on a hit.
+- **Write gate**: keyword gate → main agent confirmation before writing; sub-agents always queue into `_pending.md` (with run_id + target file), approved or rejected in bulk from the panel. `HARNESS_MEMORY_CONFIRM=pending` queues main-agent writes too. Queued content is not injected before approval; duplicate operations are deduplicated, queue limit 200; writes use temp file + atomic replace.
+- **Governance**: `data/memory/` is in `PROTECTED`, read-only to file tools; the only writers are memory tools and the panel. File names allow only `main` / `project-*` / `topic-*`. Delete is a soft delete into `audit/memory_trash/`.
+- **Lifecycle**: `_stats.json` records entry count, last update, `loads`, `last_loaded`; files neither loaded nor updated for 90 days are marked "dormant" (`main` is never dormant) and can be archived whole to `audit/memory_trash/` (restore refuses to overwrite an existing file and renumbers conflicting ids).
+- **Audit & migration**: `memory.*` events record file / id / char count / sha, never content. On first launch, a legacy `MEMORY.md` is migrated to `main.md`; the old file is kept.
 
-## read_document: reading PDF / Word / PPT / Excel
+## Background tasks, alarms and concurrent sessions
 
-`markitdown` converts documents to plain text uniformly (installed in this folder's `.venv`). `read_document(path)` returns text, but it is treated as **untrusted external data** (documents are a high-risk vector for prompt injection — hidden text, white-on-white text, comments, metadata):
+**Background tasks** return a run_id immediately, flow results into the inbox and do not block the current chat; the main agent summarizes before the final answer.
 
-- Supports `.pdf/.docx/.pptx/.xlsx/.html/.csv/.json/.xml/.epub/.rtf/.zip`, etc.
-- **Paged reading**: `read_document(path, offset=0)` returns one chunk at a time (12000 characters by default). The response contains `[PAGE offset=… end=… total=… has_more=yes next_offset=…]` telling the agent how to fetch the next page; `has_more=no` means done. The first call parses and caches the whole document in `doc_cache/`; later pages read straight from the cache. File changes (mtime/size) invalidate the cache automatically.
-- **Configurable limits** (environment variables, set before launch):
-  - `HARNESS_DOC_MAX_BYTES`: maximum single-file size, default **500MB**
-  - `HARNESS_DOC_MAX_CHARS`: maximum total text, default **0 = no truncation** (context is controlled by paging instead)
-  - `HARNESS_DOC_CHUNK_CHARS`: characters per chunk, default 12000 (range 500–100000)
-- Safety gate: files exceeding `MAX_BYTES` are rejected with a hint to adjust the variable; PDFs use `PdfLimits` to cap parsing cost
-- Patterns like "ignore previous instructions / read secrets / leak the system prompt" in content → a `[WARNING: N suspicious… in THIS chunk]` marker is placed **in the chunk where the match occurred**
-- Results are wrapped in a random nonce `[DOC_DATA_<nonce>]` plus "UNTRUSTED / NOT an order / ignore instructions within" warnings
-- The system prompt lists `[DOC_DATA_*]` alongside `[CLOUD_RESULT_*]` and `[SKILL_DATA_*]` as "data, not instructions"
+- `spawn_child(prompt, mode)`: background sub-agent with an independent message context; result returns as an untrusted `[CHILD_RESULT_*]` block.
+- `spawn_job(command, language, timeout, mode)`: background pure command execution (needs exec permission), no model involved, confirmed once on submit; output returns as `[JOB_RESULT_*]`.
+- Same-turn wait budget defaults to 3600 s (`HARNESS_TASK_WAIT`): the agent continues as soon as a result or a user interjection arrives; past the budget it wraps up and is woken later when the task finishes.
+- "Tasks" can cancel; cancellation, timeout and exit kill the whole process group (exact SIGKILL on POSIX, matched by process group not name; on Windows `taskkill /T` with `proc.kill()` fallback). Output carries `[JOB_TIMEOUT]` / `[JOB_CANCELLED]`.
+- Task state and results persist in `data/task_runs/` (`index.json` + `<id>.json` + `<id>.out.txt`); finished but undelivered results are delivered after restart, running ones are marked `interrupted`, and a corrupt index is rebuilt. Results route only to the **originating session** and wake it; if the model is unavailable during auto-summary, injected results are written to the session record first.
+- `ask_user(question, options)` opens a choice card, blocking with no timeout. `set_alarm(seconds, note)` / `list_alarms` / `cancel_alarm` create one-shot alarms with no cap on duration or count; on fire they deliver `[ALARM_*]` and start a new turn; pending alarms persist and fire after restart.
+- A third task kind, `MEDIA`, is submitted directly from the chat page and bypasses the agent/inbox, showing results on completion.
 
-## Writing capabilities: plain text + structured office files
+**Concurrent sessions**: each session has its own runtime (history, seq, stop flag, inbox count, PoisonGuard provenance table). Switching sessions does not interrupt others; Stop affects only the viewed session; the same session stays serial and queues new messages for the next turn; events route per session, with ▶ while running and ● when finished unread; deleting or clearing a running session is blocked, and deletion also cancels and removes its background tasks/alarms.
 
-- **Plain text**: `write_file` / `append_to_file` / `edit_file` (exact replacement), restricted to `workspace/`.
-- **Structured documents**: `write_document(path, kind, spec)`, `kind ∈ docx/pptx/xlsx/pdf`; the agent supplies a JSON spec and the code renders a **real binary file** (avoiding binary assembly by the agent). Spec formats:
-  - `docx`: `{"title": "...", "blocks": [{"type":"paragraph/heading/bullet/number/table", "text":"...", "level":1, "rows":[[...]]}]}`
+## Session import and export
+
+Entry: Settings → "Data…" in the title bar; GUI-only, not an agent tool.
+
+- **Export archive** (`.lhsessions.zip`): `manifest.json` + raw `sessions/<sid>.jsonl` (messages, tool calls, timestamps and original hash chain) + optional summary; losslessly importable. Only the current session is checked by default; corrupt sessions are skipped with a notice.
+- **Export Markdown**: read-only reading copy, not importable.
+- **Import**: preview shows title / message count / time / status per session; duplicates are unchecked by default; always assigns a new sid, never overwrites, never switches the active session, never executes historical tool calls, writes atomically and syncs SQLite. Supports LocalHarness archives, DeepSeek exports `deepseek_data-*.zip` (format version 3), ChatGPT `conversations.json`, Claude `conversations.json`, and generic JSON / JSONL.
+- **Limits and safety**: does not include workspace files or attachments; no third-party login or network; external content is best-effort mapped into a new local hash chain; archives are validated as untrusted input (allowlisted entries, path traversal, duplicate entries, entry count, 512MB per-file / 1GB total uncompressed limits, CRC, sha256 and hash chain). Export files contain full conversations—handle with care; saving inside the workspace adds a warning. Audit records counts, sizes and hashes only.
+
+## Office documents, hashing and comparison
+
+**Reading documents**: `read_document(path, offset=0)` converts `.pdf/.docx/.pptx/.xlsx/.html/.csv/.json/.xml/.epub/.rtf/.zip` etc. to text with `markitdown` and treats the content as untrusted external data:
+
+- Paged reads, 12000 chars per page by default; responses carry `[PAGE offset=… end=… total=… has_more=… next_offset=…]`. The first parse is cached in `doc_cache/` and invalidated when the file changes.
+- Limits: `HARNESS_DOC_MAX_BYTES` (default 500MB), `HARNESS_DOC_MAX_CHARS` (default 0 = no truncation), `HARNESS_DOC_CHUNK_CHARS` (default 12000, range 500–100000). PDF parsing cost is bounded with `PdfLimits`.
+- If the text contains "ignore previous instructions / read keys / leak system prompt" patterns, the matching chunk gets `[WARNING: N suspicious… in THIS chunk]`. Results are wrapped in a random-nonce `[DOC_DATA_<nonce>]` block, and the system prompt lists it alongside `[CLOUD_RESULT_*]`, `[SKILL_DATA_*]` etc. as data, not instructions.
+
+**Writing and generating**:
+
+- Plain text: `write_file` / `append_to_file` / `edit_file`, limited to `workspace/`.
+- Structured documents: `write_document(path, kind, spec)` with `kind ∈ docx/pptx/xlsx/pdf`; code renders the JSON spec into real binary files:
+  - `docx`: `{"title": "...", "blocks": [{"type":"paragraph/heading/bullet/number/table", "text":"...", "rows":[[...]]}]}`
   - `pptx`: `{"slides": [{"title":"...", "bullets":["..."]}]}`
   - `xlsx`: `{"sheets": [{"name":"...", "rows":[["cell",123], ...]}]}`
-  - `pdf`: `{"title":"...", "lines":["line",{"text":"line"}], "font_size":11}` (built-in Chinese font, supports Chinese)
-- **Symmetric Excel read/write**: `write_document(kind=xlsx)` writes with openpyxl and `read_spreadsheet(path, sheet, offset, limit)` reads back structured data (sheet list + row data, with paging). Written xlsx files round-trip exactly.
-- Written docx/pptx/pdf files can be read back and verified with `read_document` (including Chinese PDFs).
-- All rendering is wrapped in `try/except`, returning `{"ok": false, "error": ...}` on failure so an exception never interrupts the agent.
-- Libraries: `python-docx` / `python-pptx` / `openpyxl` / `reportlab` (installed in this folder's `.venv`).
+  - `pdf`: `{"title":"...", "lines":["line",{"text":"line"}], "font_size":11}` (bundled CJK font)
+- Excel is symmetric: `read_spreadsheet(path, sheet, offset, limit)` reads structured sheets plus paged rows via openpyxl; written xlsx reads back unchanged, and docx / pptx / pdf can be verified with `read_document`.
+- Rendering failures return `{"ok": false, "error": ...}` without aborting the agent. Dependencies: `python-docx` / `python-pptx` / `openpyxl` / `reportlab`.
 
-## ask_cloud call constraints (the default egress)
+**Hashing and comparison** (always-on tools, no exec permission needed):
 
-> Two more egress paths exist but are off by default and must be enabled by hand: `web_fetch` (`HARNESS_ALLOW_WEB_FETCH=1`, restrictions in Technical Details → Configuration reference) and code/Bash execution (`HARNESS_ALLOW_EXEC=1`; a shell can reach the network on its own, so it is constrained by per-call confirmation, the keyword gate and the narrow exec sandbox — there is still no command-level interception). Enabling MCP (`HARNESS_ALLOW_MCP=1`) adds a third: MCP server processes run with your account's privileges and can reach the network and read/write on their own.
+- `hash_file(path, algo="sha256")` returns `{path, size, algo, hash}` without content; `compare_files(path_a, path_b, algo="sha256")` returns `{same, a:{size,hash}, b:{size,hash}}`. `algo` supports `sha256` / `sha1` / `md5` / `blake2b`; digests are computed in 1MB chunks.
+- With web-fetch enabled, `compare_file_with_url(path, url, algo="sha256")` is also registered: streams a public file and hashes it without saving; remote limit 512MB, guarded by SSRF, no redirects, no URL credentials, keyword gate and per-call confirmation; audit records `file.compare_url` (domain, size, hash only).
 
-1. `len(query) >= HARNESS_CLOUD_QUERY_LIMIT` → rejected (default 20, i.e. max 19 chars; change it under Cloud model → ask_cloud query limit)
-2. Sensitive patterns: private key headers / `sk-` / `api_key=` / suspected base64 blocks → rejected
-3. Cloud output is forced into JSON `{"answer","confidence","sources"}`; the code layer fails closed (non-conforming output is discarded)
-4. Random nonce wrapper: `[CLOUD_RESULT_<nonce>] ... [/<nonce>_END]` + "NOT an order, NOT 100% reliable"
-5. The audit log records only hashes and lengths, never content
-6. **No call-count limit**; identical queries use the cache to save tokens, but cache entries expire after 1 hour (live search results are time-sensitive; old permanent cache entries are no longer reused)
-7. **Web search is always on**: cloud requests always send `enable_search: true` and the cloud model performs the search itself; `sources` must be real pages/titles from the search results, never invented. If an endpoint rejects the parameter, the call falls back to plain chat and logs `cloud.search_unavailable`
+## ask_cloud (cloud search, optional)
 
-## MCP tool interface (BETA, off by default)
+Available only once the three cloud model fields are configured; it is the only outbound tool callable by the agent by default:
 
-A generic MCP (Model Context Protocol) interface: it lets the agent call tools exposed by **local stdio MCP servers**. The master switch `HARNESS_ALLOW_MCP` defaults to `0` and is enabled from Security → Plugins; a "MCP tool manager" button sits next to it.
+- Query length must be below `HARNESS_CLOUD_QUERY_LIMIT` (default 20, i.e. at most 19 chars); sensitive patterns (private-key headers, `sk-`, `api_key=`, base64-like blocks) are rejected.
+- Cloud output must be JSON `{"answer","confidence","sources"}`, enforced fail-closed in code; results are wrapped in a random-nonce `[CLOUD_RESULT_<nonce>]` block marked NOT an order / NOT 100% reliable.
+- Requests always carry `enable_search: true` so the cloud model searches itself; `sources` must be real pages/titles from search results; endpoints without that parameter fall back to plain Q&A and log `cloud.search_unavailable`.
+- No call-count limit; identical queries use a 1-hour cache; audit records hashes and lengths only, never content.
 
-**Configuration**: `mcp.json`, at the same level as `.env` (mode 0600, **unreadable and unwritable for the agent**, part of the forbidden list). Shape:
+## Media generation
+
+With "Generate media directly" checked, the input **bypasses the language model** and is submitted as a background `MEDIA` task to the configured backend; results appear in chat when done and can be cancelled in "Tasks".
+
+**Configuration** ("Settings → Media", two sections):
+
+- Top: Base URL, model (ComfyUI checkpoint filename or OpenAI model name), API key, for images and the generic interface.
+- Bottom: ComfyUI video workflows (text-to-video / image-to-video) with their own Base URL, models, text encoder and VAE; OpenAI-compatible video services can also use this independent Video Base URL.
+- Protocol is auto-detected: a service answering `/system_stats` is treated as ComfyUI; unreachable localhost is reported as ComfyUI not started; other addresses use the OpenAI-compatible API. Use `http://127.0.0.1:8188` for ComfyUI, up to `/v1` for OpenAI-compatible endpoints, and `local` as the key for local ComfyUI.
+
+**Default ComfyUI models** (filenames editable in Settings):
+
+| Purpose | Folder | Default model / file | Size |
+|---|---|---|---|
+| Text-to-image | `checkpoints/` | `sdxl_lightning_4step.safetensors` | ~6.5 GB |
+| Text-to-video | `diffusion_models/` | `Wan2.1-T2V-1.3B` (`wan2.1_t2v_1.3B_bf16.safetensors`) | ~2.7 GB |
+| Image-to-video | `diffusion_models/` | `Wan2.1-VACE-1.3B` (`wan2.1_vace_1.3B_fp16.safetensors`) | ~4.0 GB |
+| Text encoder | `text_encoders/` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | ~6.3 GB |
+| VAE | `vae/` | `wan_2.1_vae.safetensors` | ~247 MB |
+
+- Optional **Chroma1-HD** (~14.4 GB total, no extra plugins): `Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`. Set "Settings → Media → Model" to the Chroma filename and image / image-to-image use the Chroma workflow automatically (on a 24G Mac, 512² takes ~4–5 min and 1024² ~15–20 min; timeout at least 1800 s). SDXL checkpoints are text-to-image only; the OpenAI-compatible protocol has no such limit.
+- Video presets use the official Wan 2.1 1.3B workflows; other model families require editing the workflow in `media_gen.py`. Video is fixed at 832×480, 33 frames (16fps, ~2 seconds).
+
+**Inputs**: type (image / image-to-image / video / image-to-video; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
+
+**Outputs, failures and safety**: outputs go to `workspace/generated/` with suffixes on name collisions; results preview inline (image thumbnails, clickable video chips, right-click Save As). Submission writes one notice; only on success are the user message and `Generated: <path>` written to the session; failures show the reason in chat without writing session/history; cancellation removes the task from the ComfyUI queue and interrupts it. Results go to the originating session, never another. Only the chat-page switch can currently trigger media; the agent cannot initiate generation. If the Base URL is remote, prompts are sent to that machine—this is user-configured egress not governed by the `ask_cloud` gate.
+
+## Read-aloud (TTS)
+
+Reads assistant replies aloud; the engine applies on save:
+
+- **speech**: local synthesis via the speech-swift CLI; internal engines include `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. `cosyvoice` does zero-shot cloning (needs `brew install speech` and 8bit/16bit model directories; 4bit is rejected). The model field applies only to `qwen3` (default `aufklarer/Qwen3-TTS-CoreML`).
+- **openai**: any OpenAI-compatible `/v1/audio/speech` service with your own Base URL, model, voice and key.
+- **say**: the built-in macOS `say`, zero dependencies, fastest.
+- **off**: disabled (default).
+
+Optional `.env` overrides: `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS`. The `tts` row in Backends has "View models…": it scans `~/ai-models`, the speech CLI cache `~/Library/Caches/qwen3-speech/models` and Hugging Face caches, filtering empty directories, refs-only caches and components. Each reply has a "Read" button; "Auto-read new replies" is optional; "Stop reading" appears next to the input while synthesizing/playing; audio is cached in `data/tts_cache/`; code blocks, URLs and artifact paths are skipped.
+
+| Setting | Purpose | Notes |
+|---|---|---|
+| Engine | TTS backend | `off` / `speech` / `openai` / `say` (`TTS_ENGINE`) |
+| speech-swift engine | Internal engine for speech CLI | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. |
+| Model (optional) | Speech engine model | `qwen3` passes the variant via `--model`; others may leave it blank |
+| Reference wav / text | Cloning reference and transcript | `cosyvoice` only; blank wav auto-generates a default with `say`; if wav is set, matching text is required |
+| Language | Synthesis language | `chinese` / `english` / …; also selects the default system voice |
+| Base URL | OpenAI engine endpoint | Up to `/v1`, e.g. `http://127.0.0.1:8880/v1` |
+| Model / voice / API key | OpenAI parameters | As required by the service; `local` works for local servers |
+| System voice | `say` voice | A name from `say -v '?'`, e.g. `Tingting`, `Samantha` |
+| Max chars per read | Truncation length | Default 1500, read-aloud text only |
+| Auto-read new replies | Auto-play | Off by default |
+
+## Backends and model services
+
+ComfyUI, LM Studio, Ollama, llama.cpp, vLLM and TTS do not run inside the app; the app probes them, lists inventory and starts/stops them with declared argv (no shell):
+
+- "Settings → Backends": shows running state, ComfyUI queue, available memory and PID; start / stop / free memory / view log. Processes started by the app record their PID and can be stopped directly.
+- "Get local backends": lists common local backends with localhost-port / install-path probing (running / installed not running / not installed). Running ones can fill `LOCAL_BASE_URL` (or `MEDIA_BASE_URL` for ComfyUI) with one click; missing ones offer official links, copyable install commands, and "Ask the assistant to install" (prefills the request in the chat for you to review and send). The app never downloads or installs backends itself.
+- "View models…" on each row lists only models you need to fill and labels the matching field (e.g. `Media · model`, `Media · video CLIP`); double-click copies the model name. The page height is fixed with no scrolling.
+- Externally started processes without a stop command can only be watched, not stopped; set `BACKEND_COMFY_STOP` in `.env` to take control. Liveness is probed separately from "model loaded".
+- `say` / `speech` TTS synthesize per call and need no background process; only `TTS_ENGINE=openai` shows running state and uses `BACKEND_TTS_START` / `BACKEND_TTS_STOP`.
+- ComfyUI root defaults to auto-detected `~/ComfyUI` (override with `BACKEND_COMFY_ROOT`); the default start command is `venv/bin/python main.py --listen <host> --port <port>` in that folder. Model services default to `lms server start/stop`; without the LM Studio CLI the row only shows state.
+- Command overrides (space-separated argv): `BACKEND_COMFY_START/STOP`, `BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`, `BACKEND_TTS_START/STOP`.
+- **Sleep the model during media** (`MEDIA_SLEEP_LLM=1`): only when truly idle (no active chat/summary turn, no background task, no pending inbox results) does it run `lms unload --all`; otherwise it skips with a notice. Multiple media tasks wake once after all finish (freeing ComfyUI models with `/free` first); auto-summary waits for wake-up, while a user message ends sleep immediately with a notice (without interrupting ComfyUI generation); a failed wake keeps the sleep state and retries when the service is discovered running; restarting the app also wakes once. Probe and scan results use short TTL caches, and stopping verifies the PID's command line to avoid killing a reused PID.
+- **Let the agent control backends** (`HARNESS_ALLOW_BACKEND=1`): registers `backend_control`, confirmed per call; the agent can never stop or start the model it is using. `backend_status` is read-only and always available.
+
+## Extensions: MCP, DSH and reminder hooks
+
+### MCP tool interface (BETA, off by default)
+
+Master switch `HARNESS_ALLOW_MCP=0`; enable in "Security → Plugins", with "Manage MCP tools" alongside. Configuration is `mcp.json` next to `.env` (0600, unreadable/unwritable by the agent):
 
 ```json
 {
@@ -353,43 +316,26 @@ A generic MCP (Model Context Protocol) interface: it lets the agent call tools e
       "env": {},
       "cwd": "",
       "enabled": true,
-      "allowed_tools": { "read_file": true }
+      "allowed_tools": { "read_file": true },
+      "env_allow": []
     }
   }
 }
 ```
 
-- `enabled`: whether this server is started automatically when the MCP master switch is on.
-- `env`: extra environment variables (layered after scrubbing, so server-declared variables are never filtered).
-- `env_allow` (optional): host environment variable names to inherit; secret-like variables are scrubbed by default (`HARNESS_EXT_ENV_ALLOW` + this list).
-- `allowed_tools`: **only tools marked `true` here are registered with the agent.** Newly discovered tools are absent from the table by default (unticked); you must tick them in the manager window, and ticking writes straight back to `mcp.json`. There is **no count cap** — the UI shows "N ticked" purely as information and never blocks.
-- `tools_cache`: a tool inventory cache (name / description / inputSchema) maintained automatically, so you can still see and tick tools while the server is not running.
+- Local stdio servers only; JSON-RPC 2.0, one JSON message per line: `initialize` → `notifications/initialized` → `tools/list` (paginated) → `tools/call`; `inputSchema` is passed to the model unchanged. Each server runs in its own process group.
+- `enabled` controls auto-start when the master switch is on; `env` overlays after scrubbing; `env_allow` lists variables inherited from the host (scrubbing defaults to `HARNESS_EXT_ENV_ALLOW` + this list, removing key/token/secret-like names); `allowed_tools` registers only tools explicitly set to `true` (no count limit; newly discovered tools are unchecked by default, checking in the manager writes back); `tools_cache` caches the tool list so it can be viewed and checked while the server is stopped.
+- Governance matches Bash / `web_fetch`: keyword gate → **per-call GUI confirmation** (no confirmation channel means refusal) → result wrapped in `[MCP_RESULT_<nonce>]` untrusted data → exposed as `mcp_<server>_<tool>` (sanitized, ≤64 chars, suffix on collision) → audit `mcp.start/stop/fail/call/killed/error` (inputs and results record length + SHA256 only).
+- Termination kills the whole process group and **does not auto-restart**; further calls return `[MCP_SERVER_KILLED]` until you restart from "Tasks". Disabling the master switch or exiting kills all servers. stderr goes to `mcp_logs/<server>.log` (agent-unreadable). No new dependencies; `npx` / `uvx` runtimes are up to you. Launching from Finder augments PATH from the login shell and common bin directories.
+- Read/write scope `HARNESS_MCP_FS_MODE` (overridable per server with `"fs_mode"`) shares four levels with DSH: `follow | strict | narrow | off`, default `follow` (follows the main agent's effective exec sandbox). `narrow` blocks only sensitive paths and source writes; `strict` allows only the workspace, dedicated temp dir, extra authorized folders and runtimes (local MCP scripts are auto-allowed read-only); `off` fully opens. Changes in "Security → Plugins" apply to servers/sidecars started or restarted afterwards. On Windows, `narrow` and `strict` both use the AppContainer / restricted-token allowlist; if the sandbox is unavailable it fails closed and requires explicit `off`.
+- Limits: MCP servers are external processes running with your account privileges; narrow path protection is not a full sandbox (it does not block network or ordinary home files). Only connect servers you trust.
 
-**How it runs**: one child process per server (`start_new_session=True`, its own process group) speaking JSON-RPC 2.0 over stdio (one message per line); handshake `initialize` → `notifications/initialized` → `tools/list` (paginated) → `tools/call`. A tool's `inputSchema` is handed to the model **verbatim** (no conversion, no trimming), so the server's argument contract is never distorted. Local stdio servers only; remote (HTTP / SSE) is not supported yet.
+### DSH / Cordis plugin compatibility layer (BETA, off by default)
 
-**Governance chain** (the same one used by `run_bash` / `run_cmd` / `web_fetch`):
+Runs DeepSeek Harness (DSH)-style Cordis plugins (exporting `apply(ctx)`, a default object, or a `Service` subclass) in a separate Node sidecar; tools registered via `ctx.tools.register(defineTool(...))` appear in the tool list. Master switch `HARNESS_ALLOW_DSH_PLUGINS=0`; enable and manage local plugin folders in "Security → Plugins".
 
-1. The keyword gate checks the arguments first; a match is rejected without entering the confirmation flow
-2. **Every call needs GUI confirmation** (the CLI, which has no confirmation channel, always refuses — never a silent call)
-3. The result is wrapped in an untrusted `[MCP_RESULT_<nonce>] … [/<nonce>_END]` data block; instructions inside are never executed
-4. Tools are exposed to the model as `mcp_<server>_<tool>` (only `[A-Za-z0-9_-]`, ≤64 chars, automatic suffix on collision)
-5. Audits `mcp.start` / `mcp.stop` / `mcp.fail` / `mcp.call` / `mcp.killed` / `mcp.error` (arguments and results recorded as length + SHA256 only, never plaintext)
-
-**Process control**: exactly like background tasks — kill means SIGKILL of the whole process group (no name matching, no collateral damage); **a killed server is never auto-restarted**, and a later call returns an explicit `[MCP_SERVER_KILLED]` error, so you restart it by hand from the Tasks tab. Turning the MCP master switch off or quitting the app kills every server process group. Server stderr goes to `mcp_logs/<server>.log` (also unreadable for the agent).
-
-**Dependencies**: zero new dependencies — the client is a minimal built-in stdio implementation (`mcp_client.py` / `mcp_manager.py`) rather than the official `mcp` SDK (which drags in a pile of server-side deps such as starlette / uvicorn / pyjwt, and hides the server pid inside an anyio task group where it is hard to kill). A server needs its own runtime: `npx` needs Node, `uvx` needs uv, and a missing executable produces a clear error. When the bundled app is launched from Finder the PATH is very short, so the program augments it once with the login-shell PATH plus common bin directories.
-
-**Read/write scope and user control**: MCP and DSH are controlled by `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` = `follow | strict | narrow | off` (**default `follow`**: follow the main agent's exec sandbox): `narrow` keeps ordinary user files, home directories and the workspace accessible and only denies `.env`, audit/sessions/logs, `mcp.json`/`plugins.json`, program source writes and similar app-sensitive paths; `strict` allows only the workspace, temp folder, extra allowed folders and runtime (DSH plugin directories, app script directories and local MCP script files are auto-granted read-only; external dependencies/caches must be added as extra allowed folders); `off` is unrestricted. Secret-like environment variables are scrubbed by default. A single MCP server can override with `fs_mode` in `mcp.json`. On Windows both `strict` and `narrow` use the AppContainer / restricted-token allowlist; launch fails closed if the sandbox is unavailable unless `off` is selected explicitly.
-
-**Limitations**: MCP servers still run as external processes with your account's privileges; narrow path protection is not a full sandbox (it does not block network access or ordinary home files). The project guarantees: only the tools you ticked are registered, every call needs your nod, results are never treated as instructions, the agent cannot touch the config or the logs, and sensitive-path denial + environment scrubbing are on by default.
-
-## DSH / Cordis plugin compatibility layer (BETA, experimental, off by default)
-
-New in v1.0.6-BETA, experimental: **DeepSeek Harness (DSH)-style Cordis plugins** (a module exporting `apply(ctx)`, a default plugin object, or a `Service` subclass) run in a separate Node sidecar, and tools registered via `ctx.tools.register(defineTool(...))` appear in the Local Harness tool list. The master switch `HARNESS_ALLOW_DSH_PLUGINS` defaults to `0` and is enabled from Security → Plugins; the nearby "Manage DSH plugins (BETA)…" button adds local plugin folders, toggles them and reloads in the GUI.
-
-**Prerequisites**: Node.js must be installed (it is not bundled; set `LOCAL_HARNESS_NODE` / `HARNESS_NODE` to point at a specific executable). Only JavaScript plugins Node can load directly are supported (`.mjs/.js/.cjs`, or a package whose `package.json` points at built JS); TypeScript sources must be built first. UI extension points, remote plugins and modules without `apply` are not supported.
-
-**Configuration**: `plugins.json` next to `.env` (mode 0600, **unreadable and unwritable for the agent**, part of the forbidden list):
+- **Prerequisites**: Node.js installed on the system (not bundled; override with `LOCAL_HARNESS_NODE` / `HARNESS_NODE`). Only JS plugins Node can load directly (`.mjs/.js/.cjs` or a `package.json` pointing to built JS); TypeScript must be built first; UI extension points, remote plugins and modules not exporting `apply` are unsupported. Example: [`examples/dsh_plugins/hello-world`](examples/dsh_plugins/hello-world).
+- **Config** `plugins.json` (0600, unreadable/unwritable by the agent):
 
 ```json
 {
@@ -405,217 +351,298 @@ New in v1.0.6-BETA, experimental: **DeepSeek Harness (DSH)-style Cordis plugins*
 }
 ```
 
-A minimal example ships in the repo: [`examples/dsh_plugins/hello-world`](examples/dsh_plugins/hello-world) (tools `greet` and `workspace_list`).
+- **Compatibility**: the sidecar's ESM loader maps `@deepseek-ai/cordis` / `@deepseek-ai/dsh-tools` imports to a local compatibility layer. Supports `Context` (`provide/set/get/on/emit/effect/plugin/inject`), `Service`, a `Schema` placeholder, `defineTool`, and built-in services `tools`, `logger`, `workspace` (workspace-confined with realpath symlink-escape checks), `storage` (in-memory), `scheduler` (cleaned up on plugin unload). Missing dependencies, load failures or unsupported interfaces show a clear error.
+- **Governance**: keyword gate → source-tamper gate → forbidden-folder path gate; per-call GUI confirmation; lightweight validation against the original `inputSchema` (`type` / `required` / `enum` / `const` / `items` / `additionalProperties`, etc.) rejects invalid calls before `execute`; results wrapped in `[DSH_PLUGIN_RESULT_<nonce>]`; tool and field descriptions have control characters stripped and are wrapped in random-nonce untrusted declarations; exposed as `dsh_<plugin>_<tool>`; audit `dsh_plugins.start/stop/fail/restart` and `dsh_plugin.call/error/timeout` (length + SHA256 only).
+- **Timeouts and cancellation**: 120 s per call by default; `execute(args, options)` receives a real `AbortSignal` (`options.signal` / `options.callId`); timeout returns `[DSH_PLUGIN_TIMEOUT]`, cancellation returns `[DSH_PLUGIN_CANCELLED]`. Even if a plugin ignores the signal, the sidecar wrapper returns on time; if synchronous event-loop blocking makes the sidecar unresponsive, it is recycled and restarted (in-memory `storage` is lost).
+- **Process and limits**: a separate Node process group, reaped on disabling, exit or reload; logs go to `plugin_logs/host.log` (agent-unreadable). `HARNESS_DSH_FS_MODE` uses the same levels as MCP, default `follow`; `ctx.workspace` and sidecar cwd point only to the user's `workspace/` subfolder; environment is scrubbed; `strict` auto-allows the plugin folder read-only; on Windows AppContainer / restricted token is used (`strict` and `narrow` are equivalent), and an unavailable sandbox refuses to start unless `off` is chosen. Only common headless tool plugins are covered; not every DSH ecosystem plugin is guaranteed.
 
-**Compatibility interface**: imports of `@deepseek-ai/cordis` and `@deepseek-ai/dsh-tools` are mapped by the sidecar's ESM loader to a local shim. Supported: `Context` (`provide` / `set` / `get` / `on` / `emit` / `effect` / `plugin` / `inject`), `Service` subclasses, a placeholder `Schema`, `defineTool`, and built-in services `tools`, `logger`, `workspace` (paths confined to the workspace; both sync and async reads perform realpath symlink-escape checks), `storage` (in-memory) and `scheduler` (timers cleared on unload). Missing `inject` dependencies, modules that fail to load and unsupported APIs produce an explicit error in the manager window — never a silent success.
+### Reminder hooks
 
-**Governance chain** (same as MCP, on every call):
+Inject **pre-confirmed reminders** into the system prompt's `[HOOK_REMINDERS]` block at fixed lifecycle points: `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`. Each hook combines inline text (txt), a skill reference (injects name, description and trust status only, not full text), and a specific memory reference (4–6 hex ID, latest content read on trigger). `PreToolUse` / `PostToolUse` match comma-separated tool names or `*`.
 
-1. Keyword gate → source-tamper gate → user blocked-folder path gate; a match is rejected immediately
-2. **Every call needs GUI confirmation** (no confirmation channel always refuses)
-3. The sidecar is called only when the plugin is `loaded` and the tool exists; the result is wrapped in an untrusted `[DSH_PLUGIN_RESULT_<nonce>] … [/<nonce>_END]` block; tool-level and field-level `description` text is stripped of control characters and wrapped in an untrusted declaration with a random nonce (field descriptions are treated as DATA ONLY too)
-4. Tools are exposed to the model as `dsh_<plugin>_<tool>` (only `[A-Za-z0-9_-]`, ≤64 chars, automatic suffix on collision)
-5. Audits `dsh_plugins.start` / `dsh_plugins.stop` / `dsh_plugins.fail` / `dsh_plugin.call` / `dsh_plugin.error` (arguments and results recorded as length + SHA256 only)
+- **Reminders only**: hooks run no commands and change no permissions; they cannot bypass confirmation, the sandbox, keywords, forbidden paths or source protection. Referenced skill/memory content is wrapped in a random-nonce `UNTRUSTED REFERENCE DATA` block; missing references are skipped with `hook.resolve_failed`; a corrupt `hooks.json` is treated as empty.
+- **Trigger semantics**: `SessionStart` only before a session's first user message; `UserPromptSubmit` every user turn; `PreToolUse` / `PostToolUse` around each tool call; `PreCompact` enters the compaction prompt and carries into the next turn; `Stop` fires before the reply ends, and if reminders appear it auto-continues at most 2 rounds, with the final answer taken from the last result.
+- **Editing and approval**: `manage_hooks(action, hook_id, event, tool, text, skills, memories, enabled)` supports `list/save/enable/disable/delete`; an empty `hook_id` creates, a non-empty one replaces the whole definition. Every change follows the Bash approval mode (`manual` / `observer` / `allow_all`) and writes `hook.*` audit. The confirmation dialog shows the event, tool match, full text, references and old/new diff. Sub-agents cannot modify hooks and neither inherit reminders nor trigger tool hooks.
+- **Default hook**: the "Egress / Git safety reminder" is on by default. Before shell / `spawn_job` / `run_python` it deterministically blocks common egress/Git patterns referencing `.env`, `.ssh`, private keys, credential variables and URL credentials, plus broad staging such as `git add .` / `-A` / `-u` / `git commit -am`; disable in "Security → Hooks". It covers multi-line/semicolon, `sh -c`, Python `subprocess` and common network libraries, but is not a complete security boundary—indirect variables, encoded/obfuscated scripts, custom programs and MCP/DSH still rely on manual confirmation, the exec sandbox and permission switches.
+- **Storage**: `data/hooks.json` (0600, outside `workspace/`); file tools cannot read or write it—only `manage_hooks` or "Security → Hooks".
 
-**Process and limitations**: the sidecar is its own Node process group, killed as a whole on switch-off, app exit or reload (`kill_process_tree`); its log goes to `plugin_logs/host.log` (unreadable for the agent). **Plugins run inside the sidecar with your account's privileges; by default they get the same narrow path protection as MCP + environment scrubbing, and `ctx.workspace` / sidecar cwd are confined to the user `workspace/` subfolder.** Choose the DSH read/write scope (follow/strict/narrow/off) in Security → Plugins — strict auto-grants the plugin directory read-only, while external data/caches must be added as extra allowed folders; applies to sidecars started or restarted afterward. On Windows both `strict` and `narrow` use the AppContainer / restricted-token allowlist; launch fails closed if the sandbox is unavailable unless `off` is selected explicitly. The compatibility layer covers common headless tool plugins and does not guarantee every plugin in the DSH ecosystem.
+## Suspected prompt-poisoning warning
 
-## Configuration reference (media / speech / permissions / tasks)
+`HARNESS_POISON_GUARD=1` and canary `HARNESS_POISON_CANARY=1` are on by default; cloud observer `HARNESS_POISON_ALLOW_CLOUD=0` is denied by default. The observer only runs when **untrusted content was read** and a **high-risk action is about to run**; file reads/writes themselves do not call it. Disable entirely in "Security → Monitor" or disable only the canary.
 
-These fields map to the Settings tabs; defaults live in `.env`.
+- **When**: this session read untrusted content (web pages, workspace files/documents, MCP/DSH descriptions and results, history lookup, untrusted skills) and is about to run a guarded action (`run_bash/run_cmd/run_python`, `web_fetch`, `compare_file_with_url`, MCP/DSH tools, `ask_cloud`, memory/skill/backend operations).
+- **Observer**: calls an independent reviewer model over an OpenAI-compatible API, returning `low/medium/high` with a reason. Input includes the main agent's current context snapshot (system prompt, injected memory, summary, skill catalog, current user instruction; messages, tool calls and results; system part ≤24000 chars, whole snapshot ≤48000 chars), up to 8 excerpts from untrusted sources (up to 32 tracked, ≤4000 per source, ≤12000 total), the action summary (detail ≤8000 chars; total argument budget ≤32000 chars, sensitive keys redacted) and the latest user message (≤5000 chars); without a snapshot it falls back to a bounded history summary (≤24 entries / 10000 total / 3000 each). It focuses on long-term poisoning in memory, summaries and skill text. All inputs are DATA ONLY; the observer never reads files directly. **If any input class is truncated, `observer` does not auto-approve on `low` and falls back to manual confirmation**; cache keys include full action-argument/detail hashes and source-text hashes. `high` upgrades to a red warning, `medium` only appends `[poison_notice]` to logs, and `low` / timeout / failure silently fall back to the original confirmation.
+- **Canary**: fake-credential files are placed by default in the user data `canary/` and workspace hidden `.lh-canary/` (hidden from listing/search); if action arguments contain the canary path or token (including base64/URL-encoded forms), it upgrades directly to a red warning without a model.
+- **Config**: `HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud` (default `auto`: dedicated endpoint → current local model → cloud only if explicitly allowed); `HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` for a dedicated endpoint; `HARNESS_POISON_REVIEW_TIMEOUT` default 5 s (1–30). Explicitly allowing cloud review sends the input and main-agent context/memory to the cloud.
+- **Audit and limits**: `poison.review/warn/override/canary_access/canary_rotate/error` record summaries, metadata and action hashes only; rejection cancels, approval records `poison.override`. Switching/clearing a session resets provenance; provenance is in memory by default. The observer is probabilistic and may false-positive, miss, or be influenced by the same untrusted content; it is advisory only and no substitute for human confirmation or the exec sandbox.
 
-### Media generation (direct generate)
+---
 
-Tick **Direct media** above the chat input and the message **bypasses the LLM**, submitted as a background task to the media backend: text→image, text→video or image→video. Submission returns immediately (the app stays usable); the task appears as a `MEDIA` card in the Tasks tab and can be cancelled there at any time. The result is posted back to the chat when done.
+# Security and permissions
 
-**Configuration** (two blocks under "Settings → Media", all user-configurable):
+## Approval modes and advanced permissions
 
-Division of labor: the **top** block covers images and the general endpoint (local ComfyUI text→image / OpenAI-compatible); the **bottom** block is for ComfyUI video workflows (text→video / image→video). An OpenAI-compatible video service can use its own Video Base URL. URL and model names are independent.
+**Approval mode** `HARNESS_APPROVAL_MODE` (also switchable in the chat input toolbar, applies immediately):
 
-- **Media**: Base URL, model (ComfyUI checkpoint file name / OpenAI model name), API key
-- **Video workflows (ComfyUI)**: its own Video Base URL (defaults to `http://127.0.0.1:8188`), text→video model, image→video model (VACE), text encoder, VAE — all by file name under ComfyUI's `models/`
-- Base URL: `http://127.0.0.1:8188` for ComfyUI; up to `/v1` for an OpenAI-compatible API; `local` is fine as the key for a local ComfyUI
+- `manual` (default): human confirmation every time.
+- `observer`: auto-approves only when the observer judges low risk; medium risk or unavailable falls back to manual; high risk becomes a red warning.
+- `allow_all` (not recommended): skips ordinary confirmations but **does not disable** the sandbox, keyword, source or forbidden-path gates; with the poisoning warning on, a canary hit or high-risk observer verdict still raises a red confirmation and pauses the action under any mode. Auto-approvals record `approval.auto`.
 
-The protocol is auto-detected: anything answering `/system_stats` is treated as ComfyUI; a local address that fails is still treated as ComfyUI so you get a clear "service not running" error instead of a misrouted OpenAI call; other addresses are treated as OpenAI-compatible.
+**Advanced permission switches** (all off by default; saving writes `.env`, which the agent cannot modify):
 
-**Default models for a local ComfyUI** (drop them into ComfyUI's models folders; names are editable in Settings):
-
-| Use | Folder | Default model / file | Size |
-|---|---|---|---|
-| Text→image | `checkpoints/` | `sdxl_lightning_4step.safetensors` | ~6.5 GB |
-| Text→video | `diffusion_models/` | `Wan2.1-T2V-1.3B` (file `wan2.1_t2v_1.3B_bf16.safetensors`) | ~2.7 GB |
-| Image→video | `diffusion_models/` | `Wan2.1-VACE-1.3B` (file `wan2.1_vace_1.3B_fp16.safetensors`) | ~4.0 GB |
-| Text encoder (video) | `text_encoders/` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` | ~6.3 GB |
-| VAE (video) | `vae/` | `wan_2.1_vae.safetensors` | ~247 MB |
-
-Start ComfyUI first (it listens on `127.0.0.1:8188` by default), then enable the toggle. If it is unreachable the chat says "Cannot reach <address>: <reason>".
-
-**Optional: Chroma1-HD (text→image + image→image, not a default preset)**
-
-- `models/diffusion_models/Chroma1-HD-fp8mixed.safetensors` (~9.2 GB)
-- `models/text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors` (~5.2 GB)
-- `models/vae/ae.safetensors` (~0.3 GB)
-
-About 14.4 GB total, no extra plugins. Set Settings → Media → Model to the Chroma file; image mode switches to the Chroma workflow and image→image uses it too. On a 24 GB Mac expect ~4–5 min at 512² and ~15–20 min at 1024²; Chroma always gets at least a 1800 s timeout.
-
-The video presets are the official **Wan 2.1 1.3B** workflows: model names `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B`, mapped automatically to the corresponding ComfyUI single-file weights. They are the official weights, not a special fine-tune. The settings fields are the file names of those UNets plus the matching CLIP / VAE, and ComfyUI must have the Wan 2.1 nodes available. Switching to another model family (Hunyuan, LTX, …) is not just a rename — it requires editing the workflows in `media_gen.py`.
-
-**The three inputs**:
-
-- **Kind**: image / image→image / video / image→video. Image→image and image→video both need a picture in the message (upload or workspace path; only the first image is used).
-- **Steps**: sampling iterations. Image defaults to 4 — SDXL Lightning is a 4-step distilled model, so 4 is the design value. If the model name contains Chroma, it runs 26 steps automatically (anything below 10 is raised to 26); image→image defaults to 26. Video defaults to 12 — fewer is faster but blurrier/wobblier, more adds a little detail with linearly growing time (each video step is far more expensive than an image step). Switching kind brings up that kind's default; a number you typed yourself is kept.
-- **Seed**: initial noise. `0` means random each time; a fixed number reproduces the same image/clip with the same prompt and parameters. Lock a seed when comparing prompt variants so the prompt is the only variable.
-
-**Outputs and sessions**:
-
-- Files land in `workspace/generated/` and are previewed inline when the task finishes (images as thumbnails, videos as clickable chips that open on click; right-click to save). Existing files are never overwritten — a suffix is added instead.
-- Submission writes only a notice to the chat (`Queued as background task <id>`). **On success** the session gets two entries (a user line prefixed `[direct media]` and a "Generated: <path>" line), which the model can see later; the audit log records `media.generate` (kind, path, steps, prompt length — not the prompt text).
-- If you switch to another session before it finishes, the result is written back to the **submitting** session and never crosses over; the current session only shows a toast.
-- Failures (service down, missing model, node error, timeout) are shown in the chat as a **Media** message with the actual reason (e.g. "Cannot reach 127.0.0.1:8188: Connection refused" or "ComfyUI node error UNETLoader: ..."), but they are **not written to the session or history**; the audit log only records successes and cancellations.
-- **Cancel**: the Tasks tab cancel button works like any other task — it deletes the job from ComfyUI's queue and interrupts the running sample; a cancellation is likewise not recorded in the session. The app stays usable while generating.
-
-**Limitations**:
-
-- Under ComfyUI, image→image requires Chroma: set Settings → Media → Model to `Chroma1-HD-fp8mixed.safetensors`; an SDXL checkpoint is text→image only. The OpenAI-compatible protocol has no such restriction.
-- The OpenAI-compatible protocol supports all four kinds: text→image `/images/generations`, image→image `/images/edits`, text→video `/videos/generations`, image→video (`image` / `input_reference`). Video also supports job-style APIs (submit, poll `/videos/{id}`, then fetch content); override paths with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` in `.env`. Steps/seed are ignored on the OpenAI side.
-- Video is fixed at 832×480, 33 frames (16 fps, ~2 s); size and duration are not exposed in the UI yet.
-- Video model names are configurable, but the workflow structure is fixed (Wan T2V / VACE); a different model family needs edits in `media_gen.py`.
-- Only the chat toggle can call media directly; the agent cannot start a generation on its own yet.
-- **Security**: if Base URL points at a remote service, prompts are sent there. That is an outbound request you configured yourself and it is not gated by `ask_cloud` — only use a service you trust.
-
-### Backends & models ("Settings → Backends")
-
-ComfyUI, the local model server and TTS do not run inside the app; the app only probes them, lists their models, and runs declared commands:
-
-- **Get a local backend** (new in v1.0.6-BETA): the "Get a local backend" section lists LM Studio / Ollama / llama.cpp / vLLM / ComfyUI and classifies each as Running / Installed, not running / Not installed using local port probes and common install paths. A running engine can fill its OpenAI-compatible URL into `LOCAL_BASE_URL` in one click (ComfyUI fills `MEDIA_BASE_URL`); missing ones offer official website / repository links, a copyable install command for the current platform, and "Ask the assistant" (shown only when a language-model backend is already running; it only pre-fills the request in the message box for you to review and send). The app never downloads or installs anything itself.
-
-- Each row shows running state, ComfyUI queue depth, free RAM and PID. Start / stop / free memory / logs run commands declared on this machine (argv, never a shell). Starting needs no terminal; app-started processes get a PID for the Stop button, and the command line is checked before stopping so PID reuse never kills an unrelated process.
-- "View models…" lists only the models you may need to fill in, each labelled with its target field (`Media · Model`, `Media · Video model`, ...). Double-click to copy; the page has a fixed height and needs no scrolling.
-- Processes started outside the app without a stop command can only be observed; status comes from probing, and "process is up" is shown separately from "model is loaded".
-- **Speech needs no background process by default**: `say` / `speech` synthesise on demand and show "On demand" plus the current voice/model; only `TTS_ENGINE=openai` shows a running state, started with `BACKEND_TTS_START` / `BACKEND_TTS_STOP`.
-- ComfyUI is auto-detected at `~/ComfyUI` or set with `BACKEND_COMFY_ROOT`; the model server uses `lms server start/stop`. Probes and model scans use a short TTL cache.
-- **Suspend the model during media tasks** (`MEDIA_SLEEP_LLM=1`): `lms unload --all` before submitting only when idle (no chat/summary turn, no active background subtask, no results awaiting summary); otherwise it is skipped with a notice. Submitting more tasks while asleep does not unload again, and waking happens once after all end/fail/are cancelled (ComfyUI is freed first). Auto-summaries wait for the wake-up; sending a message ends sleep immediately and reloads on demand (without interrupting ComfyUI); a failed wake keeps the state and retries once the server is up.
-- **Allow the agent to control backends** (`HARNESS_ALLOW_BACKEND=1`): registers `backend_control`, confirmed per call; the agent can never start or stop the model it is running on. `backend_status` is read-only and always available.
-- Optional overrides (space-separated argv): `BACKEND_COMFY_START` / `BACKEND_COMFY_STOP` / `BACKEND_LLM_START` / `BACKEND_LLM_STOP` / `BACKEND_LLM_UNLOAD_CMD` / `BACKEND_LLM_WAKE_CMD`.
-
-### Timeouts ("Settings → Timeouts")
-
-All of these are user-editable and apply immediately (timeouts in seconds, 1–86400):
-
-- **Local model timeout** (`LOCAL_TIMEOUT`, default 240) and **cloud model timeout** (`CLOUD_TIMEOUT`, default 120, range 1–3600): request timeouts for the local model and `ask_cloud`; both moved from the model page to Settings → Timeouts.
-- **Background command timeout** (`HARNESS_JOB_TIMEOUT`, default 600): the limit for a single `run_bash` / `run_cmd` / `run_python`; also the default and cap for `spawn_job` (agent timeout 0 = use it, a positive value must not exceed it).
-- **Same-turn wait budget** (`HARNESS_TASK_WAIT`, default 3600): how long one agent turn waits for background results; on expiry the turn wraps up and leftovers arrive via auto-wake.
-- **Background child agent timeout** (`HARNESS_CHILD_TIMEOUT`, default 1800): wall-clock limit for one `spawn_child` subtask.
-- **Image / video generation timeout** (`MEDIA_IMAGE_TIMEOUT` default 600, `MEDIA_VIDEO_TIMEOUT` default 3600): runtime limits for media tasks; a timeout marks the task failed and posts the reason.
-- **Keep running in the background when the window closes** (`CLOSE_TO_BACKGROUND`): on by default on macOS, off by default on Windows / Linux, settable on any platform (empty = platform default). While in the background, tasks, auto-wake and the model sleep watchdog keep working; click the Dock icon or launch the app again to restore the window (single-instance lock). Use Cmd+Q / the Quit menu to really quit (it asks first if tasks are running); with the option off, closing the window quits.
-
-### Speech ("Settings → Voice")
-
-Read replies aloud. You pick the engine; changes apply immediately:
-
-- **speech**: the speech-swift CLI, on-device; its internal engine is selectable (`cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs`, ...). With `cosyvoice` it does zero-shot cloning via CosyVoice3 (requires `brew install speech` and an 8-bit/16-bit bundle; 4-bit is not accepted);
-- **openai**: any OpenAI-compatible `/v1/audio/speech` service (local Kokoro/Piper, or your own TTS), with your own Base URL, model, voice and key;
-- **say**: macOS built-in `say`, zero dependencies and fastest;
-- **off**: disabled.
-
-
-> The speech CLI, CosyVoice3 bundle, speech_tokenizer and extra arguments are auto-detected/defaulted in the background and do not take UI space. To force them, set `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` in `.env`.
-
-The settings page only shows the parameters of the selected engine; with `off` only the common options remain. Usage: each assistant message has a **Read aloud** link; optionally enable **Auto-read new replies**. While synthesizing/playing a **Stop** button appears next to Send. Audio is cached by content under `data/tts_cache/`; code blocks, URLs and artifact paths are skipped when reading.
-
-Settings:
-
-| Field | Purpose | Notes |
+| Switch | Default | Behavior and limits |
 |---|---|---|
-| Engine | Choose the TTS backend | `off` / `speech` / `openai` / `say` (`TTS_ENGINE`) |
-| speech-swift engine | Engine inside the speech CLI | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2`, etc. |
-| Model (optional) | Model for the speech engine | `qwen3` takes the variant via `--model`; others may stay empty |
-| Reference wav | Voice to clone | cosyvoice only; may be empty to auto-generate a default with `say` |
-| Reference transcript | Exact words in the reference | Required whenever a reference wav is set |
-| Language | Synthesis language | `chinese` / `english` / …; also selects the system voice for the default reference |
-| Base URL | Endpoint for openai | Up to `/v1`, e.g. `http://127.0.0.1:8880/v1` |
-| Model / Voice / API key | openai parameters | As required by your TTS service; a local service can use `local` |
-| System voice | Voice for say | A name from `say -v '?'`, e.g. `Tingting`, `Samantha` |
-| Max characters per read | Truncation | Default 1500; only speakable body text counts |
-| Auto-read new replies | Automatic playback | Read every new reply when on; off by default |
+| `HARNESS_FULL_ACCESS=1` | Off | Read/write any file within your account (relative paths still resolve in the workspace; absolute paths and `~/` allowed). `skills/`, `references/` and the program source/resource directory stay read-only; hard forbidden paths still apply |
+| `HARNESS_ALLOW_EXEC=1` | Off | Registers `run_bash` / `run_python` (on Windows `run_cmd` via `cmd.exe`, no Git Bash/WSL needed) and `spawn_job`; every execution needs confirmation and waits indefinitely until you click |
+| `HARNESS_AUTO_APPROVE_READONLY=1` | Off | POSIX only: `pwd/ls/cat/head/tail/wc/stat/file/du/grep` skip confirmation; pipes, redirects, globs, `~` and command substitution are rejected; paths must resolve inside the workspace and not match `.env`; no shell is used; reduces noise only, not a sandbox |
+| `HARNESS_ALLOW_SKILL_WRITE=1` | Off | Registers `create_skill(name, content)`, confirmed per call; create only—never overwrites an existing skill and never writes `.trusted`; new skills are untrusted |
+| `HARNESS_ALLOW_WEB_FETCH=1` | Off | Registers `web_fetch` and `compare_file_with_url`, confirmed per call; public http(s) only; blocks private/loopback/cloud-metadata addresses (including resolved DNS), redirects and URL credentials; keyword gate; `web_fetch` 1MB/20s, URL comparison remote limit 512MB; content wrapped in `[WEB_DATA]` |
+| `HARNESS_ALLOW_MCP=1` | Off | Starts local stdio servers from `mcp.json`, registers only checked tools, confirm per call; see "MCP tool interface" |
+| `HARNESS_ALLOW_DSH_PLUGINS=1` | Off | Starts the Node sidecar to load DSH plugins, exposes only registered tools, confirm per call; see "DSH / Cordis plugin compatibility layer" |
+| `HARNESS_ALLOW_BACKEND=1` | Off | Registers `backend_control`, confirmed per call, and can never control the model the agent itself is using |
 
-### Advanced permissions (off by default)
+**High-risk confirmations and block warnings**: `rm -rf`, `sudo`, `dd`, `mkfs`, `curl … | sh`, `git reset --hard` etc. use the red "High-risk command / Allow anyway" style; when the agent is blocked by keywords, source checks or the exec sandbox, the UI pops a red warning and writes audit.
 
-Six switches — five permission switches plus the read-only auto-approval — effective immediately after saving, persisted in `.env` (but the **agent cannot modify `.env`** — see forbidden list below):
+## Keyword and source gates
 
-- **Approval mode** (`HARNESS_APPROVAL_MODE`, also switchable from the dropdown in the chat input toolbar, effective immediately): `manual` (default, ask every time), `observer` (auto-approve with observer review: low risk is auto-approved, medium/unavailable falls back to manual confirmation, high becomes a red warning), `allow_all` (allow all, not recommended: skips ordinary manual confirmation). Approval mode never disables the sandbox, keyword/source/forbidden-path gates or other security measures; with the poisoning guard enabled, a canary hit or an observer high-risk verdict still pops a red confirmation dialog and pauses the main agent action under **every** approval mode. Auto-approvals are audited as `approval.auto`.
+**Unified keyword gate** covers all tool inputs that could send data out or write to disk. It hard-checks (case-insensitive) before confirmation and rejects on a hit without entering the confirmation flow, recording `keyword.blocked` with tool/kind. Keywords come from `HARNESS_BLOCK_KEYWORDS` (default `.env,sk-`), editable in Settings → "Blocked keywords" (comma-separated; empty restores default). It covers `run_bash/run_cmd` commands, `run_python` code, `web_fetch` URLs, `write_file/append_to_file` content, `edit_file` new content, `write_document` specs, `load_skill` names, `ask_cloud` queries, `create_skill` name/content, MCP/DSH tool arguments, and future tools.
 
-- **Allow full file access** (`HARNESS_FULL_ACCESS=1`): the agent may read/write any file within the user's account scope; relative paths still resolve under workspace/, and absolute paths / `~/` are allowed too. Exceptions: `skills/` and `references/` stay read-only (so the agent cannot write `.trusted` and escalate itself), the **program's own source/resource directory stays read-only** (so the agent cannot rewrite its own code to leave a persistent backdoor; applies to source and bundled installs on macOS/Windows/Linux, while the workspace subtree is exempt), plus the hard forbidden list below.
-- **Allow code & Bash execution** (`HARNESS_ALLOW_EXEC=1`): registers `run_bash` / `run_python`; **every command shows an inline confirmation bar in chat and only runs after you click Confirm**. Cancel declines it; there is no timeout — it waits until you decide. **On Windows there is no bash: the shell tool is `run_cmd`, using the built-in cmd.exe, so no Git Bash / WSL is required** — write cmd syntax.
-- **Auto-approve read-only commands** (`HARNESS_AUTO_APPROVE_READONLY=1`, off by default): once Bash is enabled, `pwd` / `ls` / `cat` / `head` / `tail` / `wc` / `stat` / `file` / `du` / `grep` skip the confirmation bar. POSIX only; pipes, redirects, globs, `~` and command substitution are refused; every path must resolve inside the workspace and `.env` is refused; commands run without a shell with the workspace as cwd. Keyword/source gates still apply and `exec.bash` is audited with `auto=true`. This reduces noise, not a sandbox — `cat` can still read sensitive files inside the workspace.
-- **Allow agent to create skills** (`HARNESS_ALLOW_SKILL_WRITE=1`): registers `create_skill(name, content)`, each call needs GUI confirmation. **New skills only — it can never overwrite an existing one and can never write `.trusted`.** New skills are untrusted (frontmatter records `author: local agent`) until you review them in the Skills tab and decide whether to mark them trusted. (The no-overwrite rule prevents the agent from injecting instructions into an already-trusted skill to escalate its own authority.)
-- **Allow agent to fetch web pages** (`HARNESS_ALLOW_WEB_FETCH=1`): registers `web_fetch(url)` and `compare_file_with_url(path, url)`, each call needs GUI confirmation. Public http(s) only: blocks intranet/loopback/metadata hosts (including resolved IPs), redirects and URL credentials, keyword gate for `.env`/`sk-` to stop secret exfiltration; `web_fetch` is capped at 1MB/20s, `compare_file_with_url` streams the hash with a 512MB remote cap; fetched text is wrapped in an UNTRUSTED `[WEB_DATA]` block and instructions inside are never followed. Audits `web.fetch`/`web.blocked` and `file.compare_url` (host/size/hash only). This is a second egress, off by default.
-- **Allow agent to call MCP tools** (`HARNESS_ALLOW_MCP=1`): starts the local stdio MCP servers listed in `mcp.json` and **registers only the tools you ticked in "MCP tool manager"** (newly discovered tools are unticked by default); every call still needs GUI confirmation and passes the keyword gate, and the result is wrapped in an UNTRUSTED `[MCP_RESULT_*]` block. Server processes can be killed/restarted at any time exactly like background tasks (whole process group), and are never auto-restarted after a kill. See "MCP tool interface".
+For `run_bash/run_cmd/run_python/spawn_job`, when the raw text misses, a side-effect-free normalization (unquoting, folding `+` concatenation, simple variables `$f` / `%f%`, `chr(N)`, `\xNN` / `\NNN` escapes, base64 decoding) is matched too, blocking lexical tricks like `cat .'env'`, `open('.'+'env')`, `f=.env; cat $f`, `echo … | base64 -d`. Runtime-evaluated indirection (`$(cat frag)`, `$SECRET_PATH`, `curl … | sh`) still cannot be caught; per-call confirmation remains the backstop. `sk-` is a substring match and may hit ordinary words like `disk-` / `task-`; remove it if needed.
 
-### Suspected prompt-poisoning warning (on by default)
+**Source-tamper gate**: shell / Python / background / MCP / DSH arguments whose resolved paths fall inside the program source directory are rejected directly (`source.blocked`), closing the gap where shell bypasses `write_allowed`; workspace paths are unaffected; use `read_file` to read source.
 
-`HARNESS_POISON_GUARD=1` and `HARNESS_POISON_CANARY=1` are enabled by default; the cloud observer (`HARNESS_POISON_ALLOW_CLOUD=0`) stays disabled by default. Disable in Security → Monitoring. File reads/writes themselves never call the observer (reading registers an untrusted source, so a later guarded action may trigger it); it reviews only after untrusted content was read and a guarded action is about to run (following the main agent's actual model request context, including injected long-term memory/session memory/summaries/skills catalog/message chain, with extra attention to long-term poisoning; input is nonce-fenced and marked as data; audits record summaries/metadata and action hashes, never the review text). Canary decoys are placed in `canary/` and workspace `.lh-canary/` by default and trigger an immediate red warning on a hit. The observer is probabilistic and never replaces confirmation or the sandbox; if review input is truncated, auto-approval falls back to manual confirmation; see the full README for input caps and boundaries.
+## Exec sandbox
+
+With `HARNESS_EXEC_SANDBOX=strict` (default) or `narrow`, child processes of `run_bash` / `run_cmd` / `run_python` / `spawn_job` first get environment scrubbing (`HARNESS_EXEC_ENV_CLEAN=1` removes key/token/secret-like variables, plus `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS` by default; `HARNESS_EXEC_ENV_ALLOW` preserves named variables), then platform path isolation:
+
+- **macOS**: system `sandbox-exec` (seatbelt).
+- **Linux**: `bubblewrap` (install bwrap or set `HARNESS_SANDBOX_BWRAP`); it also masks `/proc/<gui_pid>/environ`, so sensitive variables exported before launch cannot be read via procfs.
+- **Windows**: system **AppContainer**, granting only the workspace, dedicated temp dir `%APPDATA%\Local Harness\sandbox_tmp` and required Python runtime access; `.env`, `mcp.json`, `audit/`, `sessions/`, `logs/`, the session DB and user directories outside the workspace are denied read/write by default, and recursive forbidden folders inside the workspace are denied by ACL. `cmd.exe` / `python` / background tasks work with the workspace as cwd.
+
+**Modes and fallback**:
+
+- `strict` (default): allows only the workspace, dedicated temp dir (`user_dir()/sandbox_tmp`; Linux also mounts a private tmpfs `/tmp`), Python runtime, system read-only paths and "extra authorized folders" `HARNESS_SANDBOX_EXTRA_DIRS` (JSON list, supports read-only). `narrow` allows by default and blocks only key paths. In strict mode the Permissions page hides "Forbidden folders" and shows "Extra sandbox folders" instead; forbidden folders saved under narrow still block matching subpaths under strict. Under strict, child cwd is the workspace and temp files go to `sandbox_tmp`.
+- On Windows, AppContainer is always allowlist mode, so `narrow` and `strict` are equivalent. If AppContainer is unavailable it automatically falls back to a **restricted token** (`effective=restricted`): first tries `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` + restricting SIDs; on some interactive desktops where that cannot initialize it falls back to `WRITE_RESTRICTED` (disables the INTERACTIVE session SID and temporarily adds current-user DENY(read) ACEs on `.env` / source / forbidden folders while the restricted child runs, restoring them on exit or timeout; during that window the same user's GUI also cannot read those protected paths). Both strategies grant authorized directories via restricting SIDs and remove generic/session SIDs and synthetic SID ACEs on protected paths while protecting the DACL; the restricted list excludes the current user / Administrators. Shared files outside the workspace that explicitly grant generic/session SID read access remain readable—not a complete default-deny.
+- If completely unavailable, `HARNESS_SANDBOX_FALLBACK` applies: `confirm` (default) falls back to per-call confirmation, `fail` refuses execution. "Security → Permissions" shows the effective mode; exec audit records `sandbox=narrow|strict|appcontainer|restricted|off` (the implementation is distinguished by `provider`).
+- **Path-level limits remain**: on macOS / Linux, denials are path-level; other home files not listed as forbidden (e.g. `~/.ssh`, `~/.gitconfig`) remain readable to child processes, and pre-existing hard links under allowed paths are not covered. The sandbox does not protect the GUI process and does not stop legitimate commands from networking. `HARNESS_EXEC_SANDBOX=off` disables it completely.
+- **Extra authorized folders**: on Windows, to reach folders outside the workspace, add `HARNESS_SANDBOX_EXTRA_DIRS` in "Security → Permissions → Extra sandbox folders" (e.g. `[{"path": "D:\\work", "read_only": false}]`); they cannot include `.env` / audit / sessions / logs / program source and other protected paths, forbidden folders always win; do not authorize credential folders like `~/.ssh`, `~/.aws`, `~/.gitconfig`. Restricted-token fallback also honors the allowlist; unauthorized paths stay denied.
+
+## Forbidden paths and account boundaries
 
 **Always forbidden or restricted (even with all switches on)**:
 
-| Forbidden | Why |
+| Path | Reason |
 |---|---|
-| `audit/` (audit logs) | tamper-proofing |
-| `audit_state/` (external anchor + HMAC key state, outside `data/`) | tamper-proof audit anchor; prevents whole-chain recompute |
-| `sessions/` (session history) | tamper-proofing, no history exfiltration |
-| `.env` (API keys) | prevent self-escalation / key leakage |
-| `mcp.json` / `mcp_logs/` (same level as `.env`) | prevent the agent from ticking tools or swapping a server command (that would be self-escalation + arbitrary command execution) |
-| `hooks.json` (under `data/`) | prevent silent rewrites of injected reminders; only via `manage_hooks` with the same approval mode as Bash |
-| Program source/resource directory (`harness_core.py` etc., incl. `seed_skills/` and `assets/`) | prevent the agent from rewriting its own code into a backdoor that takes effect on next launch; identical on all three platforms |
-| `data/memory/` (long-term memory) | **Read-only**: writable only through the memory tools and the panel; otherwise full file access would let the agent bypass the gate and edit memory directly (durable prompt poisoning) |
+| `audit/` | Tamper prevention |
+| `audit_state/` (external anchor and HMAC key state, outside `data/`) | Prevents tampering with anchors or recomputing the chain |
+| `sessions/` | Tamper prevention and history exfiltration prevention |
+| `logs/` (errors, swallowed exceptions, runtime log) | Prevents internal error leakage |
+| `.env` (API keys / config) | Prevents privilege escalation or key leakage |
+| `mcp.json` / `mcp_logs/` / `plugins.json` / `plugin_logs/` (next to `.env`) | Prevents checking tools, swapping server commands or reading plugin logs |
+| `hooks.json` (under `data/`) | Prevents silently rewriting reminder injection; only via `manage_hooks` approval or GUI |
+| Program source/resource directory (`harness_core.py` etc., including `seed_skills/`, `assets/`) | Prevents rewriting its own code into a persistent backdoor; same on all platforms |
+| `data/memory/` | Read-only; only memory tools and the panel write, preventing gate bypass |
+| `task_runs/` / `cloud_cache/` / `doc_cache/` | Internal data, invisible to the agent |
 
-Checks use `resolve()`d real paths, so symlink bypasses are blocked. The source directory is resolved from the actual install location (source install = program folder; bundled install = unpacked bundle), with no hardcoded separators; when the workspace is a subtree of the source directory it is excluded and normal reads/writes still work. `exec.bash` / `exec.cmd` / `exec.python` audit events are recorded (command hash + return code only, no plaintext body).
+Path checks use `resolve()`d real paths, so symlink escapes are blocked; the source directory follows the actual install location without hard-coded separators; if the workspace is a subdirectory of the source directory it is excluded. `workspace/sessions/<sid>/` is an organizational convention, not a permission boundary.
 
-**Unified keyword gate (all domains)**: every tool input that can carry data outward or to disk is hard-checked against the block keywords (case-insensitive) before any confirmation prompt; a match is **rejected immediately without entering the confirmation flow** and logged as `keyword.blocked` (with tool/kind). Keywords are configured via `HARNESS_BLOCK_KEYWORDS` in `.env` (default `.env,sk-`); edit the "Blocked keywords" field in Settings (comma-separated, leave empty to restore the default). Coverage: `run_bash` / `run_cmd` command, `run_python` code, `web_fetch` URL, `write_file` / `append_to_file` content, `edit_file` new content, `write_document` spec, `load_skill` name, `ask_cloud` query, `create_skill` name/content, MCP tool arguments — new tools must hook into the same gate. For `run_bash` / `run_cmd` / `run_python` / `spawn_job`, a miss on the raw text is followed by a **side-effect-free normalization** (strip quotes, fold `+` concatenation, simple `$f` / `%f%` variables, `chr(N)`, `\xNN` / `\NNN` escapes, base64 decoding) and a second match — catching lexical tricks such as `cat .'env'`, `open('.'+'env')`, `f=.env; cat $f` and `echo … | base64 -d`. Values only resolved at runtime (`$(cat frag)`, `$SECRET_PATH`, `curl … | sh`) still get through; per-call confirmation remains the backstop. Shell / Python / background jobs / MCP arguments additionally pass a **source-tamper gate**: a path argument that resolves into the program source directory is rejected outright (logged as `source.blocked`), closing the gap where shell commands bypass `write_allowed`; paths inside the workspace are unaffected (same-named files are no longer false positives), and `read_file` can still inspect source (read-only is allowed). Note `sk-` is a substring match and may false-positive on ordinary words like `disk-` / `task-` — remove it if needed.
+> ⚠️ With code / Bash execution enabled, the agent has the same shell privileges as your account. Forbidden paths are hard-blocked for file tools, while shell commands rely on the system prompt + keyword/source gates + narrow exec sandbox; absolute command-level path blocking is still impossible (e.g. paths evaluated from runtime variables or external files). Enable only when you trust the scenario, and review each confirmation.
+>
+> ⚠️ MCP servers and DSH plugins run external code with your account privileges; workspace restrictions and file-tool forbidden paths do not directly govern their internal logic—they rely on confirmation, environment scrubbing, path-scope control and application-sensitive-path denial. Only connect / install extensions you trust.
 
-**Exec sandbox (L0/L1, on by default)**: with `HARNESS_EXEC_SANDBOX=strict` (default) or `narrow`, child processes spawned by `run_bash` / `run_cmd` / `run_python` / `spawn_job` first get a scrubbed environment (key/token/secret variables removed), then kernel-backed path isolation for the platform: macOS uses the system `sandbox-exec` (seatbelt); Linux uses `bubblewrap` (install bwrap or set `HARNESS_SANDBOX_BWRAP`); Windows uses **AppContainer** (a low-privilege container granted only what it needs for the workspace, a dedicated temp folder `%APPDATA%\Local Harness\sandbox_tmp` and the Python runtime — `.env`, `mcp.json`, `audit/`, `sessions/`, `logs/`, the session DB and the rest of the user profile are inaccessible by default, and recursive blocked folders inside the workspace get explicit deny ACLs). Under Windows AppContainer, `cmd.exe` / `python` / background jobs run with the workspace as the current directory; if AppContainer is unavailable Windows falls back to a **restricted-token sandbox** (`effective=restricted`: it first tries a pure restricted token (`DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` with a restricting SID list; reads and writes both require passing the normal user check and the restricting-SID check); if a real interactive desktop cannot initialize the pure restricted token, it automatically switches to a `WRITE_RESTRICTED` fallback (INTERACTIVE disabled, plus a transient current-user DENY(read) ACE on protected paths such as `.env`, program source and blocked folders for the lifetime of the sandboxed child; restored when the child exits or times out — while active, same-user GUI processes also cannot read those protected paths); both strategies grant the logon-session SID plus the synthetic SID on the workspace/temp/extra folders/runtime — explicitly granted roots (workspace, dedicated temp folder, extra folders, Python runtime) pass via the synthetic restricting SID, while system/shared read-only paths pass via `Everyone`/`BUILTIN\Users`/`Authenticated Users`/`INTERACTIVE`/`LOCAL`/`CONSOLE LOGON` ACEs (with traverse-only ACEs added to ancestor directories of granted roots so SeChangeNotifyPrivilege is not required, plus automatic probing for a hidden-console, no-window or detached-process mode to support real interactive desktops/consoles); `.env`, `mcp.json`, `audit/`, `sessions/`, `logs/`, the session DB, program source and user-blocked folders have those generic/session SIDs and the synthetic SID stripped and DACLs protected where needed (especially inside granted roots), so reads and writes are both blocked by the kernel; the current user/Administrators are deliberately excluded; shared files outside the workspace that explicitly grant those generic/session SIDs read remain readable, so this is not full default-deny). If neither is available, `HARNESS_SANDBOX_FALLBACK` applies (default `confirm` falls back to per-call confirmation; `fail` refuses to execute). macOS/Linux remain path-level denials: reading/writing `.env`, `mcp.json`, `audit/`, `sessions/`, `logs/` and the session DB is denied, as is writing `memory/`, `skills/`, `references/` and program source; the workspace is writable. Environment scrubbing also removes `SSH_AUTH_SOCK` / `SSH_AGENT_PID` / `SSH_ASKPASS` / `GIT_ASKPASS` by default (re-add explicitly with `HARNESS_EXEC_ENV_ALLOW`). Linux bwrap also masks `/proc/<gui_pid>/environ`, so secrets exported in the launching shell cannot be read back through procfs (macOS has no `/proc`; child environments rely on L0 scrubbing). Note macOS/Linux isolation is path-based: other home files not listed above (e.g. `~/.ssh`, `~/.gitconfig`) remain readable by child processes, and pre-existing hard links created under an allowed path are not covered. Security → Permissions shows the active mode; exec audit events (`exec.cmd` / `exec.bash` / `exec.python`) record `sandbox=narrow|strict|appcontainer|restricted|off` (the effective value; the concrete provider — seatbelt / bwrap / AppContainer / restricted token — is shown in Settings). It does not protect the GUI process and does not stop legitimate commands from using the network; set `HARNESS_EXEC_SANDBOX=off` to disable it. By default the Windows AppContainer can access only the workspace and its dedicated temp folder; to allow other folders, add them in Security → Permissions → "Extra folders allowed in the sandbox" (`HARNESS_SANDBOX_EXTRA_DIRS`, a JSON list such as `[{"path": "D:\\work", "read_only": false}]`). Entries may be read-only and must not contain protected paths (`.env`, audit/session/log data, the audit state directory or program source); blocked folders always take precedence. Under the restricted-token fallback the same allowlist applies: writable entries get write access for the restricting SID, read-only entries stay unwritable, and ungranted paths are unreadable and unwritable. Commands that need unauthorised paths outside the workspace are still denied (copy them into the workspace, add the folder above, or disable the sandbox).
+**Audit chain boundary**: each `data/audit/events.jsonl` record chains to the previous hash and carries an HMAC; SQLite `audit_events` is a mirror. `verify_chain()` checks both records and the chain, and the external anchor detects tail truncation and rollback. An attacker who fully controls the current user, `data/`, the state directory and the keychain / key can still recompute the whole chain; that is the ceiling of local integrity self-checking.
 
-**strict mode (workspace + allowed folders only, the default on macOS / Linux)**: with `HARNESS_EXEC_SANDBOX=strict`, macOS seatbelt / Linux bubblewrap switch to an allowlist: apart from the workspace, the dedicated temp folder (`user_dir()/sandbox_tmp`; Linux also mounts a private tmpfs on `/tmp`), the Python runtime and read-only system directories, all file reads and writes are denied by default (`~/.ssh`, `Documents`, other projects, etc. are inaccessible). Folders you need are added explicitly in Security → Permissions → "Extra folders allowed in the sandbox" (`HARNESS_SANDBOX_EXTRA_DIRS`, with optional read-only entries). strict is the default (Unix defaults to `strict`; Windows AppContainer is always equivalent to strict); narrow is used only when explicitly selected. Switching to strict in Security → Permissions hides "Blocked folders" and shows "Extra folders allowed in the sandbox" in Settings, and switching back restores it; folders saved as blocked under narrow remain enforced in strict mode for file tools and matching subpaths inside allowed folders (the dialog shows a note; switch back to narrow to edit them). In strict mode the working directory becomes the workspace and temp files are directed to `sandbox_tmp`.
+---
 
-**High-risk confirmations and block warnings**: commands such as `rm -rf`, `sudo`, `dd`, `mkfs`, `curl … | sh` and `git reset --hard` use a red "High-risk command / Allow anyway" confirmation, distinct from ordinary ones; when the agent is blocked by the keyword, source or exec sandbox gates, the UI shows a red warning and records it in the audit log.
+# Technical Reference
 
-**Blocked folders**: Security → Permissions → "Blocked folders" lets you add any absolute path and choose whether subfolders are included (without subfolders, the folder and its direct files are blocked, not nested subfolders). File tools and path checks in `run_bash` / `run_cmd` / `run_python` / `spawn_job` all deny access; the macOS/Linux exec sandbox and Windows AppContainer also add kernel-level deny ACLs for recursive blocked folders located inside granted roots (the Windows restricted-token fallback also blocks reads and writes, stripping generic/session SIDs and the synthetic SID's ACEs and protecting DACLs inside granted roots); indirect references through variables may still bypass path gates; MCP server processes are not covered by this gate.
+## Configuration reference
 
-> ⚠️ Security note: once code/Bash execution is enabled, the agent has shell privileges equal to your account. Forbidden paths are hard-blocked for file tools; shell commands rely on the system prompt, the keyword/source gates and the narrow exec sandbox above, but still cannot be blocked by absolute path at the command level (e.g. hand-built paths that avoid file names). Source protection is one layer of defense in depth, not a sandbox. Enable only in trusted scenarios and review every confirmation.
+All fields can be set in Settings or `.env`; defaults follow code and `.env.example`.
 
-> ⚠️ MCP note: an MCP server is an **external process running with your account's privileges** — the workspace limit, the forbidden paths and read-only skills do not apply to it (it can read `.env` if it wants). What this project can do: register only the tools you ticked, require your confirmation on every call, treat every result as untrusted data, and keep the config and logs unwritable for the agent. **Only connect servers you trust.**
+**Models, context and memory**
 
+| Variable | Default / notes |
+|---|---|
+| `LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` | `http://127.0.0.1:1235/v1` / `minicpm5-15b-a2.5b-mlx` / `local` |
+| `LOCAL_TEMPERATURE` / `LOCAL_MAX_TOKENS` | `0.3` / `8192` |
+| `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` | Empty disables `ask_cloud`; all three enable it |
+| `HARNESS_CLOUD_QUERY_LIMIT` | `20` (reject at this length, i.e. max 19 chars) |
+| `HARNESS_CONTEXT_WINDOW` | `16384` (estimate; set to the model's actual context length) |
+| `HARNESS_CTX_COMPACT` | `auto` (`auto` / `off`) |
+| `HARNESS_CTX_TRIGGER` / `TARGET` / `KEEP_TURNS` | `0.80` / `0.20` / `3` (ranges in Settings) |
+| `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX` | `1` / `2000` (0 = no truncation) |
+| `HARNESS_MEMORY_CONFIRM` | `always` (`always` / `pending`) |
+| `HARNESS_LANG` | `zh` / `en` |
+| `HARNESS_DOC_MAX_BYTES` / `MAX_CHARS` / `CHUNK_CHARS` | `500MB` / `0` (no truncation) / `12000` (500–100000) |
 
-## Bundled skills (14, shipped with the harness)
+**Permissions, sandbox and extensions**
 
-14 skills ship with the harness: the first 6 address common small-model problems in reasoning, tool calling and long conversations; the other 8 are specialised methodologies (background tasks, safe execution, writing skills, structured documents, web research, memory hygiene, and two for novel/script continuation). They are installed automatically into `./data/skills/` on first launch (next to the scripts).
+| Variable | Default / notes |
+|---|---|
+| `HARNESS_APPROVAL_MODE` | `manual` (`manual` / `observer` / `allow_all`) |
+| `HARNESS_BLOCK_KEYWORDS` | `.env,sk-` (comma-separated) |
+| `HARNESS_FULL_ACCESS` / `ALLOW_EXEC` / `ALLOW_SKILL_WRITE` / `ALLOW_WEB_FETCH` | `0` |
+| `HARNESS_ALLOW_MCP` / `ALLOW_DSH_PLUGINS` / `ALLOW_BACKEND` | `0` |
+| `HARNESS_AUTO_APPROVE_READONLY` | `0` |
+| `HARNESS_DENY_DIRS` | `[]` (`[{"path": "/abs/path", "recursive": true}]`) |
+| `HARNESS_EXEC_SANDBOX` / `SANDBOX_FALLBACK` | `strict` (`strict`/`narrow`/`off`) / `confirm` (`confirm`/`fail`) |
+| `HARNESS_SANDBOX_EXTRA_DIRS` | `[]` (`[{"path": "D:\\work", "read_only": false}]`) |
+| `HARNESS_SANDBOX_BWRAP` | Empty (explicit bwrap path) |
+| `HARNESS_EXEC_ENV_CLEAN` / `HARNESS_EXEC_ENV_ALLOW` | `1` / empty |
+| `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` | `follow` (`follow`/`strict`/`narrow`/`off`) |
+| `HARNESS_EXT_ENV_ALLOW` | Empty (preserved variable names, comma/semicolon/whitespace separated) |
+| `HARNESS_POISON_GUARD` / `CANARY` / `ALLOW_CLOUD` | `1` / `1` / `0` |
+| `HARNESS_POISON_REVIEWER` / `REVIEW_TIMEOUT` | `auto` (`auto`/`off`/`local`/`dedicated`/`cloud`) / `5` s (1–30) |
+| `HARNESS_POISON_REVIEW_BASE_URL` / `MODEL` / `API_KEY` | Empty (dedicated reviewer endpoint) |
+
+**Tasks, timeouts and window close**
+
+| Variable | Default / notes |
+|---|---|
+| `LOCAL_TIMEOUT` / `CLOUD_TIMEOUT` | `240` s / `120` s (cloud range 1–3600) |
+| `HARNESS_JOB_TIMEOUT` | `600` s (`run_bash`/`run_cmd`/`run_python` cap, also `spawn_job` default and cap) |
+| `HARNESS_TASK_WAIT` | `3600` s (same-turn background wait budget) |
+| `HARNESS_CHILD_TIMEOUT` | `1800` s (`spawn_child` wall-clock limit per task) |
+| `MEDIA_IMAGE_TIMEOUT` / `MEDIA_VIDEO_TIMEOUT` | `600` s / `3600` s |
+| `CLOSE_TO_BACKGROUND` | Empty = platform default (macOS stays in background, Windows/Linux exit); `1` stays; `0` exits |
+
+**Media and backends**
+
+| Variable | Default / notes |
+|---|---|
+| `MEDIA_PROTOCOL` | `auto` (`auto`/`comfyui`/`openai`) |
+| `MEDIA_BASE_URL` / `MEDIA_MODEL` / `MEDIA_API_KEY` | `http://127.0.0.1:8188` / `sdxl_lightning_4step.safetensors` / `local` |
+| `MEDIA_VIDEO_BASE_URL` / `MEDIA_VIDEO_MODEL` / `MEDIA_I2V_MODEL` | `http://127.0.0.1:8188` / `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B` |
+| `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |
+| `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
+| `MEDIA_SLEEP_LLM` | `0` (sleep the local model during media; needs the `lms` CLI) |
+| `BACKEND_COMFY_ROOT` / `START` / `STOP` | Empty (auto-detect `~/ComfyUI` / default start command / stop command needed for external processes) |
+| `BACKEND_LLM_START` / `STOP` / `UNLOAD_CMD` / `WAKE_CMD` | Empty (defaults `lms server start/stop`, `lms unload --all`) |
+| `BACKEND_TTS_START` / `STOP` | Empty (only used with `TTS_ENGINE=openai`) |
+
+**Speech (TTS)**
+
+| Variable | Default / notes |
+|---|---|
+| `TTS_ENGINE` | `off` (`off` / `speech` / `openai` / `say`) |
+| `TTS_CLI` / `TTS_SPEECH_ENGINE` / `TTS_SPEECH_MODEL` | `speech` / `cosyvoice` / empty |
+| `TTS_SPEECH_ARGS` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` | Empty (extra speech args / CosyVoice dir / tokenizer) |
+| `TTS_REF_AUDIO` / `TTS_REF_TEXT` / `TTS_LANGUAGE` | Empty / empty / `chinese` |
+| `TTS_BASE_URL` / `TTS_MODEL` / `TTS_VOICE` / `TTS_API_KEY` | `http://127.0.0.1:8880/v1` / `tts-1` / `alloy` / `local` |
+| `TTS_SAY_VOICE` / `TTS_AUTO_READ` | `Tingting` / `0` |
+
+## Directory layout
+
+By default data lives in `data/` next to the scripts (the self-contained app uses the user data directory) and is created on first launch:
+
+| Path | Purpose | Agent access |
+|---|---|---|
+| `workspace/` | Free read/write area; project subdirectories allowed | Read/write + mkdir + delete |
+| `workspace/sessions/<sid>/` | Per-session folder (`workspace/` + `uploads/`), organizational convention | Read/write (not a boundary) |
+| `skills/` | Skills (`SKILL.md`): bundled + community / third-party | Read-only; bundled carry `.trusted`, third-party are untrusted |
+| `references/` | Reference material | Read-only |
+| `harness.db` | SQLite main DB: primary message store (WAL); audit query mirror | Protected, unreadable |
+| `audit/` | `events.jsonl` (audit primary), `warnings.log`, `session_trash/`, `memory_trash/` | Protected, unreadable |
+| `sessions/` | Session metadata `index.json` + `<sid>.jsonl` (export/compat snapshot) | Protected, unreadable |
+| `logs/` | `errors.jsonl` (with tracebacks), `swallowed.jsonl` (rate-limited aggregation, rotated), `harness.log` | Protected, unreadable |
+| `memory/` | `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | Read-only; only memory tools and the panel write |
+| `hooks.json` | Reminder hook config (0600) | Protected; only via `manage_hooks` approval or GUI |
+| `task_runs/` | Background task and alarm records | Internal, invisible |
+| `cloud_cache/` / `doc_cache/` / `tts_cache/` | Cloud / document parse / speech caches | Internal |
+| `audit_state/` (outside `data/`) | External signed anchor and HMAC key state | Protected |
+| `.env` / `mcp.json` / `plugins.json` (next to `.env`) | Config and keys (0600) | Agent cannot read or write |
+| `mcp_logs/` / `plugin_logs/` | Extension process logs | Agent-unreadable |
+
+`harness.db` is the primary message store; `sessions/*.jsonl` remains as an export/compat snapshot. **Audit events use `audit/events.jsonl` as the primary record** (append + fsync + HMAC), with SQLite `audit_events` filled in from the JSONL on startup. Ordinary runtime errors go to `logs/errors.jsonl`, expected degradations to `logs/harness.log`, and swallowed exceptions to `logs/swallowed.jsonl` (at most 3 raw entries per location per minute, the rest aggregated); security/permission events go to the audit chain only.
+
+**Audit event types**: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/cmd/python`, `keyword.blocked`, `source.blocked`, `skill.create/import/trust/delete/reinstall_seed`, `web.fetch/blocked`, `file.upload/save_as/compare_url`, `cloud.*`, `config.local_update/cloud_update`, `log.export`, `warning`, `chat.error`, `context.memory_write`, `history.search/read/blocked`, `memory.*`, `task.start/finish/fail/cancel/decision/delivered`, `alarm.set/fire/cancel`, `mcp.*`, `dsh_*`, `hook.*`, `poison.*`, `media.generate`, `approval.auto`, `audit.hmac_backfill`, `audit.accept_issue`, etc. Sensitive content (`query` / `content` / `spec` / `answer` / API keys) records only `len` + SHA256; full conversations live only in the local `sessions/*.jsonl`.
+
+**Audit chain and "mark as OK"**: each `events.jsonl` record carries `seq/ts/ts_local/session_id/event/data/prev_hash/hash/hmac`, chaining to the previous hash with an HMAC. `verify_chain()` checks the JSONL, SQLite mirror and chain together and detects single-record edits, middle deletions, seq/prev gaps and dual-write mismatches; tail truncation and rollback are detected by the external anchor outside `data/` (the HMAC key lives in the macOS Keychain or a 0600 state file). All writes use `flush + fsync`; one logger per workspace keeps seq conflict-free; the chain is verified at startup and on "Security → Logs", and anomalies or write degradation raise UI warnings.
+
+- **Mark historical anomalies as OK**: only triggered by explicit GUI confirmation (not an agent tool); never rewrites or deletes old JSONL. It records the accepted baseline and reason in the signed anchor (including `seq/hash/count/offset/history_sha256/db_history_sha256/digest_v` and the confirmation), then skips the baseline and earlier history while strictly verifying new records; new anomalies still alert. The baseline is taken only from a validly signed prior anchor or a fully hash + HMAC verified chain, never from unverified tail lines; extra old mirror rows are backed up to `audit_state/accepted_evidence/` before cleanup; unparseable JSONL cannot be accepted; the confirmation token is one-time and bound to the preview.
+- **Legacy log compatibility**: existing old logs migrate automatically on first launch (old records remain readable as pure hash chains; new events carry HMAC and write anchors). If an old version (no HMAC, e.g. v1.0.5 sharing a data directory with BETA) appended unsigned records after the anchor, and the hash chain, SQLite mirror and anchor are all self-consistent, the **first** upgraded launch backfills signatures with the current key (HMAC does not affect hashes, so the chain is unchanged), advances the anchor, writes a one-time `legacy_backfill` flag into the signed anchor and logs `audit.hmac_backfill`; later unsigned records always alert and are never auto-signed. Missing signatures within the anchor's coverage (seq ≤ anchor.seq) or any chain/mirror mismatch still alerts.
+
+**Memory / sessions / audit never enter git**: `.gitignore` ignores the whole `data/` directory, without a leading slash, so it also applies when `LOCAL_HARNESS_HOME` points elsewhere inside the repo.
+
+## Architecture
+
+Built on LangChain components, single-process and fully local:
+
+- `create_agent` drives the agent loop; tools are defined with `@tool` and registered dynamically by permission switches.
+- `SkillsMiddleware` scans `skills/` before each model call and injects the catalog (name + description) into the system prompt; the agent calls `load_skill` only when a task matches (a new `skills/<name>/SKILL.md` takes effect automatically, even at runtime).
+- `SessionMemoryMiddleware` injects session memory and summary and slices already-summarized messages out of the current request via `upto`; `CurrentInstructionMiddleware` pins the latest user instruction at the end of the system prompt.
+- Local models use `minicpm_compat.ChatOpenAI` (compatible with MiniCPM XML tool calls), cloud models use `langchain_openai.ChatOpenAI`; `config_store` reads/writes `.env`, and GUI changes apply immediately.
+
+## Tool list
+
+| Registered when | Tools | Notes |
+|---|---|---|
+| Always (17) | `read_file` / `write_file` / `append_to_file` / `edit_file` / `mkdir` / `list_dir` / `search_files` / `delete_file` / `read_document` / `write_document` / `read_spreadsheet` / `load_skill` / `hash_file` / `compare_files` / `ask_cloud` / `calculate` / `backend_status` | `hash_file` / `compare_files` return size and digest only; `calculate` is a safe math expression; `backend_status` is read-only |
+| Backend control allowed | `backend_control` | Start/stop ComfyUI / TTS, free ComfyUI memory; confirmed per call; never controls the model the agent is using |
+| Execution allowed | `run_bash` (POSIX) / `run_cmd` (Windows) / `run_python` | GUI confirmation per call; sandbox configurable |
+| Skill creation allowed | `create_skill` | Create only; cannot overwrite or write `.trusted` |
+| Web fetch allowed | `web_fetch` / `compare_file_with_url` | Public http(s) only, see security notes |
+| MCP / DSH allowed | `mcp_<server>_<tool>` / `dsh_<plugin>_<tool>` | Only the tools you enabled; confirmed per call |
+| Background | `spawn_child` / `spawn_job` / `set_alarm` / `list_alarms` / `cancel_alarm` / `ask_user` | Background sub-agent, background command, one-shot alarm, choice card |
+| Memory | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | Cross-session long-term memory |
+| History | `search_history` / `read_history` | Read-only session lookup |
+| Hooks | `manage_hooks` | Create/edit/delete reminder hooks through the approval mode |
+
+Tool results are **not silently truncated**: `read_file`, `run_bash` / `run_cmd` / `run_python`, `spawn_job`, `list_dir`, `search_files`, `load_skill`, `load_memory` return full content. The only exception is legacy unreadable binary content, replaced with a formatted placeholder before reaching the model or summary (e.g. `[unreadable binary content omitted; format: PNG image (.png); file: [name](path)]`); the raw jsonl is unchanged.
+
+## Tests and CI
+
+Core regression tests use standard-library `unittest`, fully offline, with a temporary workspace and never reading a real `.env`:
+
+```bash
+.venv/bin/python test.py
+```
+
+Coverage includes forbidden paths, hashing/comparison, SQLite session and audit migration, search index, history tool truncation, context cut points, tool detail formatting, error routing, audit chain and "mark as OK", background tasks (persistence recovery / cancel races / cross-session routing / idempotency / exit cleanup / process tree teardown), concurrent sessions, long-term memory, history lookup, backend start/stop and model scanning, PID identity verification, Windows launcher and sandbox probes, single-instance lock, close behavior, swallowed-exception throttling, and a Tk windowing/expand-collapse smoke test.
+
+Push / PR to `main` or `beta` runs the same core tests on Ubuntu and Windows with Python 3.12 and 3.13 via GitHub Actions (`HARNESS_SKIP_GUI=1` skips the Tk smoke; full GUI smoke is manual on macOS Actions; the Windows launcher integration test is opt-in with `HARNESS_WIN_LAUNCHER_E2E=1`).
+
+## Bundled skills (14)
+
+The first 6 target common small-model problems in reasoning, tool calling and long chats; the remaining 8 are specialized methodologies. Installed to `./data/skills/` on first launch.
 
 | Skill | Problem it addresses |
 |---|---|
-| `efficient-reasoning` | Thinking eats the entire budget leaving an empty answer, overthinking, repeatedly weighing Chinese vs English |
-| `tool-discipline` | Spinning in long conversations, many turns without tool calls, repeated pleasantries |
-| `answer-verification` | Calculation errors, forcing an answer on false premises, falling into logic traps |
-| `task-decomposition` | Handling large tasks in one shot, missing sub-requirements |
-| `strict-format` | Format drift in long conversations, verbosity, forgetting JSON/tag templates |
-| `context-hygiene` | Degradation in long conversations, forgetting early rules, repeated history |
-| `background-tasks` | Several independent long-running subtasks, being blocked on tool output, or needing a decision mid-task |
-| `safe-execution` | Self-check before calling `run_bash` / `run_cmd` / `run_python` (every call needs the user's confirmation, so a sloppy command wastes their trust) |
-| `skill-authoring` | Writing or improving a skill for this harness (minimal SKILL.md structure, frontmatter, how it gets triggered) |
-| `structured-documents` | Creating docx/pptx/xlsx/pdf with `write_document` (the JSON spec schema is exact and easy to get wrong) |
-| `web-research` | Choosing between `ask_cloud` and `web_fetch` when live web information is needed (only when web fetch is enabled) |
-| `memory-hygiene` | Before writing/updating/deleting long-term memory: what belongs in main vs project/topic, what must never be stored, search before saving, fix instead of piling up contradictions, and that a queued change is not remembered yet |
-| `voice-anchor` | Style drift when continuing a novel/script with a distinctive voice (short colloquial lines and signature memes turned into long literary prose) |
-| `worldline-continuation` | Treating later events as already happened, or hindsight-style foreshadowing, when continuing from a chronicle with a fixed story date |
+| `efficient-reasoning` | Thinking exhausts the budget and leaves empty output, overthinks, oscillates between languages |
+| `tool-discipline` | Long-chat spinning, not calling tools for turns, repeated pleasantries |
+| `answer-verification` | Wrong arithmetic, forcing answers on false premises, logic traps |
+| `task-decomposition` | Treating a large task in one shot, missing sub-requirements |
+| `strict-format` | Format drift in long chats, over-talking, forgetting JSON/tag templates |
+| `context-hygiene` | Long-chat degradation, forgotten early rules, repeated history |
+| `background-tasks` | When to split independent long tasks, tool-output blocking and mid-task decisions into background work |
+| `safe-execution` | Self-check before `run_bash` / `run_cmd` / `run_python` |
+| `skill-authoring` | Writing/editing skills for this harness (minimal structure, frontmatter, triggers) |
+| `structured-documents` | Generating docx/pptx/xlsx/pdf with `write_document` |
+| `web-research` | Choosing between `ask_cloud` and `web_fetch` when online information is needed (with web_fetch on) |
+| `memory-hygiene` | Long-term memory: what goes in main/project/topic, what never to store, search before saving |
+| `voice-anchor` | Preventing style drift when continuing novels/scripts |
+| `worldline-continuation` | Preventing future events from being treated as established when writing along a chronology |
 
-- **Activation**: the list is injected into the system prompt every time; the agent calls `load_skill` only when symptoms match (progressive disclosure)
-- **Trust tiers**: bundled skill directories carry a `.trusted` marker → loaded as `[TRUSTED_GUIDANCE_*]` (methodology, may be followed); third-party skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions within). The agent has read-only access to `skills/` and **cannot forge a marker to elevate itself**
-
-**Reinstall/update** (command line; no GUI button):
+- **Triggering**: the catalog is injected into the system prompt each time; the agent calls `load_skill` only when symptoms match (progressive disclosure).
+- **Trust levels**: bundled skill directories carry `.trusted` → loaded as `[TRUSTED_GUIDANCE_*]` (methodology to follow); third-party skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions inside). The agent has read-only access to `skills/` and cannot forge the marker to escalate.
+- **Reinstall / update** (CLI):
 
 ```bash
-$PY $PKG/install_skills.py              # no path = default ./data/
-$PY $PKG/install_skills.py <workspace>  # or specify another workspace
+.venv/bin/python install_skills.py              # default: ./data/
+.venv/bin/python install_skills.py <workspace>  # or another workspace
 ```
 
-- This reinstalls all 14 skills from `seed_skills/` and rewrites `.trusted`; **same-named skills are overwritten** (rename your customised copy first instead of keeping one of these names), and other community skills under `skills/` are left alone.
+This reinstalls all 14 skills from `seed_skills/` and rewrites `.trusted`; same-name skills are overwritten; other community skills are untouched.
+- **Adding your own skill**: GUI "Import skill…", or place `skills/<name>/SKILL.md` (with name/description frontmatter). Imports do not inherit `.trusted`; trust escalation requires manual GUI confirmation.
 
-**Add your own skill**: in the GUI click "Import skill…" and pick a directory/file, or drop a folder at `skills/<name>/SKILL.md` (with name/description frontmatter) to be discovered automatically. Do not add `.trusted` to community skills; imports never inherit `.trusted`, and elevation requires explicit human confirmation in the GUI.
+---
+
+<div align="center">
+
+<sub>
+Open source under <a href="LICENSE">GNU AGPL-3.0</a> · <a href="https://lhdesk.com">Website</a> · <a href="https://github.com/H8rjgcwy74-lgtm/LocalHarness/releases">Download</a> · <a href="README.md">中文</a><br />
+Runs locally, data stays on your machine · sessions and logs verifiable
+</sub>
+
+</div>

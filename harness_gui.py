@@ -7597,7 +7597,7 @@ class HarnessGUI:
     def _file_chip_image(self, name: str, kind: str = "file"):
         """自绘整张附件胶囊 PNG：圆角浅灰底 + 蓝色方形图标 + 文件名。
         返回 PhotoImage（缓存）。用 image_create 内联进 Text，像字符一样
-        占位、不换行、前后文字紧贴（用户要的 '文字URL文字' 效果）。"""
+        占位、不换行，使前后文字与胶囊紧贴。"""
         key = f"chip_{kind}_{name}"
         cache = getattr(self, "_chip_img_cache", None)
         if cache is None:
