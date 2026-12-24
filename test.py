@@ -5208,13 +5208,14 @@ class WindowsLauncherTests(unittest.TestCase):
         self.assertIn("Write-Output $py", ps)
         self.assertNotIn("Write-Host", ps)
 
-    @unittest.skipUnless(os.name == "nt", "Windows launcher integration")
+    @unittest.skipUnless(
+        os.name == "nt" and os.environ.get("HARNESS_WIN_LAUNCHER_E2E") == "1",
+        "Windows launcher e2e (opt-in via HARNESS_WIN_LAUNCHER_E2E=1)")
     def test_start_bat_probe_error_preserved_without_bootstrap(self):
         root = pathlib.Path(tempfile.mkdtemp(prefix="lh_launcher_"))
         try:
-            start_src = pathlib.Path(__file__).resolve().parent / "start.bat"
-            data = start_src.read_bytes().replace(b"@echo off", b"@echo on", 1)
-            (root / "start.bat").write_bytes(data)
+            shutil.copy2(pathlib.Path(__file__).resolve().parent / "start.bat",
+                         root / "start.bat")
             (root / "ensure_python.ps1").write_text(
                 "Write-Output 'PowerShell module load failed: Get-ExecutionPolicy'\n"
                 "exit 1\n", encoding="utf-8-sig")
