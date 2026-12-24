@@ -28,8 +28,9 @@ import unittest
 import zipfile
 from unittest import mock
 
-from langchain_core.messages import (HumanMessage, AIMessage, ToolMessage, SystemMessage,
-                               messages_from_dict)
+from langchain_core.messages import (HumanMessage, AIMessage, AIMessageChunk, ToolMessage,
+                               SystemMessage, messages_from_dict)
+from langchain_core.outputs import ChatGenerationChunk
 
 import error_log
 import harness_core as hc
@@ -10631,6 +10632,90 @@ class HookTests(Base):
         # 普通 workspace 文件在全文件访问下仍可写
         r = fa["write_file"].invoke({"path": "workspace/ok.txt", "content": "ok"})
         self.assertTrue(r["ok"], r)
+
+
+class MiniCpmCompatTests(Base):
+    def setUp(self):
+        super().setUp()
+        import minicpm_compat as mc
+        self.mc = mc
+        mc._WARN_LAST.clear()
+
+    @staticmethod
+    def _mk(text):
+        return ChatGenerationChunk(message=AIMessageChunk(content=text))
+
+    def test_case_insensitive_parse_and_patch(self):
+        content = ('before <Function name="listdir"><Param name="path">.</Param>'
+                   '</Function> after')
+        calls = self.mc.parse_minicpm_tool_calls(content)
+        self.assertEqual([c["name"] for c in calls], ["list_dir"])
+        self.assertEqual(calls[0]["args"], {"path": "."})
+        msg = AIMessageChunk(content=content)
+        self.mc._patch_message(msg)
+        self.assertEqual([c["name"] for c in msg.tool_calls], ["list_dir"])
+        self.assertNotIn("<Function", msg.content)
+        self.assertIn("before", msg.content)
+        self.assertIn("after", msg.content)
+        self.assertEqual(msg.response_metadata.get("finish_reason"), "tool_calls")
+
+    def test_stream_preserves_trailing_text_and_case_variant(self):
+        parts = ["hello ", "<Fun",
+                 'ction name="ReadFile"><Param name="path">a.txt</Param></Function>',
+                 " tail text"]
+        inst = self.mc.ChatOpenAI(model="test", api_key="x",
+                                  base_url="http://127.0.0.1:1/v1")
+        with mock.patch.object(
+                self.mc._BaseChatOpenAI, "_stream",
+                side_effect=lambda *a, **k: iter([self._mk(t) for t in parts])):
+            out = list(inst._stream([]))
+        content = "".join(
+            getattr(getattr(c, "message", None), "content", "") or "" for c in out)
+        self.assertIn("hello", content)
+        self.assertIn("tail text", content)
+        self.assertNotIn("<Fun", content)
+        tool_chunks = [tc for c in out
+                       for tc in (getattr(c.message, "tool_call_chunks", None) or [])]
+        self.assertEqual([tc["name"] for tc in tool_chunks], ["read_file"])
+        self.assertEqual(json.loads(tool_chunks[0]["args"]), {"path": "a.txt"})
+
+    def test_async_stream_buffers_split_xml(self):
+        import asyncio
+        parts = ["pre ",
+                 '<FUNCTION name="runbash"><PARAM name="command">echo hi</PARAM></FUNCTION>',
+                 " post"]
+        inst = self.mc.ChatOpenAI(model="test", api_key="x",
+                                  base_url="http://127.0.0.1:1/v1")
+
+        async def fake_astream(_self, *a, **k):
+            for t in parts:
+                yield self._mk(t)
+
+        with mock.patch.object(self.mc._BaseChatOpenAI, "_astream", new=fake_astream):
+            async def collect():
+                return [c async for c in inst._astream([])]
+            out = asyncio.run(collect())
+        content = "".join(
+            getattr(getattr(c, "message", None), "content", "") or "" for c in out)
+        self.assertIn("pre", content)
+        self.assertIn("post", content)
+        self.assertNotIn("<FUNCTION", content)
+        tool_chunks = [tc for c in out
+                       for tc in (getattr(c.message, "tool_call_chunks", None) or [])]
+        self.assertEqual([tc["name"] for tc in tool_chunks], ["run_bash"])
+        self.assertEqual(json.loads(tool_chunks[0]["args"]), {"command": "echo hi"})
+
+    def test_parse_failure_is_observable_and_keeps_text(self):
+        msg = AIMessageChunk(content='<function name="x">oops')
+        self.mc._patch_message(msg)
+        self.assertEqual(msg.content, '<function name="x">oops')
+        err = self.ws / "logs" / "errors.jsonl"
+        self.assertTrue(err.exists())
+        rec = json.loads(err.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(rec["component"], "minicpm_compat")
+        self.assertEqual(rec["operation"], "xml_parse_failed")
+
+
 
 
 if __name__ == "__main__":
