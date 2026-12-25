@@ -8015,24 +8015,326 @@ class AgentMediaToolTests(Base):
         self.assertIn("model=Wan2.1-T2V-1.3B", seen[-1][1])
         self.assertNotIn("model=openai-video-model", seen[-1][1])
 
-    def test_media_tool_permission_hot_update_and_sleep_skip(self):
+    def test_media_tool_permission_hot_update_and_sleep(self):
         ag = self._agent(allow_media=False)
         ag.set_permissions(False, False, allow_media=True)
         self.assertIn("generate_media", {getattr(t, "name", "") for t in ag._tools})
         ag.set_permissions(False, False, allow_media=False)
         self.assertNotIn("generate_media", {getattr(t, "name", "") for t in ag._tools})
-        # agent 媒体提交即使 MEDIA_SLEEP_LLM=1 也不卸载本地模型
+        # 提交时不卸载（ReAct 还要再请求模型）；回合真正等待时才按开关休眠并异步唤醒
         ag2 = self._agent(allow_media=True)
-        calls = {"sleep": 0}
+        ag2._turn_active = 1
+        calls = {"sleep": 0, "wake": 0, "free": 0}
+        gate = threading.Event()
+
+        def blocking_media(**kwargs):
+            gate.wait(5)
+            return self._fake_media(**kwargs)
+
         def fake_sleep(*a, **k):
             calls["sleep"] += 1
+            return {"ok": True, "cmd": ["fake-unload"], "output": ""}
+
+        def fake_wake(*a, **k):
+            calls["wake"] += 1
+            return {"ok": True, "cmd": [], "output": ""}
+
+        def fake_free(*a, **k):
+            calls["free"] += 1
             return {"ok": True}
-        with mock.patch("backends.sleep_llm", side_effect=fake_sleep), \
-             mock.patch("media_gen.generate", side_effect=self._fake_media):
+
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+             mock.patch("backends.sleep_llm", side_effect=fake_sleep), \
+             mock.patch("backends.wake_llm", side_effect=fake_wake), \
+             mock.patch("backends.free_comfy", side_effect=fake_free), \
+             mock.patch("media_gen.generate", side_effect=blocking_media):
             rec = ag2._submit_agent_media("a cat", kind="image")
             self.assertFalse(rec.get("slept"))
+            self.assertFalse(ag2.is_llm_sleeping())
+            self.assertTrue(ag2._maybe_sleep_for_agent_media(ag2._current_session_id()))
+            self.assertEqual(calls["sleep"], 1)
+            self.assertTrue(ag2.is_llm_sleeping())
+            gate.set()
             self.assertTrue(ag2.runner.wait_for_inbox_for(ag2._current_session_id(), 5))
-        self.assertEqual(calls["sleep"], 0)
+            self.assertTrue(ag2._wait_media_wake(5))
+            self.assertFalse(ag2.is_llm_sleeping())
+            self.assertGreaterEqual(calls["wake"], 1)
+            self.assertGreaterEqual(calls["free"], 1)
+        # 有另一个并发回合时跳过休眠
+        ag3 = self._agent(allow_media=True)
+        ag3._turn_active = 2
+        sleep2 = []
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+             mock.patch("backends.sleep_llm", side_effect=lambda *a, **k: sleep2.append(1)), \
+             mock.patch("media_gen.generate", side_effect=self._fake_media):
+            ag3._submit_agent_media("a cat", kind="image")
+            self.assertFalse(ag3._maybe_sleep_for_agent_media(ag3._current_session_id()))
+            self.assertTrue(ag3.runner.wait_for_inbox_for(ag3._current_session_id(), 5))
+        self.assertEqual(sleep2, [])
+
+    def test_agent_media_early_wake_frees_comfy_after_last_task(self):
+        ag = self._agent(allow_media=True)
+        ag._turn_active = 1
+        sid = ag._current_session_id()
+        gates: dict[str, threading.Event] = {}
+        calls = {"sleep": 0, "wake": 0, "free": 0}
+
+        def gate_media(**kwargs):
+            event = gates.setdefault(str(kwargs.get("prompt")), threading.Event())
+            event.wait(5)
+            return self._fake_media(**kwargs)
+
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+             mock.patch("backends.sleep_llm",
+                        side_effect=lambda *a, **k: calls.__setitem__("sleep", calls["sleep"] + 1) or {"ok": True}), \
+             mock.patch("backends.wake_llm",
+                        side_effect=lambda *a, **k: calls.__setitem__("wake", calls["wake"] + 1) or {"ok": True}), \
+             mock.patch("backends.free_comfy",
+                        side_effect=lambda *a, **k: calls.__setitem__("free", calls["free"] + 1) or {"ok": True}), \
+             mock.patch("media_gen.generate", side_effect=gate_media):
+            r1 = ag._submit_agent_media("one", kind="image")
+            r2 = ag._submit_agent_media("two", kind="image")
+            self.assertTrue(ag._maybe_sleep_for_agent_media(sid))
+            self.assertEqual(ag._media_sleep_depth, 2)
+            gates["one"].set()
+            self.assertTrue(ag.runner.wait_for_inbox_for(sid, 5))
+            ag._drain_inbox_into_history(lambda s: None, sid=sid)
+            self.assertTrue(ag.is_llm_sleeping())
+            # A 先回来：提前结束休眠恢复推理；B 仍在生成，此时不能 free ComfyUI
+            ag._end_media_sleep_early("agent_media_resume")
+            self.assertGreaterEqual(calls["wake"], 1)
+            self.assertEqual(calls["free"], 0)
+            self.assertTrue(ag._free_comfy_pending)
+            gates["two"].set()
+            deadline = time.time() + 5
+            while time.time() < deadline and (ag._free_comfy_pending or calls["free"] < 1):
+                time.sleep(0.02)
+            self.assertFalse(ag._free_comfy_pending)
+            self.assertGreaterEqual(calls["free"], 1)
+            self.assertEqual(ag._active_agent_media, {})
+            for rid in (r1["id"], r2["id"]):
+                self.assertEqual((ag.runner.detail(rid) or {}).get("status"), "succeeded")
+
+    def test_agent_media_fast_finish_and_session_delete_clear_active_map(self):
+        # 1) 提交返回前任务已经终结：登记后必须立即清掉残项
+        ag = self._agent(allow_media=True)
+        orig_submit = ag.runner.submit
+
+        def fast_submit(*args, **kwargs):
+            rec = orig_submit(*args, **kwargs)
+            rid = rec["id"]
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                det = ag.runner.detail(rid) or {}
+                if det.get("status") in ("succeeded", "failed", "cancelled"):
+                    break
+                time.sleep(0.01)
+            return rec
+
+        with mock.patch.object(hc.config_store, "read_values",
+                               return_value={"MEDIA_SLEEP_LLM": "0"}), \
+             mock.patch("media_gen.generate", side_effect=self._fake_media), \
+             mock.patch.object(ag.runner, "submit", side_effect=fast_submit):
+            r = ag._submit_agent_media("fast", kind="image")
+        self.assertEqual((ag.runner.detail(r["id"]) or {}).get("status"), "succeeded")
+        self.assertEqual(ag._active_agent_media, {})
+        self.assertEqual(ag._sleep_runs, set())
+
+        # 2) 删除会话时 purge 不会再触发 _finish_agent_media：主动清活跃登记与休眠计数
+        ag2 = self._agent(allow_media=True)
+        sid = ag2._current_session_id()
+        ag2._turn_active = 1
+        started = threading.Event()
+        gate = threading.Event()
+        calls = {"sleep": 0, "wake": 0, "free": 0}
+
+        def blocking_media(**kwargs):
+            started.set()
+            gate.wait(5)
+            return self._fake_media(**kwargs)
+
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        try:
+            with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+                 mock.patch("backends.sleep_llm",
+                            side_effect=lambda *a, **k: calls.__setitem__("sleep", calls["sleep"] + 1) or {"ok": True}), \
+                 mock.patch("backends.wake_llm",
+                            side_effect=lambda *a, **k: calls.__setitem__("wake", calls["wake"] + 1) or {"ok": True}), \
+                 mock.patch("backends.free_comfy",
+                            side_effect=lambda *a, **k: calls.__setitem__("free", calls["free"] + 1) or {"ok": True}), \
+                 mock.patch("media_gen.generate", side_effect=blocking_media):
+                rec = ag2._submit_agent_media("slow", kind="image")
+                self.assertTrue(started.wait(2))
+                self.assertTrue(ag2._maybe_sleep_for_agent_media(sid))
+                self.assertIn(rec["id"], ag2._active_agent_media)
+                self.assertTrue(ag2.is_llm_sleeping())
+                ag2._turn_active = 0
+                self.assertTrue(ag2.delete_session(sid))
+                self.assertEqual(ag2._active_agent_media, {})
+                self.assertFalse(ag2.is_llm_sleeping())
+                self.assertEqual(ag2._sleep_runs, set())
+                deadline = time.time() + 3
+                while time.time() < deadline and calls["wake"] < 1:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(calls["wake"], 1)
+        finally:
+            gate.set()
+            ag2.runner.shutdown_now(0.5)
+
+    def test_agent_media_sleep_aborts_if_turn_becomes_concurrent(self):
+        ag = self._agent(allow_media=True)
+        sid = ag._current_session_id()
+        ag._turn_active = 1
+        started = threading.Event()
+        gate = threading.Event()
+        calls = {"sleep": 0, "wake": 0}
+
+        def blocking_media(**kwargs):
+            started.set()
+            gate.wait(5)
+            return self._fake_media(**kwargs)
+
+        def sleep_then_concurrent(*a, **k):
+            calls["sleep"] += 1
+            ag._turn_active = 2       # 模拟卸载期间另一个会话加入
+            return {"ok": True}
+
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        try:
+            with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+                 mock.patch("backends.sleep_llm", side_effect=sleep_then_concurrent), \
+                 mock.patch("backends.wake_llm",
+                            side_effect=lambda *a, **k: calls.__setitem__("wake", calls["wake"] + 1) or {"ok": True}), \
+                 mock.patch("backends.free_comfy", return_value={"ok": True}), \
+                 mock.patch("media_gen.generate", side_effect=blocking_media):
+                rec = ag._submit_agent_media("cat", kind="image")
+                self.assertTrue(started.wait(2))
+                self.assertFalse(ag._maybe_sleep_for_agent_media(sid))
+                self.assertFalse(ag.is_llm_sleeping())
+                self.assertEqual(ag._sleep_runs, set())
+                self.assertEqual(ag._media_sleep_depth, 0)
+                self.assertIn(rec["id"], ag._active_agent_media)
+                deadline = time.time() + 3
+                while time.time() < deadline and calls["wake"] < 1:
+                    time.sleep(0.02)
+                self.assertEqual(calls["wake"], 1)
+                gate.set()
+                deadline = time.time() + 3
+                while time.time() < deadline and ag._active_agent_media:
+                    time.sleep(0.02)
+                self.assertEqual(ag._active_agent_media, {})
+                self.assertEqual(ag._sleep_runs, set())
+        finally:
+            gate.set()
+            ag._turn_active = 0
+            ag.runner.shutdown_now(0.5)
+
+    def test_agent_media_run_rounds_sleeps_after_graph_and_wake_async(self):
+        ag = self._agent(allow_media=True)
+        sid = ag._current_session_id()
+        ag._turn_active = 1
+        calls: list[str] = []
+        media_started = threading.Event()
+        gate_media = threading.Event()
+        wake_started = threading.Event()
+        gate_wake = threading.Event()
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        holder = {}
+
+        def fake_media(**kwargs):
+            media_started.set()
+            gate_media.wait(5)
+            calls.append("media_done")
+            return self._fake_media(**kwargs)
+
+        def fake_sleep(*a, **k):
+            calls.append("sleep")
+            return {"ok": True}
+
+        def fake_free(*a, **k):
+            calls.append("free")
+            return {"ok": True}
+
+        def fake_wake(*a, **k):
+            calls.append("wake_start")
+            wake_started.set()
+            gate_wake.wait(5)
+            calls.append("wake_done")
+            return {"ok": True}
+
+        def fake_invoke(sid_arg, before, **kwargs):
+            calls.append("llm")
+            if calls.count("llm") == 1:
+                holder["rec"] = ag._submit_agent_media("cat", kind="image")
+                self.assertTrue(media_started.wait(2))
+                self.assertFalse(ag.is_llm_sleeping())
+                return "waiting", before
+            return "done", before
+
+        errors: list[BaseException] = []
+
+        def run_rounds():
+            try:
+                holder["answer"] = ag._run_rounds(sid, len(ag.history), {},
+                                                  lambda s: None, max_wait=10)
+            except BaseException as e:
+                errors.append(e)
+
+        try:
+            with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+                 mock.patch("backends.sleep_llm", side_effect=fake_sleep), \
+                 mock.patch("backends.wake_llm", side_effect=fake_wake), \
+                 mock.patch("backends.free_comfy", side_effect=fake_free), \
+                 mock.patch("media_gen.generate", side_effect=fake_media), \
+                 mock.patch.object(ag, "_invoke_and_append", side_effect=fake_invoke):
+                t = threading.Thread(target=run_rounds, daemon=True)
+                t.start()
+                deadline = time.time() + 3
+                while time.time() < deadline and "sleep" not in calls:
+                    time.sleep(0.02)
+                self.assertIn("sleep", calls)
+                self.assertEqual(calls[0], "llm")
+                self.assertNotIn("media_done", calls)
+                self.assertTrue(ag.is_llm_sleeping())
+                gate_media.set()
+                self.assertTrue(wake_started.wait(3))
+                self.assertTrue(ag._media_wake_in_progress())
+                # 唤醒阻塞时 TaskRunner 全局锁必须仍然可用
+                t0 = time.monotonic()
+                det = ag.runner.detail(holder["rec"]["id"]) or {}
+                elapsed = time.monotonic() - t0
+                self.assertEqual(det.get("status"), "succeeded")
+                self.assertLess(elapsed, 0.5)
+                self.assertTrue(ag.resume_from_inbox() == "")  # 唤醒期间不恢复推理
+                gate_wake.set()
+                t.join(5)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(holder.get("answer"), "done")
+            self.assertEqual(calls[0], "llm")
+            i_sleep = calls.index("sleep")
+            i_media = calls.index("media_done")
+            i_wake_start = calls.index("wake_start")
+            i_wake_done = calls.index("wake_done")
+            second_llm = [i for i, x in enumerate(calls) if x == "llm"][1]
+            self.assertLess(i_sleep, i_media)
+            self.assertLess(i_media, i_wake_start)
+            self.assertLess(i_wake_start, i_wake_done)
+            self.assertLess(i_wake_done, second_llm)
+            self.assertFalse(ag.is_llm_sleeping())
+            self.assertEqual(ag._active_agent_media, {})
+        finally:
+            gate_media.set()
+            gate_wake.set()
+            ag._turn_active = 0
+            ag.runner.shutdown_now(0.5)
 
     def test_task_runner_recovers_only_agent_media(self):
         from task_runner import TaskRunner
@@ -8223,8 +8525,9 @@ class MediaSleepTests(Base):
         self.assertEqual(ag._media_sleep_depth, 0)
         self.assertEqual(ag._sleep_runs, set())
         self.assertFalse(backends.state_path(self.ws).exists())
-        self.assertEqual(calls["free"], 0)            # 不打断 ComfyUI
-        # 媒体任务随后结束，不应再次唤醒
+        self.assertEqual(calls["free"], 0)            # 对话打断时不打断正在生成的 ComfyUI
+        self.assertTrue(ag._free_comfy_pending)
+        # 媒体任务随后结束：不再重复唤醒，但补做一次 ComfyUI 释放
         gate_for("x").set()
         deadline = time.time() + 2
         while time.time() < deadline:
@@ -8232,9 +8535,137 @@ class MediaSleepTests(Base):
             if st in ("succeeded", "failed", "cancelled"):
                 break
             time.sleep(0.02)
-        time.sleep(0.2)
+        deadline = time.time() + 2
+        while time.time() < deadline and ag._free_comfy_pending:
+            time.sleep(0.02)
         self.assertEqual(calls["wake"], 1)
-        self.assertEqual(calls["free"], 0)
+        self.assertEqual(calls["free"], 1)
+        self.assertFalse(ag._free_comfy_pending)
+        ag.runner.shutdown_now(0.5)
+
+    def test_user_media_sleep_detects_concurrent_chat_after_unload(self):
+        import backends
+        ag, calls, events = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+
+        def sleep_then_chat(ws, vals, reason="media", run_id=""):
+            calls["sleep"] += 1
+            ag._turn_active = 1       # 模拟 sleep_llm 期间用户发起对话
+            return {"ok": True, "cmd": ["fake-unload"], "output": ""}
+
+        backends.sleep_llm = sleep_then_chat
+        try:
+            rec = ag.submit_media("x", sleep=True)
+            self.assertFalse(rec["slept"])
+            self.assertEqual(rec["sleep_skipped"], "concurrent_request")
+            self.assertFalse(ag.is_llm_sleeping())
+            self.assertEqual(ag._sleep_runs, set())
+            self.assertEqual(ag._media_sleep_depth, 0)
+            deadline = time.time() + 3
+            while time.time() < deadline and calls["wake"] < 1:
+                time.sleep(0.02)
+            self.assertEqual(calls["wake"], 1)
+            self.assertTrue(events["wake"].wait(2))
+            st = (ag.runner.detail(rec["id"]) or {}).get("status")
+            self.assertIn(st, ("pending", "running"))
+            gate_for("x").set()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                st = (ag.runner.detail(rec["id"]) or {}).get("status")
+                if st in ("succeeded", "failed", "cancelled"):
+                    break
+                time.sleep(0.02)
+            self.assertIn(st, ("succeeded", "failed", "cancelled"))
+            self.assertEqual(calls["sleep"], 1)
+            self.assertEqual(calls["wake"], 1)   # 已补唤醒，不再重复唤醒
+        finally:
+            ag._turn_active = 0
+            gate_for("x").set()
+            ag.runner.shutdown_now(0.5)
+
+    def test_early_wake_tracks_in_progress_and_multi_task_free(self):
+        import backends
+        ag, calls, _ = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        # 两个用户媒体任务共享一次休眠；用户对话早退后，最后一个结束才释放 ComfyUI
+        r1 = ag.submit_media("a", sleep=True)
+        r2 = ag.submit_media("b", sleep=True)
+        self.assertTrue(r1["slept"])
+        self.assertTrue(r2["slept"])
+        self.assertEqual(ag._media_sleep_depth, 2)
+
+        wake_entered = threading.Event()
+        wake_gate = threading.Event()
+        orig_wake = backends.wake_llm
+
+        def blocking_wake(ws, vals):
+            wake_entered.set()
+            wake_gate.wait(5)
+            return orig_wake(ws, vals)
+
+        backends.wake_llm = blocking_wake
+        # 放一条 inbox，验证唤醒进行中 resume_from_inbox 不会抢跑
+        sid = ag.sessions.active_id()
+        with ag.runner._lock:
+            ag.runner._inbox.append(("fake_run", "result", True, "agent", sid))
+        try:
+            t = threading.Thread(
+                target=lambda: ag._end_media_sleep_early("user_chat"),
+                daemon=True)
+            t.start()
+            self.assertTrue(wake_entered.wait(2))
+            self.assertTrue(ag._media_wake_in_progress())
+            self.assertFalse(ag._wait_media_wake(0.05))
+            self.assertEqual(ag.resume_from_inbox(), "")
+            self.assertTrue(ag.runner.has_inbox_for(sid))
+            self.assertFalse(ag.is_llm_sleeping())
+            self.assertTrue(ag._free_comfy_pending)
+            wake_gate.set()
+            t.join(3)
+            self.assertFalse(t.is_alive())
+            self.assertFalse(ag._media_wake_in_progress())
+            self.assertEqual(calls["wake"], 1)
+            self.assertEqual(calls["free"], 0)
+            gate_for("a").set()
+            deadline = time.time() + 3
+            while time.time() < deadline and calls["free"] < 1:
+                time.sleep(0.02)
+            # a 先结束、b 仍在跑：还不能释放 ComfyUI
+            self.assertEqual(calls["free"], 0)
+            st1 = (ag.runner.detail(r1["id"]) or {}).get("status")
+            self.assertEqual(st1, "failed")
+            gate_for("b").set()
+            deadline = time.time() + 3
+            while time.time() < deadline and calls["free"] < 1:
+                time.sleep(0.02)
+            self.assertEqual(calls["free"], 1)
+            self.assertFalse(ag._free_comfy_pending)
+            self.assertEqual(calls["wake"], 1)
+        finally:
+            wake_gate.set()
+            gate_for("a").set()
+            gate_for("b").set()
+            with ag.runner._lock:
+                ag.runner._inbox.clear()
+            ag.runner.shutdown_now(0.5)
+
+    def test_end_media_sleep_early_does_not_leak_pending_free(self):
+        ag, calls, _ = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        r = ag.submit_media("u", sleep=True)
+        self.assertTrue(ag.is_llm_sleeping())
+        # 用户媒体休眠期间误走 agent 恢复路径：待释放只跟当前任务绑定，任务结束即清掉
+        self.assertTrue(ag._end_media_sleep_early("agent_media_resume"))
+        self.assertTrue(ag._free_comfy_pending)
+        gate_for("u").set()
+        deadline = time.time() + 3
+        while time.time() < deadline and ag._free_comfy_pending:
+            time.sleep(0.02)
+        self.assertFalse(ag._free_comfy_pending)
+        self.assertEqual(calls["free"], 1)
+        self.assertEqual(ag._free_comfy_runs, set())
+        st = (ag.runner.detail(r["id"]) or {}).get("status")
+        self.assertEqual(st, "failed")
         ag.runner.shutdown_now(0.5)
 
 

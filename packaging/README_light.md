@@ -263,7 +263,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 **产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。用户提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
 
-**Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v`；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务不卸载本地语言模型（`MEDIA_SLEEP_LLM` 只作用于用户主动提交且空闲的媒体任务）。
+**Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v`；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务同样遵守 `MEDIA_SLEEP_LLM`：仅当当前回合独自等待结果、没有其它并发回合 / 后台任务 / 待处理 inbox 结果时才休眠；媒体完成后先唤醒本地模型再恢复推理。
 
 ## 语音朗读
 

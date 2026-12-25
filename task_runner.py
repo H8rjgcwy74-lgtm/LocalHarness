@@ -696,6 +696,12 @@ class TaskRunner:
             self._inbox = keep
             return out
 
+    def active_runs(self) -> list[dict]:
+        """当前 pending / running 的任务快照（供媒体休眠等判定并发）。"""
+        with self._lock:
+            return [dict(r) for r in self._runs.values()
+                    if r.get("status") in ("pending", "running")]
+
     def running_count(self, session_id: str | None = None) -> int:
         """尚未把结果投递到 inbox 的任务数（供编排循环判断是否可以收口）。
         传 session_id 只统计该会话的任务；不传返回全局总数（兼容旧调用）。"""
