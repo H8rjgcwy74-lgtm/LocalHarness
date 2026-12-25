@@ -14,6 +14,7 @@
 from __future__ import annotations
 import error_log
 from proc_tree import kill_process_tree
+from win_text import decode_output
 
 import json
 import os
@@ -241,13 +242,13 @@ def _pid_identity(pid: int, start: list[str]) -> str:
         try:
             r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
-                timeout=5, text=True, errors="replace", capture_output=True)
+                timeout=5, capture_output=True)
         except Exception as e:
             error_log.swallow("backends.pid_identity.tasklist", e)
             return "unknown"
         if getattr(r, "returncode", 1) != 0:
             return "unknown"
-        out = (r.stdout or "").strip()
+        out = decode_output(getattr(r, "stdout", b"")).strip()
         if not out or out.upper().startswith("INFO:"):
             return "mismatch"
         first = out.split(",")[0].strip().strip('"')
@@ -259,13 +260,13 @@ def _pid_identity(pid: int, start: list[str]) -> str:
     try:
         r = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="], timeout=3,
-            text=True, errors="replace", capture_output=True)
+            capture_output=True)
     except Exception as e:
         error_log.swallow("backends.pid_identity.ps", e)
         return "unknown"
     if getattr(r, "returncode", 1) != 0:
         return "unknown"
-    out = (r.stdout or "").strip()
+    out = decode_output(getattr(r, "stdout", b"")).strip()
     if not out:
         return "mismatch"
     first = out.split()[0] if out.split() else ""
@@ -389,8 +390,7 @@ def say_voices() -> list[dict]:
         return SAY_VOICES
     rows: list[dict] = []
     try:
-        out = subprocess.check_output(["say", "-v", "?"], timeout=8,
-                                      text=True, errors="replace")
+        out = decode_output(subprocess.check_output(["say", "-v", "?"], timeout=8))
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 2:
@@ -912,8 +912,8 @@ def sleep_llm(ws: Path, vals: dict, *, reason: str = "media",
     if not cmd:
         return {"ok": False, "error": "no_unload_command"}
     try:
-        proc = subprocess.run(cmd, timeout=45, capture_output=True, text=True)
-        out = (proc.stdout or "") + (proc.stderr or "")
+        proc = subprocess.run(cmd, timeout=45, capture_output=True)
+        out = decode_output(proc.stdout) + decode_output(proc.stderr)
         ok = proc.returncode == 0
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
@@ -937,9 +937,9 @@ def wake_llm(ws: Path, vals: dict) -> dict:
     rc = 0
     if cmd:
         try:
-            proc = subprocess.run(cmd, timeout=90, capture_output=True, text=True)
+            proc = subprocess.run(cmd, timeout=90, capture_output=True)
             rc = int(proc.returncode or 0)
-            out = ((proc.stdout or "") + (proc.stderr or ""))[-400:]
+            out = (decode_output(proc.stdout) + decode_output(proc.stderr))[-400:]
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     b = get("llm", vals)

@@ -808,16 +808,17 @@ def windows_launch_plan(argv: list[str], ws: Path,
 
 
 def _icacls(args: list[str]) -> tuple[bool, str]:
+    from win_text import decode_output
     exe = shutil.which("icacls") or os.path.join(
         os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
     try:
-        r = subprocess.run([exe] + args, capture_output=True, text=True,
-                           errors="replace", timeout=300)
+        r = subprocess.run([exe] + args, capture_output=True,
+                           timeout=300)
     except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:160]}"
     if r.returncode == 0:
         return True, ""
-    msg = ((r.stderr or "") + " " + (r.stdout or "")).strip()
+    msg = (decode_output(r.stderr) + " " + decode_output(r.stdout)).strip()
     msg = msg.replace("\r", " ").replace("\n", " ")
     return False, (msg[:300] or f"icacls rc={r.returncode}")
 

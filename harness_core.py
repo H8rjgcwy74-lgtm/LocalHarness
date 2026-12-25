@@ -65,6 +65,8 @@ import i18n
 import hooks as hooks_mod
 import sandbox
 from proc_tree import kill_process_tree
+from win_text import (decode_output as _decode_process_output,
+                      decode_windows_output as _decode_windows_output)
 import vision_bridge
 import file_bridge
 
@@ -1484,10 +1486,10 @@ def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
         proc = subprocess.Popen(
             cmd, shell=False, cwd=cwd, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, errors="replace",
+            text=False,
             start_new_session=(os.name != "nt"))
         try:
-            out, err = proc.communicate(timeout=timeout)
+            out_b, err_b = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             kill_process_tree(proc)
             try:
@@ -1495,7 +1497,9 @@ def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
             except Exception as e:
                 error_log.swallow("harness_core.run_exec_capture", e)
             return None, "", "", f"timed out ({timeout}s)"
-        return proc.returncode, out or "", err or "", None
+        out = _decode_process_output(out_b)
+        err = _decode_process_output(err_b)
+        return proc.returncode, out, err, None
     finally:
         if cleanup is not None:
             cleanup()
@@ -6381,19 +6385,22 @@ class Agent:
                     proc = subprocess.Popen(
                         cmd_argv, shell=False, cwd=run_cwd, env=env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, errors="replace",
+                        text=False,
                         start_new_session=(not IS_WINDOWS))
                     self.runner.register_proc(run_id, proc)
+                    raw_out = raw_err = b""
                     try:
-                        out, err = proc.communicate(timeout=tmo)
+                        raw_out, raw_err = proc.communicate(timeout=tmo)
                     except subprocess.TimeoutExpired:
                         reason = "timeout"
                         self._kill_proc_group(proc)
                         try:
-                            out, err = proc.communicate(timeout=3)
+                            raw_out, raw_err = proc.communicate(timeout=3)
                         except Exception as e:
                             error_log.swallow("harness_core.Agent._run_exec", e)
-                            out, err = "", ""
+                            raw_out, raw_err = b"", b""
+                    out = _decode_process_output(raw_out)
+                    err = _decode_process_output(raw_err)
                 finally:
                     if _cleanup is not None:
                         _cleanup()

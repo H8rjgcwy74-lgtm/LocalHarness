@@ -156,8 +156,9 @@ def _git(root: Path, *args: str, timeout: float = 4.0) -> str:
         return ""
     try:
         r = subprocess.run(["git", "-C", str(root), *args],
-                           capture_output=True, text=True, timeout=timeout)
-        return r.stdout.strip() if r.returncode == 0 else ""
+                           capture_output=True, timeout=timeout)
+        from win_text import decode_output
+        return decode_output(r.stdout).strip() if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError) as e:
         _swallow("git", e)
         return ""

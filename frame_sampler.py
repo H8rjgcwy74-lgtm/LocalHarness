@@ -38,12 +38,13 @@ def available() -> bool:
 
 def _duration(path: Path, ffmpeg: str) -> float | None:
     """用 ffmpeg -i 的 stderr 解析时长（秒），失败返回 None。"""
+    from win_text import decode_output
     try:
         p = subprocess.run(
             [ffmpeg, "-hide_banner", "-i", str(path)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            text=True, timeout=30)
-        m = _DURATION_RE.search(p.stderr or "")
+            timeout=30)
+        m = _DURATION_RE.search(decode_output(p.stderr) or "")
         if not m:
             return None
         h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
@@ -95,11 +96,12 @@ def sample(video: Path, ws: Path | None = None, max_frames: int = 8,
                "-frames:v", str(max_frames), "-q:v", "5",
                str(out_dir / "f_%03d.jpg")]
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, text=True, timeout=180)
+                           stderr=subprocess.PIPE, timeout=180)
         frames = sorted(out_dir.glob("f_*.jpg"))
         if not frames:
+            from win_text import decode_output
             log.warning("frame extraction failed for %s: %s",
-                        video.name, (r.stderr or "")[:200])
+                        video.name, decode_output(r.stderr)[:200])
             return []
         return frames[:max_frames]
     except Exception as e:

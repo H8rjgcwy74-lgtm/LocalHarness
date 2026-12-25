@@ -208,8 +208,9 @@ def _git_value(*args: str) -> str:
         return ""
     try:
         r = subprocess.run(["git", "-C", str(ROOT), *args],
-                           capture_output=True, text=True, timeout=5)
-        return r.stdout.strip() if r.returncode == 0 else ""
+                           capture_output=True, timeout=5)
+        from win_text import decode_output
+        return decode_output(r.stdout).strip() if r.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
 

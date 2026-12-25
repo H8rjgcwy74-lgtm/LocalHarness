@@ -688,6 +688,30 @@ class SandboxTests(Base):
             os.environ.pop("OPENAI_API_KEY", None)
 
 
+class ProcessOutputTests(unittest.TestCase):
+    """子进程输出解码：Windows UTF-8 模式与 cmd OEM 代码页。"""
+
+    def test_decode_windows_output_gbk_and_utf8(self):
+        import win_text
+        from win_text import decode_output, decode_windows_output
+        self.assertEqual(decode_windows_output("中文测试".encode("utf-8")),
+                         "中文测试")
+        self.assertEqual(decode_windows_output(b""), "")
+        with mock.patch.object(win_text, "windows_console_codepage",
+                               return_value=936):
+            self.assertEqual(decode_windows_output("中文测试".encode("gbk")),
+                             "中文测试")
+            self.assertEqual(
+                decode_output("中文测试".encode("gbk"), windows=True),
+                "中文测试")
+        self.assertEqual(decode_windows_output("中文测试".encode("gbk"),
+                                               codepage=936), "中文测试")
+        self.assertEqual(hc._decode_windows_output("中文测试".encode("utf-8")),
+                         "中文测试")
+        # 非 Windows 路径统一 UTF-8，坏字节不抛异常
+        self.assertIn("x", decode_output(b"x\xff", windows=False))
+
+
 class WindowsSandboxPlanTests(unittest.TestCase):
     """Windows 沙箱启动计划（纯逻辑，所有平台可验证）。"""
 

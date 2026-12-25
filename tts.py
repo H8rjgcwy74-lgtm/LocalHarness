@@ -11,6 +11,7 @@
 from __future__ import annotations
 import error_log
 from atomic_write import replace_with_retry
+from win_text import decode_output
 
 import hashlib
 import os
@@ -188,12 +189,11 @@ def _synth_speech(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     cmd += _split_extra_args(cfg.get("TTS_SPEECH_ARGS") or "")
 
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300,
-                           errors="replace")
+        r = subprocess.run(cmd, capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
         raise TTSError("朗读合成超时（300s）")
     if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 1000:
-        err = (r.stderr or "") + (r.stdout or "")
+        err = decode_output(r.stderr) + decode_output(r.stdout)
         lines = [ln.strip() for ln in err.splitlines()
                  if ln.strip() and "Downloading" not in ln and "[" not in ln[:6]]
         raise TTSError("合成失败：" + (" / ".join(lines[-3:])[:300] or f"rc={r.returncode}"))
