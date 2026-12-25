@@ -1150,7 +1150,9 @@ def _probe(provider: str, profile: str = "", workspace: str = "",
         raise ValueError(f"unknown provider: {provider}")
     if rc != 0:
         sys.stderr.write(f"probe command exited with code {rc}\n")
-        return 1
+        # 透传探针子进程的真实退出码，使调用方（sandbox._win_probe）能识别
+        # rc=5 / ERROR_ACCESS_DENIED 等具体失败原因。
+        return rc if rc > 0 else 1
     return 0
 
 

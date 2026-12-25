@@ -346,6 +346,14 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
             msg = (raw.decode("utf-8", "replace").strip().replace("\r", " ")
                    .replace("\n", " ")[:100])
             errors.append(f"{strat}: rc={r.returncode}" + (f" {msg}" if msg else ""))
+            low_msg = msg.lower()
+            if ("safe_delete_bulk_guard_error" in low_msg
+                    or "failed to acquire lock" in low_msg):
+                errors.append(
+                    "external security guard (e.g. injected host-sandbox DLL) "
+                    "conflicts with restricted-token write isolation: it cannot "
+                    "write its own lock file; exempt LocalHarness or disable the "
+                    "injected guard")
         try:
             diag = sandbox_win.current_token_restricted_info()
         except Exception as e:

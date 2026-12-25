@@ -1081,17 +1081,38 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         import sandbox_win
         ws = self.ws.resolve()
         (ws / "workspace").mkdir(exist_ok=True)
-        fake = mock.Mock(returncode=5, stdout=b"", stderr=b"")
         with mock.patch.object(sandbox_win, "ensure_profile",
                                return_value="S-1-15-2-9-9"), \
                 mock.patch.object(sandbox, "_apply_windows_acl"), \
-                mock.patch.object(sandbox.subprocess, "run", return_value=fake), \
+                mock.patch.object(sandbox_win.os.path, "isfile", return_value=True), \
+                mock.patch.object(sandbox_win, "_spawn_and_wait", return_value=5), \
+                mock.patch.object(sandbox.subprocess, "run",
+                                  side_effect=lambda argv, **kw: mock.Mock(
+                                      returncode=sandbox_win.main(argv[2:]),
+                                      stdout=b"", stderr=b"")), \
                 mock.patch.object(sandbox, "_windows_restricted_probe",
                                   return_value=(None, "restricted failed")):
             eff, prov, detail = sandbox._win_probe(ws)
         self.assertEqual((eff, prov), ("off", "none"))
         self.assertIn("AppContainer probe failed (rc=5)", detail)
         self.assertIn("host sandbox", detail)
+
+    def test_restricted_guard_conflict_adds_actionable_hint(self):
+        import sandbox
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir(exist_ok=True)
+        fake = mock.Mock(
+            returncode=1, stdout=b"",
+            stderr=(b"[safe-delete][SAFE_DELETE_BULK_GUARD_ERROR] failed to "
+                    b"acquire lock: [WinError 5] access denied"))
+        with mock.patch.object(sandbox, "_apply_windows_token_grants"), \
+                mock.patch.object(sandbox.subprocess, "run", return_value=fake), \
+                mock.patch.object(sandbox, "_windows_token_has_change_notify",
+                                  return_value=True):
+            strat, err = sandbox._windows_restricted_probe(ws)
+        self.assertIsNone(strat)
+        self.assertIn("external security guard", err)
+        self.assertIn("lock file", err)
 
     def test_probe_uses_sandbox_temp_dir(self):
         """探测与真实执行一致：TEMP/TMP 指向沙箱专用临时目录。"""
