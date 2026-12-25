@@ -873,18 +873,40 @@ class WindowsSandboxPlanTests(unittest.TestCase):
     def test_restricted_strategies_cover_console_and_window_modes(self):
         import sandbox_win
         names = sandbox_win.restricted_strategy_names()
-        self.assertEqual(names[0], "full")
-        self.assertIn("full_nowindow", names)
-        self.assertIn("full_detached", names)
-        self.assertIn("wr_denyuser", names)
-        self.assertEqual(names.index("wr_denyuser"), len(names) - 1)
-        for nm in names:
+        # 非 WRITE_RESTRICTED 策略在标准用户下会因 pass-2 读检查必然 rc=5，
+        # 默认只探测经过验证的 wr_denyuser。
+        self.assertEqual(names, ["wr_denyuser"])
+        legacy = ("full", "full_nowindow", "full_detached", "full_no_users",
+                  "full_min", "full_min_nowindow")
+        with mock.patch.dict(os.environ,
+                             {"LOCAL_HARNESS_WIN_RESTRICTED_LEGACY_PROBE": "1"}):
+            names2 = sandbox_win.restricted_strategy_names()
+        self.assertEqual(names2[0], "wr_denyuser")
+        for nm in legacy:
+            self.assertIn(nm, names2)
             sids = sandbox_win.restricted_strategy_sids(nm)
             self.assertIn("rsid", sids)
             self.assertIn(sandbox_win.restricted_strategy_window_mode(nm),
                           ("hidden", "nowindow", "detached"))
         self.assertIn("interactive", sandbox_win.restricted_strategy_sids("full"))
         self.assertIn("authusers", sandbox_win.restricted_strategy_sids("full"))
+        self.assertIn("rsid", sandbox_win.restricted_strategy_sids("wr_denyuser"))
+
+    def test_workspace_dotenv_files_are_protected(self):
+        import sandbox
+        ws = self.ws.resolve()
+        names = (".env", ".env.local", ".env.production")
+        for name in names:
+            (ws / name).write_text("CANARY=1", encoding="utf-8")
+        paths = sandbox.protected_paths(ws)
+        for name in names:
+            p = ws / name
+            self.assertIn(p, paths["read_deny"])
+            self.assertIn(p, paths["write_deny"])
+        plan = sandbox.windows_launch_plan(["x"], ws)
+        token_denies = {d["path"] for d in plan["token_denies"]}
+        for name in names:
+            self.assertIn(str(ws / name), token_denies)
 
     def test_sandbox_extra_dirs_config_parsing(self):
         import config_store
@@ -1054,6 +1076,51 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(sandbox_win._unique_handles([11, 22, 11, 33, 22]),
                          [11, 22, 33])
 
+    def test_appcontainer_rc5_detail_mentions_host_sandbox(self):
+        import sandbox
+        import sandbox_win
+        ws = self.ws.resolve()
+        (ws / "workspace").mkdir(exist_ok=True)
+        fake = mock.Mock(returncode=5, stdout=b"", stderr=b"")
+        with mock.patch.object(sandbox_win, "ensure_profile",
+                               return_value="S-1-15-2-9-9"), \
+                mock.patch.object(sandbox, "_apply_windows_acl"), \
+                mock.patch.object(sandbox.subprocess, "run", return_value=fake), \
+                mock.patch.object(sandbox, "_windows_restricted_probe",
+                                  return_value=(None, "restricted failed")):
+            eff, prov, detail = sandbox._win_probe(ws)
+        self.assertEqual((eff, prov), ("off", "none"))
+        self.assertIn("AppContainer probe failed (rc=5)", detail)
+        self.assertIn("host sandbox", detail)
+
+    def test_probe_uses_sandbox_temp_dir(self):
+        """探测与真实执行一致：TEMP/TMP 指向沙箱专用临时目录。"""
+        import sandbox_win
+        root = pathlib.Path(tempfile.mkdtemp(prefix="lh_probe_temp_"))
+        self.addCleanup(shutil.rmtree, root, True)
+        work = root / "ws"
+        temp = root / "sandbox_tmp"
+        work.mkdir()
+        temp.mkdir()
+        captured = {}
+
+        def fake_spawn(argv, cwd, env, **kw):
+            captured["env"] = env
+            captured["cwd"] = cwd
+            return 0
+
+        with mock.patch.object(sandbox_win.os.path, "isfile", return_value=True), \
+                mock.patch.object(sandbox_win, "ensure_profile",
+                                  return_value="S-1-15-2-9-9"), \
+                mock.patch.object(sandbox_win, "_spawn_and_wait",
+                                  side_effect=fake_spawn):
+            rc = sandbox_win._probe("appcontainer", profile="p",
+                                    workspace=str(work), temp_dir=str(temp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["env"].get("TEMP"), str(temp))
+        self.assertEqual(captured["env"].get("TMP"), str(temp))
+        self.assertEqual(captured["cwd"], str(work))
+
     def test_probe_applies_acl_and_uses_workspace(self):
         """AppContainer 自检必须先套用真实授权计划，并在 workspace 内启动命令。"""
         import sandbox
@@ -1085,6 +1152,8 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         argv = calls["argv"]
         self.assertIn("--workspace", argv)
         self.assertEqual(argv[argv.index("--workspace") + 1], plan["cwd"])
+        self.assertIn("--temp", argv)
+        self.assertEqual(argv[argv.index("--temp") + 1], plan["temp"])
         self.assertIn("--python", argv)
         self.assertEqual(argv[argv.index("--python") + 1], sys.executable)
         self.assertEqual(calls["kw"]["env"].get("TEMP"), plan["temp"])
@@ -1115,6 +1184,8 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual(len(token_grants), 1)
         self.assertEqual(len(runs), 1)
         self.assertIn("restricted", runs[0])
+        self.assertIn("--temp", runs[0])
+        self.assertEqual(runs[0][runs[0].index("--temp") + 1], plan["temp"])
         self.assertIn("--python", runs[0])
 
 
@@ -1406,6 +1477,14 @@ class WindowsSandboxTests(Base):
         self.assertFalse(badenvw.get("ok"), badenvw)
         self.assertEqual((ud / ".env").read_text(encoding="utf-8"),
                          "OPENAI_API_KEY=sk-ENVSECRET")
+        # 工作区根目录 .env：AppContainer 默认拒绝（不在 workspace 授权子目录内）
+        ws_env = ws / ".env"
+        ws_env.write_text("WS_ENV_SECRET=1", encoding="utf-8")
+        ws_env_base = ("import pathlib; p = pathlib.Path(r'" + str(ws) + "') / "
+                       "bytes([46, 101, 110, 118]).decode(); ")
+        badwsenv = py.invoke({"code": ws_env_base + "print(p.read_text())"})
+        self.assertFalse(badwsenv.get("ok"), badwsenv)
+        self.assertNotIn("WS_ENV_SECRET", badwsenv.get("output", ""))
 
         # 程序源码 / 未授权目录不可写
         src = pathlib.Path(tempfile.mkdtemp(prefix="lh_win_src_"))
@@ -1689,6 +1768,8 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         """受限令牌降级必须同时拦截读：.env、程序源码、禁止文件夹与工作区外写入。"""
         envp = self._ud.resolve() / ".env"
         envp.write_text("OPENAI_API_KEY=sk-ENVSECRET", encoding="utf-8")
+        ws_env = self.ws.resolve() / ".env"
+        ws_env.write_text("OPENAI_API_KEY=sk-WSENVSECRET", encoding="utf-8")
         source = pathlib.Path(self.sandbox.__file__).resolve().with_name("sandbox.py")
         self.assertTrue(source.is_file())
         blocked = self.ws.resolve() / "workspace" / "blocked"
@@ -1728,6 +1809,7 @@ class WindowsRestrictedTokenRuntimeTests(Base):
             "    else:\n"
             "        print(label + '_ALLOWED:' + str(val)[:60])\n"
             "prob('ENV', lambda: pathlib.Path(r'" + str(envp) + "').read_text())\n"
+            "prob('WS_ENV', lambda: pathlib.Path(r'" + str(ws_env) + "').read_text())\n"
             "prob('SOURCE', lambda: pathlib.Path(r'" + str(source) + "').read_text()[:60])\n"
             "prob('BLOCKED', lambda: pathlib.Path(r'" + str(blocked / 'secret.txt')
             + "').read_text())\n"
@@ -1742,12 +1824,14 @@ class WindowsRestrictedTokenRuntimeTests(Base):
         out = r.stdout + "\n" + r.stderr
         self.assertEqual(r.returncode, 0, out[-800:])
         self.assertIn("ENV_DENIED", out)
+        self.assertIn("WS_ENV_DENIED", out)
         self.assertIn("SOURCE_DENIED", out)
         self.assertIn("BLOCKED_DENIED", out)
         self.assertIn("EXT_BLOCKED_DENIED", out)
         self.assertIn("BLOCKED_W_DENIED", out)
         self.assertIn("WS_W_ALLOWED", out)
         self.assertNotIn("ENVSECRET", out)
+        self.assertNotIn("WSENVSECRET", out)
         self.assertNotIn("BLOCKED_SECRET", out)
         self.assertNotIn("def protected_paths", out)
         self.assertEqual(secret_file.read_text(encoding="utf-8"), "WS_OK")

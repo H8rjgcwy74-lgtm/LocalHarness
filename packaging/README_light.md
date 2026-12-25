@@ -421,12 +421,12 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 
 - **macOS**：系统 `sandbox-exec`（seatbelt）。
 - **Linux**：`bubblewrap`（需已安装 bwrap，或设置 `HARNESS_SANDBOX_BWRAP`）；会遮蔽 `/proc/<gui_pid>/environ`，启动前 shell 导出的敏感变量无法经 procfs 读回。
-- **Windows**：系统 **AppContainer**，只授予 workspace、专用临时目录 `%APPDATA%\Local Harness\sandbox_tmp` 与 Python 运行时必要权限；`.env`、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库和工作区外用户目录默认不可读写，workspace 内递归禁止文件夹由 ACL 拒绝。`cmd.exe` / `python` / 后台任务以 workspace 为当前目录正常工作。
+- **Windows**：系统 **AppContainer**，只授予 workspace、专用临时目录 `%APPDATA%\Local Harness\sandbox_tmp` 与 Python 运行时必要权限；`.env`（用户数据目录与工作区根目录的 `.env` / `.env.local` / `.env.production`）、`mcp.json`、`audit/`、`sessions/`、`logs/`、会话库和工作区外用户目录默认不可读写，workspace 内递归禁止文件夹由 ACL 拒绝。`cmd.exe` / `python` / 后台任务以 workspace 为当前目录正常工作。
 
 **模式与回退**：
 
 - `strict`（默认）：仅允许工作区、专用临时目录（`user_dir()/sandbox_tmp`；Linux 另挂私有 tmpfs `/tmp`）、Python 运行时、系统只读目录，以及「沙箱额外授权文件夹」`HARNESS_SANDBOX_EXTRA_DIRS`（JSON 列表，支持只读）。`narrow`：默认放行，只拒绝关键路径。strict 时权限页隐藏「禁止访问的文件夹」，改显示「沙箱额外授权文件夹」；narrow 下保存的禁止文件夹在 strict 下仍会阻塞对应子路径。strict 下子进程 cwd 为 workspace，临时目录指向 `sandbox_tmp`。
-- Windows 上 AppContainer 始终是允许列表模式，`narrow` 与 `strict` 等效。AppContainer 不可用时自动降级为**受限令牌**（`effective=restricted`）：先尝试 `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT` + 限制 SID；某些交互桌面无法初始化时改用 `WRITE_RESTRICTED` 回退（禁用 INTERACTIVE 会话 SID，并在受限子进程运行期间对 `.env` / 源码 / 禁止文件夹加当前用户临时 DENY(read) ACE，结束或超时后恢复；临时 ACE 生效期间同用户 GUI 也不能读这些路径）。两种策略都用限制 SID 放行授权目录，移除受保护路径上的通用/会话 SID 与合成 SID ACE 并保护 DACL；限制列表不含当前用户 / Administrators。工作区外显式授予通用/会话 SID 读权限的共享文件仍可读，不属完整默认拒绝。
+- Windows 上 AppContainer 始终是允许列表模式，`narrow` 与 `strict` 等效，是首选路径：内核级默认拒绝、无需临时改 DACL（不会连带挡住同用户 GUI），并保护工作区外文件。AppContainer 不可用（例如被外层宿主沙箱/EDR 拦截进程创建，探测 rc=5）时自动降级为**受限令牌**（`effective=restricted`），默认策略 `wr_denyuser` 使用 `DISABLE_MAX_PRIVILEGE | SANDBOX_INERT | WRITE_RESTRICTED` 并禁用 INTERACTIVE 会话 SID：限制 SID 只参与写检查，读隔离由运行期对受保护路径（含工作区根目录密钥文件）加当前用户临时 DENY(read) ACE 提供，结束或超时后恢复；临时 ACE 生效期间同用户 GUI 也不能读这些路径。不带 `WRITE_RESTRICTED` 的旧策略（`full*`）在标准用户权限下会因系统 DLL 缺少合成 SID 而启动失败，仅在 `LOCAL_HARNESS_WIN_RESTRICTED_LEGACY_PROBE=1` 时用于诊断。降级路径只提供受保护路径读隔离 + 全局写隔离，不是整个文件系统默认拒绝：工作区外显式授予通用/会话 SID 读权限的普通共享文件仍可读。两种策略都移除受保护路径上的通用/会话 SID 与合成 SID ACE 并保护 DACL；限制列表不含当前用户 / Administrators。
 - 完全不可用时按 `HARNESS_SANDBOX_FALLBACK` 处理：`confirm`（默认）退回逐条确认，`fail` 直接拒绝执行。安全 → 权限 显示实际生效模式；执行审计记录 `sandbox=narrow|strict|appcontainer|restricted|off`（具体实现由 `provider` 区分）。
 - **始终是路径级限制的边界**：macOS / Linux 由 seatbelt / bwrap 强制路径策略，但策略仍是路径级的，家目录其它未列禁区文件（如 `~/.ssh`、`~/.gitconfig`）子进程仍可读，也不覆盖允许路径下预建的硬链接；沙箱不保护 GUI 主进程，也不阻止合法命令联网。`HARNESS_EXEC_SANDBOX=off` 可完全关闭。
 - **额外授权文件夹**：Windows 可访问工作区外目录时，在「安全 → 权限 → 沙箱额外授权文件夹」添加 `HARNESS_SANDBOX_EXTRA_DIRS`（如 `[{"path": "D:\\work", "read_only": false}]`）；不能包含 `.env` / 审计 / 会话 / 日志 / 程序源码等受保护路径，禁止文件夹始终优先；请勿授权 `~/.ssh`、`~/.aws`、`~/.gitconfig` 等凭据目录。降级受限令牌时同样按允许列表授权；未授权路径仍被拒。

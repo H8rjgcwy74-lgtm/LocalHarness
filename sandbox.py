@@ -115,6 +115,9 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
 
     read_deny = [
         env, env.with_name(env.name + ".tmp"),
+        # 工作区根目录的常见密钥文件同样纳入只读保护，避免用户习惯性把 .env
+        # 放在工作区时在降级受限令牌路径下被读取（AppContainer 默认也不放行）。
+        ws / ".env", ws / ".env.local", ws / ".env.production",
         ud / "mcp.json", ud / "mcp.json.tmp", ud / "mcp_logs",
         ud / "plugins.json", ud / "plugins.json.tmp", ud / "plugin_logs",
         ws / "hooks.json", ws / "hooks.json.tmp", ws / "hooks.json.lock",
@@ -331,6 +334,8 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
         for strat in sandbox_win.restricted_strategy_names():
             probe_argv = [exe, str(script), "--probe", "restricted", "--sid", rsid,
                           "--strategy", strat, "--workspace", probe_cwd]
+            if plan.get("temp"):
+                probe_argv += ["--temp", str(plan["temp"])]
             if exe and os.path.isfile(exe):
                 probe_argv += ["--python", exe]
             r = subprocess.run(probe_argv, capture_output=True, timeout=25, env=env)
@@ -388,6 +393,8 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         probe_env.update(plan.get("extra_env") or {})
         probe_argv = [exe, str(script), "--probe", "appcontainer",
                       "--profile", profile, "--workspace", probe_cwd]
+        if plan.get("temp"):
+            probe_argv += ["--temp", str(plan["temp"])]
         if exe and os.path.isfile(exe):
             probe_argv += ["--python", exe]
         r = subprocess.run(probe_argv, capture_output=True, timeout=25, env=probe_env)
@@ -396,6 +403,11 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
         msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:220]
         app_err = f"AppContainer probe failed (rc={r.returncode}): {msg}"
+        if r.returncode == 5:
+            app_err += (" (rc=5/ERROR_ACCESS_DENIED is often caused by external "
+                        "security software or a host sandbox blocking AppContainer "
+                        "process creation; if such an environment is active, the "
+                        "restricted-token fallback may still work)")
     except Exception as e:
         app_err = f"AppContainer probe error: {type(e).__name__}: {str(e)[:160]}"
     strat, rerr = _windows_restricted_probe(ws_r, plan)

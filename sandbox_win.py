@@ -11,12 +11,13 @@
   * AppContainer：CreateAppContainerProfile + SECURITY_CAPABILITIES（含
     internetClient / privateNetworkClientServer 能力）启动低权限容器；文件授权
     由 sandbox.py 用 icacls 授予 workspace / 专用临时目录 / Python 运行时；
-  * 受限令牌：CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | SANDBOX_INERT)
-    并附带限制 SID 列表（登录 SID、BUILTIN\\Users、合成工作区 SID）。读和写都要
-    同时通过 pass-1（当前用户）与 pass-2（限制 SID）检查：该合成 SID 只被授予
-    workspace / 临时目录 / 额外目录 / Python 运行时，系统目录靠 BUILTIN\\Users
-    的只读/执行 ACE 放行；`.env`、审计目录、程序源码和用户禁止文件夹不授予任何
-    限制 SID（位于授权目录内时保护 DACL 并移除 Users/合成 SID ACE），读写都由内核拒绝；
+  * 受限令牌：默认降级策略 wr_denyuser 使用 CreateRestrictedToken(DISABLE_MAX_PRIVILEGE |
+    SANDBOX_INERT | WRITE_RESTRICTED) 并附带限制 SID 列表（登录 SID、Everyone、合成
+    工作区 SID）。WRITE_RESTRICTED 让限制 SID 只参与写检查，因此子进程能正常加载系统
+    DLL 启动；读隔离由 sandbox.py 在运行期对受保护路径临时加当前用户 DENY(read) ACE
+    提供（退出或超时恢复），授权目录（workspace / 临时目录 / 额外目录 / 运行时）仍由
+    合成 SID 放行写权限。不带 WRITE_RESTRICTED 的旧策略（full*）在标准用户权限下会因
+    pass-2 读检查要求系统 DLL 授予合成 SID 而必然失败，仅保留作诊断 opt-in；
   * Job Object：KILL_ON_JOB_CLOSE，做进程树可靠管理与强杀。
 
 本文件也可在非 Windows 上 import（仅纯函数部分，供单元测试）。
@@ -65,6 +66,18 @@ _STRATEGY_ALL_SIDS = (
 )
 _RESTRICTED_STRATEGIES = {
     # name: (restricting SID names, window mode)
+    # 经验证：非 WRITE_RESTRICTED 的受限令牌在标准用户权限下会因 pass-2 读检查
+    # 要求系统 DLL 授予合成 rsid（普通用户无法修改系统目录 ACL）而必然以 rc=5
+    # 失败。WRITE_RESTRICTED 让限制 SID 只参与写检查；读隔离由启动器在运行期对
+    # 受保护路径临时加当前用户 DENY(read) ACE 提供（退出/超时恢复，状态文件兜底）。
+    "wr_denyuser": (("logon", "everyone", "rsid"), "hidden"),
+}
+_WRITE_RESTRICTED_STRATEGIES = {"wr_denyuser"}
+_DISABLE_USER_STRATEGIES = {"wr_denyuser"}
+
+# 仅用于诊断/兼容旧配置：无 WRITE_RESTRICTED 的策略在当前 Windows 会话不可达。
+# 默认探测不再尝试，可通过 LOCAL_HARNESS_WIN_RESTRICTED_LEGACY_PROBE=1 显式开启。
+_LEGACY_RESTRICTED_STRATEGIES = {
     "full": (_STRATEGY_ALL_SIDS, "hidden"),
     "full_nowindow": (_STRATEGY_ALL_SIDS, "nowindow"),
     "full_detached": (_STRATEGY_ALL_SIDS, "detached"),
@@ -72,27 +85,31 @@ _RESTRICTED_STRATEGIES = {
                       "hidden"),
     "full_min": (("logon", "everyone", "rsid"), "hidden"),
     "full_min_nowindow": (("logon", "everyone", "rsid"), "nowindow"),
-    # 真实交互桌面上纯限制令牌无法初始化（rc=5）时的回退：WRITE_RESTRICTED 只让
-    # 限制 SID 参与写检查；同时把当前用户/Administrators 设为 deny-only，读访问
-    # 只能靠用户组/会话 SID（或被授予 logon SID 的 workspace/temp/runtime），
-    # 受保护路径已剥离这些 SID，因此 .env/源码/禁止目录/用户私有文件仍不可读。
-    "wr_denyuser": (("logon", "everyone", "rsid"), "hidden"),
 }
-_WRITE_RESTRICTED_STRATEGIES = {"wr_denyuser"}
-_DISABLE_USER_STRATEGIES = {"wr_denyuser"}
+
+
+def _restricted_strategy_spec(name: str) -> tuple[tuple[str, ...], str]:
+    if name in _RESTRICTED_STRATEGIES:
+        return _RESTRICTED_STRATEGIES[name]
+    if name in _LEGACY_RESTRICTED_STRATEGIES:
+        return _LEGACY_RESTRICTED_STRATEGIES[name]
+    return _RESTRICTED_STRATEGIES["wr_denyuser"]
 
 
 def restricted_strategy_names() -> list[str]:
     """按优先级返回受限令牌启动策略（探测时依次尝试）。"""
-    return list(_RESTRICTED_STRATEGIES)
+    names = list(_RESTRICTED_STRATEGIES)
+    if os.environ.get("LOCAL_HARNESS_WIN_RESTRICTED_LEGACY_PROBE") == "1":
+        names += list(_LEGACY_RESTRICTED_STRATEGIES)
+    return names
 
 
 def restricted_strategy_window_mode(name: str) -> str:
-    return _RESTRICTED_STRATEGIES.get(name, _RESTRICTED_STRATEGIES["full"])[1]
+    return _restricted_strategy_spec(name)[1]
 
 
 def restricted_strategy_sids(name: str) -> tuple[str, ...]:
-    return _RESTRICTED_STRATEGIES.get(name, _RESTRICTED_STRATEGIES["full"])[0]
+    return _restricted_strategy_spec(name)[0]
 STD_INPUT_HANDLE = -10
 STD_OUTPUT_HANDLE = -11
 STD_ERROR_HANDLE = -12
@@ -530,19 +547,18 @@ def _token_logon_sid(htok, libs, holders: list) -> int:
 
 
 def _make_restricted_token(sid_str: str, strategy: str = "full") -> int:
-    """当前进程令牌的受限版本：删除特权 + 读写双向限制 SID 列表。
+    """当前进程令牌的受限版本：删除特权 + 限制 SID 列表。
 
-    不使用 WRITE_RESTRICTED（它只让限制 SID 参与写检查，无法隔离读）。为兼容
-    真实交互桌面/控制台启动，限制列表默认包含：
-      * 登录 SID、Everyone、BUILTIN\\Users：窗口站/桌面/系统目录/早期 DLL 初始化；
-      * INTERACTIVE、Authenticated Users、LOCAL、CONSOLE LOGON：交互式会话和
-        conhost/控制台启动所需（覆盖不同 Windows 版本的桌面/控制台 ACL）；
-      * 合成工作区 SID：只由 sandbox.py 授予 workspace / 专用临时目录 / 额外
-        授权目录 / Python 运行时；`.env`、审计目录、程序源码、用户禁止文件夹不授予，
-        且 sandbox.py 会从这些受保护 DACL 中移除上述全部 SID，读写都被 pass-2 拒绝。
-    不包含当前用户 / Administrators；也不叠加 LUA_TOKEN。Capability SID
+    默认降级策略 wr_denyuser 使用 WRITE_RESTRICTED：限制 SID 只参与写检查，
+    子进程可正常加载系统目录中只授予 Users/Everyone 的 DLL，并通过合成工作区 SID
+    获得 workspace / 专用临时目录 / 额外授权目录 / Python 运行时的写权限；读隔离
+    由 sandbox.py 在运行期对受保护路径临时加当前用户 DENY(read) ACE 提供。
+    同时禁用 INTERACTIVE 会话 SID 并保留登录 SID/Everyone/合成 SID 以兼容窗口站与
+    控制台启动；不包含当前用户 / Administrators；不叠加 LUA_TOKEN。Capability SID
     （S-1-15-2-*）不能作为限制 SID（CreateRestrictedToken 返回 WinError 87）。
-    strategy 允许按探测结果切换限制集合或窗口模式（见 _RESTRICTED_STRATEGIES）。
+    legacy 策略（full*，默认不探测，仅 LOCAL_HARNESS_WIN_RESTRICTED_LEGACY_PROBE=1）
+    不带 WRITE_RESTRICTED，读写都走 pass-2；标准用户下系统 DLL 缺少合成 SID 时
+    会以 rc=5 启动失败，保留供诊断与旧配置。
     """
     if not sid_str:
         raise ValueError("missing restricted SID")
@@ -1094,7 +1110,7 @@ def _opt(args: list[str], name: str, default: str = "") -> str:
 
 def _probe(provider: str, profile: str = "", workspace: str = "",
            restricted_sid: str = "", strategy: str = "",
-           python_exe: str = "") -> int:
+           python_exe: str = "", temp_dir: str = "") -> int:
     sysroot = os.environ.get("SystemRoot", r"C:\Windows")
     sysdir = os.path.join(sysroot, "System32")
     cmd = os.path.join(sysdir, "cmd.exe")
@@ -1103,6 +1119,10 @@ def _probe(provider: str, profile: str = "", workspace: str = "",
     work = workspace if workspace and os.path.isdir(workspace) else sysdir
     cwd = work
     env = dict(os.environ)
+    if temp_dir and os.path.isdir(temp_dir):
+        # 与真实执行路径（merge_launch_env 的 TEMP/TMP）保持一致，避免把「原始
+        # %TEMP% 未授权」误判成沙箱启动失败。
+        env["TEMP"] = env["TMP"] = temp_dir
     if python_exe:
         if not os.path.isfile(python_exe):
             raise OSError(f"probe python not found: {python_exe}")
@@ -1122,7 +1142,7 @@ def _probe(provider: str, profile: str = "", workspace: str = "",
     elif provider == "restricted":
         if not restricted_sid:
             raise ValueError("--sid is required for the restricted probe")
-        strat = strategy or "full"
+        strat = strategy or restricted_strategy_names()[0]
         token = _make_restricted_token(restricted_sid, strat)
         rc = _spawn_and_wait(argv, cwd, env, token=token,
                              window_mode=restricted_strategy_window_mode(strat))
@@ -1146,7 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
                           _opt(args, "--workspace", ""),
                           _opt(args, "--sid", ""),
                           _opt(args, "--strategy", ""),
-                          _opt(args, "--python", ""))
+                          _opt(args, "--python", ""),
+                          _opt(args, "--temp", ""))
         if args[0] == "--config" and len(args) >= 2:
             path = args[1]
             with open(path, "r", encoding="utf-8") as f:
@@ -1168,7 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
                 sid = str(cfg.get("restricted_sid") or "")
                 if not sid:
                     raise ValueError("missing restricted_sid")
-                strat = str(cfg.get("restricted_strategy") or "full")
+                strat = str(cfg.get("restricted_strategy")
+                            or restricted_strategy_names()[0])
                 token = _make_restricted_token(sid, strat)
                 deny_paths = None
                 if strat in _WRITE_RESTRICTED_STRATEGIES:
