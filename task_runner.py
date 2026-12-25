@@ -221,13 +221,17 @@ class TaskRunner:
         }
         if kind in ("exec", "media") and payload:
             rec["payload"] = dict(payload)
+        agent_media = (kind == "media"
+                       and str((payload or {}).get("origin") or "user").strip().lower()
+                       == "agent")
         with self._lock:
             if self._shutdown:
                 return {"error": "runner is shutting down"}
             self._runs[run_id] = rec
             self._cancel[run_id] = threading.Event()
-            # media 是纯后台生成：不参与「同回合等待」的计数，用户可继续聊天
-            if kind != "media":
+            # 用户主动的媒体是纯后台生成：不参与「同回合等待」的计数；
+            # agent 发起的媒体属于后台任务，结果要进 inbox 并唤醒/等待。
+            if kind != "media" or agent_media:
                 self._outstanding += 1
                 sid_key = str(session_id or "")
                 self._outstanding_by_sid[sid_key] = \
@@ -509,8 +513,13 @@ class TaskRunner:
                 error_log.swallow("task_runner._finish", e)
             if not ok and not cancelled:
                 rec["error"] = text[:300]
-            # media 结果不进 inbox（由 GUI 回调直接上屏/写会话），直接视为已投递
-            rec["delivered"] = (kind == "media" or
+            payload = rec.get("payload") or {}
+            user_media = (kind == "media"
+                          and str(payload.get("origin") or "user").strip().lower()
+                          != "agent")
+            # 用户主动媒体不进 inbox（由 GUI 回调直接上屏/写会话），直接视为已投递；
+            # agent 媒体仍按后台任务投递到 inbox。
+            rec["delivered"] = (user_media or
                                 (kind == "alarm" and cancelled))
             self._persist(run_id)
             sid = rec.get("session_id", "")
@@ -545,7 +554,7 @@ class TaskRunner:
                 # 只有「到点触发」才进 inbox 唤醒；被取消的闹钟只收尾不唤醒
                 if not handled and not cancelled and ok:
                     self._inbox.append((run_id, text, True, "alarm", sid))
-            elif kind != "media":
+            elif not user_media:
                 if not handled:
                     self._inbox.append(
                         (run_id, text, ok and not cancelled, kind, sid))
@@ -706,9 +715,13 @@ class TaskRunner:
         with self._lock:
             changed = False
             for rec in self._index["runs"]:
-                if rec.get("kind") == "media":
-                    continue
-                if rec.get("status") not in ("succeeded", "failed"):
+                kind_rec = str(rec.get("kind") or "agent")
+                if kind_rec == "media":
+                    payload_rec = rec.get("payload") or {}
+                    if str(payload_rec.get("origin") or "user").strip().lower() != "agent":
+                        continue
+                allowed = ("succeeded", "failed", "cancelled") if kind_rec == "media" else ("succeeded", "failed")
+                if rec.get("status") not in allowed:
                     continue
                 if rec.get("delivered"):
                     continue

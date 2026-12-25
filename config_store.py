@@ -48,6 +48,7 @@ DEFAULTS = {
     "HARNESS_ALLOW_WEB_FETCH": "0",   # 1 = 注册 web_fetch（公网 http(s)，禁内网/元数据/重定向，每条需 GUI 确认）
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
     "HARNESS_ALLOW_DSH_PLUGINS": "0", # 1 = 启用 DSH/Cordis 插件兼容层（实验性；按 plugins.json 加载，需 Node.js）
+    "HARNESS_ALLOW_MEDIA": "0",       # 1 = 注册 generate_media（后台提交图片/视频生成，每条仍需 GUI 确认）
     # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（默认开启；云端观察员仍默认禁止）
     "HARNESS_POISON_GUARD": "1",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
     "HARNESS_POISON_REVIEWER": "auto",    # auto | off | local | dedicated | cloud

@@ -5150,6 +5150,15 @@ class HarnessGUI:
             _row(row)
             ttk.Checkbutton(row, style="Settings.TCheckbutton", text=label,
                             variable=_var(key), onvalue="1", offvalue="0").pack(side="left")
+        media_row = tk.Frame(card, bg=CARD)
+        _row(media_row)
+        ttk.Checkbutton(media_row, style="Settings.TCheckbutton",
+                        text=t("perm.allow_media"),
+                        variable=_var("HARNESS_ALLOW_MEDIA"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        _hint(tk.Label(card, text=t("perm.allow_media_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
         # 只读命令自动放行（默认关）
         auto_row = tk.Frame(card, bg=CARD)
         _row(auto_row)
@@ -6151,7 +6160,7 @@ class HarnessGUI:
                 detail = str(req.get("detail") or "")
                 label = t(f"confirm.kind.{kind}") if kind in (
                     "bash", "cmd", "python", "memory", "mcp", "dsh_plugin",
-                    "poison", "hook") else kind
+                    "poison", "hook", "media") else kind
                 high = _is_high_risk(kind, detail)
                 if kind == "hook":
                     preview = str(detail)
@@ -9066,6 +9075,7 @@ class HarnessGUI:
         security_keys = {
             "HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_SKILL_WRITE",
             "HARNESS_ALLOW_WEB_FETCH", "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
+            "HARNESS_ALLOW_MEDIA",
             "HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE", "HARNESS_EXT_ENV_ALLOW",
             "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
             "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS", "HARNESS_SANDBOX_EXTRA_DIRS",
@@ -9104,6 +9114,7 @@ class HarnessGUI:
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
+                allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             # 上下文窗口 / 自动折叠 / 历史回查开关热更新
             self.agent.apply_context_settings(new)
@@ -9139,6 +9150,7 @@ class HarnessGUI:
                for k in config_store.DEFAULTS}
         for k in ("HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC",
                   "HARNESS_ALLOW_SKILL_WRITE", "HARNESS_ALLOW_WEB_FETCH",
+                  "HARNESS_ALLOW_MEDIA",
                   "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
                   "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS",
                   "HARNESS_SANDBOX_EXTRA_DIRS"):
@@ -9157,6 +9169,7 @@ class HarnessGUI:
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
+                allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             try:
                 self.agent.refresh_poison_sources()
@@ -9203,6 +9216,7 @@ class HarnessGUI:
                 allow_mcp=config_store.enabled(new, "HARNESS_ALLOW_MCP"),
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
+                allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             try:
                 self.agent.refresh_poison_sources()
@@ -10742,6 +10756,7 @@ def main(splash=None):
     allow_mcp = config_store.enabled(vals, "HARNESS_ALLOW_MCP")
     allow_dsh_plugins = config_store.enabled(vals, "HARNESS_ALLOW_DSH_PLUGINS")
     allow_backend = config_store.enabled(vals, "HARNESS_ALLOW_BACKEND")
+    allow_media = config_store.enabled(vals, "HARNESS_ALLOW_MEDIA")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
@@ -10768,6 +10783,7 @@ def main(splash=None):
                   allow_mcp=allow_mcp,
                   allow_dsh_plugins=allow_dsh_plugins,
                   allow_backend=allow_backend,
+                  allow_media=allow_media,
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))

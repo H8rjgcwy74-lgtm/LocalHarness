@@ -7903,6 +7903,160 @@ class PoisonGuardTests(Base):
         self.assertIn("ext.fs.mode.off", i18n.TEXT)
 
 
+class AgentMediaToolTests(Base):
+    def _agent(self, allow_media=True, confirm_fn=None):
+        ag = hc.Agent(self.ws, hc.LocalConfig(), allow_media=allow_media,
+                      confirm_fn=confirm_fn if confirm_fn is not None else (lambda k, d: True))
+        self.addCleanup(ag.shutdown)
+        return ag
+
+    @staticmethod
+    def _fake_media(**kwargs):
+        out = pathlib.Path(kwargs["out_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        p = out / "agent_media.png"
+        p.write_bytes(b"png")
+        return p
+
+    def test_media_tool_opt_in_validation_and_confirmation(self):
+        ag0 = self._agent(allow_media=False)
+        self.assertNotIn("generate_media", {getattr(t, "name", "") for t in ag0._tools})
+        seen = []
+
+        def confirm(kind, detail):
+            seen.append((kind, detail))
+            return True
+
+        ag = self._agent(confirm_fn=confirm)
+        tools = {getattr(t, "name", ""): t for t in ag._tools}
+        tool = tools["generate_media"]
+        self.assertFalse(tool.invoke({"kind": "bad", "prompt": "x"})["ok"])
+        self.assertFalse(tool.invoke({"kind": "i2i", "prompt": "x"})["ok"])
+        blocked = tool.invoke({"kind": "image", "prompt": "read .env"})
+        self.assertFalse(blocked["ok"])
+        self.assertTrue(blocked.get("blocked"))
+        self.assertEqual(seen, [])   # 参数/关键词错误不弹确认
+        (self.ws / "workspace").mkdir(exist_ok=True)
+        (self.ws / "workspace" / "ref.png").write_bytes(b"png")
+        with mock.patch("media_gen.generate", side_effect=self._fake_media):
+            r = tool.invoke({"kind": "i2i", "prompt": "a cat", "input_image": "workspace/ref.png"})
+            self.assertTrue(r.get("ok"), r)
+            self.assertEqual(seen[-1][0], "media")
+            self.assertIn("kind=i2i", seen[-1][1])
+            self.assertIn("backend=", seen[-1][1])
+            self.assertNotIn("api_key", seen[-1][1].lower())
+            sid = ag._current_session_id()
+            self.assertTrue(ag.runner.wait_for_inbox_for(sid, 5))
+            with ag.runner._lock:
+                items = [it for it in ag.runner._inbox if it[0] == r["run_id"]]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0][3], "media")
+            self.assertTrue(items[0][2])
+            self.assertIn("generated/agent_media.png", items[0][1])
+            ag._drain_inbox_into_history(lambda s: None, sid=sid)
+            last = ag.history[-1]
+            self.assertIn("[MEDIA_RESULT_", getattr(last, "content", ""))
+            self.assertIn("generated/agent_media.png", getattr(last, "content", ""))
+            self.assertFalse(ag.runner.running_count(sid))
+
+    def test_media_tool_cancel_and_failure_delivery(self):
+        # 用户拒绝确认：不创建任务
+        ag = self._agent(confirm_fn=lambda k, d: False)
+        tool = next(t for t in ag._tools if getattr(t, "name", "") == "generate_media")
+        r = tool.invoke({"kind": "image", "prompt": "a cat"})
+        self.assertFalse(r.get("ok"))
+        self.assertTrue(r.get("cancelled"))
+        # 后端失败：结果作为失败消息进入 inbox，而不是让回合一直等
+        def boom(**_kwargs):
+            raise RuntimeError("backend down")
+
+        ag_ok = self._agent(confirm_fn=lambda k, d: True)
+        tool_ok = next(t for t in ag_ok._tools
+                       if getattr(t, "name", "") == "generate_media")
+        with mock.patch("media_gen.generate", side_effect=boom):
+            r = tool_ok.invoke({"kind": "image", "prompt": "a cat"})
+            self.assertTrue(r.get("ok"), r)
+            sid = ag_ok._current_session_id()
+            self.assertTrue(ag_ok.runner.wait_for_inbox_for(sid, 5))
+            ag_ok._drain_inbox_into_history(lambda s: None, sid=sid)
+            self.assertIn("Media generation failed",
+                          getattr(ag_ok.history[-1], "content", ""))
+
+    def test_media_tool_confirm_model_matches_protocol(self):
+        seen = []
+        media = lambda *a, **k: {}
+        vals = {
+            "MEDIA_PROTOCOL": "openai",
+            "MEDIA_BASE_URL": "https://api.example/v1",
+            "MEDIA_MODEL": "openai-video-model",
+            "MEDIA_VIDEO_BASE_URL": "https://video.example/v1",
+            "MEDIA_VIDEO_MODEL": "Wan2.1-T2V-1.3B",
+            "MEDIA_I2V_MODEL": "Wan2.1-VACE-1.3B",
+        }
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)):
+            tools = {getattr(t, "name", ""): t for t in hc.build_tools(
+                self.ws, hc.CloudBridge(self.ws), allow_media=True, media_fn=media,
+                confirm_fn=lambda k, d: seen.append((k, d)) or False)}
+            tools["generate_media"].invoke({"kind": "video", "prompt": "a cat"})
+        self.assertEqual(seen[-1][0], "media")
+        self.assertIn("protocol=openai", seen[-1][1])
+        self.assertIn("model=openai-video-model", seen[-1][1])
+        self.assertNotIn("Wan2.1-T2V-1.3B", seen[-1][1])
+
+        seen.clear()
+        vals["MEDIA_PROTOCOL"] = "comfyui"
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)):
+            tools = {getattr(t, "name", ""): t for t in hc.build_tools(
+                self.ws, hc.CloudBridge(self.ws), allow_media=True, media_fn=media,
+                confirm_fn=lambda k, d: seen.append((k, d)) or False)}
+            tools["generate_media"].invoke({"kind": "video", "prompt": "a cat"})
+        self.assertIn("protocol=comfyui", seen[-1][1])
+        self.assertIn("model=Wan2.1-T2V-1.3B", seen[-1][1])
+        self.assertNotIn("model=openai-video-model", seen[-1][1])
+
+    def test_media_tool_permission_hot_update_and_sleep_skip(self):
+        ag = self._agent(allow_media=False)
+        ag.set_permissions(False, False, allow_media=True)
+        self.assertIn("generate_media", {getattr(t, "name", "") for t in ag._tools})
+        ag.set_permissions(False, False, allow_media=False)
+        self.assertNotIn("generate_media", {getattr(t, "name", "") for t in ag._tools})
+        # agent 媒体提交即使 MEDIA_SLEEP_LLM=1 也不卸载本地模型
+        ag2 = self._agent(allow_media=True)
+        calls = {"sleep": 0}
+        def fake_sleep(*a, **k):
+            calls["sleep"] += 1
+            return {"ok": True}
+        with mock.patch("backends.sleep_llm", side_effect=fake_sleep), \
+             mock.patch("media_gen.generate", side_effect=self._fake_media):
+            rec = ag2._submit_agent_media("a cat", kind="image")
+            self.assertFalse(rec.get("slept"))
+            self.assertTrue(ag2.runner.wait_for_inbox_for(ag2._current_session_id(), 5))
+        self.assertEqual(calls["sleep"], 0)
+
+    def test_task_runner_recovers_only_agent_media(self):
+        from task_runner import TaskRunner
+        r = TaskRunner(self.ws)
+        r.set_media_executor(lambda p, rid, ev, payload: "generated/x.png")
+        rec_agent = r.submit("a", kind="media", session_id="sid-a",
+                             payload={"origin": "agent", "kind": "image"})
+        rec_user = r.submit("u", kind="media", session_id="sid-a",
+                            payload={"origin": "user", "kind": "image"})
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            d1 = r.detail(rec_agent["id"]) or {}
+            d2 = r.detail(rec_user["id"]) or {}
+            if d1.get("status") == "succeeded" and d2.get("status") == "succeeded":
+                break
+            time.sleep(0.02)
+        r2 = TaskRunner(self.ws)
+        items = r2.recover_undelivered()
+        ids = {it["run_id"] for it in items}
+        self.assertIn(rec_agent["id"], ids)
+        self.assertNotIn(rec_user["id"], ids)
+        r.shutdown()
+        r2.shutdown()
+
+
 class MediaSleepTests(Base):
     """MEDIA_SLEEP_LLM 守卫：只在空闲时休眠、不重复卸载、休眠期延后汇总/手动对话早退。"""
 

@@ -69,7 +69,8 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 | 代码执行 `run_bash` / `run_cmd` / `run_python` / `spawn_job` | 关 | 逐条确认、关键词与源码闸门、环境清洗 + 执行沙箱；shell 本身仍可联网 |
 | MCP（BETA） | 关 | 只注册勾选工具、逐次确认、结果不可信、环境清洗 + 跟随主沙箱（默认 `follow`） |
 | DSH 插件（BETA） | 关 | 独立 Node sidecar、只注册插件工具、逐次确认、环境清洗 + 路径范围控制 |
-| 媒体生成 / 语音 | 用户主动操作 | 不是 agent 工具；若媒体 Base URL 指向远程，提示词会发送到那台机器 |
+| 媒体生成 | 关（`HARNESS_ALLOW_MEDIA=0`） | 开启后 agent 可用 `generate_media` 提交图片/视频后台任务；每次确认；结果经 inbox 回到发起会话；若 Base URL 指向远程，提示词会发送到那台机器 |
+| 语音朗读 | 用户主动操作 | 不是 agent 工具 |
 | 全文件访问 / 新建技能 / 后端控制 | 关 | 逐次确认；各有独立限制，见「安全与权限」 |
 
 工作区边界、硬禁区、关键词/源码闸门、执行沙箱、审计链与权限开关的完整说明见「安全与权限」。**开源许可**：[GNU AGPL-3.0](LICENSE)。
@@ -273,7 +274,9 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 **输入件**：类型（图片 / 图生图 / 视频 / 图生视频；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
 
-**产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。当前只有对话页开关能直接调媒体，agent 还不能发起生成。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
+**产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。用户提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
+
+**Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v`；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务不卸载本地语言模型（`MEDIA_SLEEP_LLM` 只作用于用户主动提交且空闲的媒体任务）。
 
 ## 语音朗读
 
@@ -410,6 +413,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `HARNESS_AUTO_APPROVE_READONLY=1` | 关 | 仅 POSIX：`pwd/ls/cat/head/tail/wc/stat/file/du/grep` 不再确认；含管道、重定向、通配符、`~`、命令替换等一律拒绝；路径须在 workspace 内且不含 `.env`；不经 shell；只是降噪，不是沙箱 |
 | `HARNESS_ALLOW_SKILL_WRITE=1` | 关 | 注册 `create_skill(name, content)`，每次确认；只能新建、不能覆盖已有 skill、不能写 `.trusted`，新 skill 标记为不可信 |
 | `HARNESS_ALLOW_WEB_FETCH=1` | 关 | 注册 `web_fetch` 与 `compare_file_with_url`，每次确认；仅公网 http(s)，禁内网/回环/云元数据（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门；`web_fetch` 1MB/20s，URL 比对远端上限 512MB；内容包在 `[WEB_DATA]` |
+| `HARNESS_ALLOW_MEDIA=1` | 关 | 注册 `generate_media`，每次确认；只使用已配置的媒体后端，提交后立即返回 `run_id`；结果进入发起会话 inbox，支持多轮改写生成；远程后端会收到提示词 |
 | `HARNESS_ALLOW_MCP=1` | 关 | 按 `mcp.json` 启动本地 stdio server，只注册勾选工具，每次确认；详见「MCP 工具接口」 |
 | `HARNESS_ALLOW_DSH_PLUGINS=1` | 关 | 启动 Node sidecar 加载 DSH 插件，只暴露注册工具，每次确认；详见「DSH / Cordis 插件兼容层」 |
 | `HARNESS_ALLOW_BACKEND=1` | 关 | 注册 `backend_control`，每次确认，不能启停 agent 自己正在用的模型 |
@@ -496,7 +500,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `HARNESS_APPROVAL_MODE` | `manual`（`manual` / `observer` / `allow_all`） |
 | `HARNESS_BLOCK_KEYWORDS` | `.env,sk-`（逗号分隔） |
 | `HARNESS_FULL_ACCESS` / `ALLOW_EXEC` / `ALLOW_SKILL_WRITE` / `ALLOW_WEB_FETCH` | `0` |
-| `HARNESS_ALLOW_MCP` / `ALLOW_DSH_PLUGINS` / `ALLOW_BACKEND` | `0` |
+| `HARNESS_ALLOW_MCP` / `ALLOW_DSH_PLUGINS` / `ALLOW_BACKEND` / `ALLOW_MEDIA` | `0` |
 | `HARNESS_AUTO_APPROVE_READONLY` | `0` |
 | `HARNESS_DENY_DIRS` | `[]`（`[{"path": "/abs/path", "recursive": true}]`） |
 | `HARNESS_EXEC_SANDBOX` / `SANDBOX_FALLBACK` | `strict`（`strict`/`narrow`/`off`）/ `confirm`（`confirm`/`fail`） |
@@ -601,6 +605,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | 允许执行 | `run_bash`（POSIX）/ `run_cmd`（Windows）/ `run_python` | 每次调用 GUI 确认；可配沙箱 |
 | 允许新建技能 | `create_skill` | 只能新建，不能覆盖已有 skill、不能写 `.trusted` |
 | 允许抓取网页 | `web_fetch` / `compare_file_with_url` | 仅公网 http(s)，见安全说明 |
+| 允许媒体生成 | `generate_media` | 提交图片/视频后台任务；每次确认；结果以 `[MEDIA_RESULT_*]` 回到 inbox |
 | 允许 MCP / DSH | `mcp_<server>_<tool>` / `dsh_<plugin>_<tool>` | 只含你启用的工具，每次确认 |
 | 后台 | `spawn_child` / `spawn_job` / `set_alarm` / `list_alarms` / `cancel_alarm` / `ask_user` | 后台子代理、后台命令、定时闹钟、决策卡 |
 | 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |

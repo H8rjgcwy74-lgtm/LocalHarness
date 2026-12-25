@@ -69,7 +69,8 @@ By default there is exactly one outbound tool channel for the agent: **the restr
 | Code execution `run_bash` / `run_cmd` / `run_python` / `spawn_job` | Off | Per-call confirmation, keyword and source gates, environment scrubbing + exec sandbox; the shell itself can still reach the network |
 | MCP (BETA) | Off | Only checked tools are registered, per-call confirmation, results untrusted, environment scrubbing + main sandbox (`follow` by default) |
 | DSH plugins (BETA) | Off | Separate Node sidecar, only plugin tools registered, per-call confirmation, environment scrubbing + path scope control |
-| Media generation / speech | User-initiated | Not agent tools; if a media Base URL points to a remote host, prompts are sent there |
+| Media generation | Off (`HARNESS_ALLOW_MEDIA=0`) | When enabled, the agent can submit background image/video tasks via `generate_media`; confirmed per call; results return to the originating session via inbox; a remote Base URL receives the prompt |
+| Speech | User-initiated | Not an agent tool |
 | Full file access / skill creation / backend control | Off | Per-call confirmation; each has its own limits, see "Security and permissions" |
 
 Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandbox, the audit chain and permission switches are documented in "Security and permissions". **License**: [GNU AGPL-3.0](LICENSE).
@@ -273,7 +274,9 @@ With "Generate media directly" checked, the input **bypasses the language model*
 
 **Inputs**: type (image / image-to-image / video / image-to-video; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
 
-**Outputs, failures and safety**: outputs go to `workspace/generated/` with suffixes on name collisions; results preview inline (image thumbnails, clickable video chips, right-click Save As). Submission writes one notice; only on success are the user message and `Generated: <path>` written to the session; failures show the reason in chat without writing session/history; cancellation removes the task from the ComfyUI queue and interrupts it. Results go to the originating session, never another. Only the chat-page switch can currently trigger media; the agent cannot initiate generation. If the Base URL is remote, prompts are sent to that machine—this is user-configured egress not governed by the `ask_cloud` gate.
+**Outputs, failures and safety**: outputs go to `workspace/generated/` with suffixes on name collisions; results preview inline (image thumbnails, clickable video chips, right-click Save As). User submission writes one notice; only on success are the user message and `Generated: <path>` written to the session; failures show the reason in chat without writing session/history; cancellation removes the task from the ComfyUI queue and interrupts it. Results go to the originating session, never another. If the Base URL is remote, prompts are sent to that machine—this is user-configured egress not governed by the `ask_cloud` gate.
+
+**Agent-initiated generation (optional, off by default)**: enable "Security → Permissions → Allow the agent to generate media" or `HARNESS_ALLOW_MEDIA=1` to register `generate_media(kind, prompt, input_image="", steps=0, seed=0)`. `kind` is `image` / `i2i` / `video` / `i2v`; every call needs GUI confirmation, the prompt passes the keyword gate, and input images follow file-path rules. The tool only submits a background `media` task and returns a `run_id`; on success/failure/cancellation the result returns to the **originating session** inbox as `[MEDIA_RESULT_<nonce>]`, so the main agent can reply or revise and generate again—enabling multimodal models to inspect and iterate. Agent-initiated tasks never unload the local LLM (`MEDIA_SLEEP_LLM` applies only to idle user-submitted media).
 
 ## Read-aloud (TTS)
 
@@ -410,6 +413,7 @@ Inject **pre-confirmed reminders** into the system prompt's `[HOOK_REMINDERS]` b
 | `HARNESS_AUTO_APPROVE_READONLY=1` | Off | POSIX only: `pwd/ls/cat/head/tail/wc/stat/file/du/grep` skip confirmation; pipes, redirects, globs, `~` and command substitution are rejected; paths must resolve inside the workspace and not match `.env`; no shell is used; reduces noise only, not a sandbox |
 | `HARNESS_ALLOW_SKILL_WRITE=1` | Off | Registers `create_skill(name, content)`, confirmed per call; create only—never overwrites an existing skill and never writes `.trusted`; new skills are untrusted |
 | `HARNESS_ALLOW_WEB_FETCH=1` | Off | Registers `web_fetch` and `compare_file_with_url`, confirmed per call; public http(s) only; blocks private/loopback/cloud-metadata addresses (including resolved DNS), redirects and URL credentials; keyword gate; `web_fetch` 1MB/20s, URL comparison remote limit 512MB; content wrapped in `[WEB_DATA]` |
+| `HARNESS_ALLOW_MEDIA=1` | Off | Registers `generate_media`, confirmed per call; uses only the configured media backend; returns a `run_id` immediately; results enter the originating session inbox and support iterative refinement; remote backends receive the prompt |
 | `HARNESS_ALLOW_MCP=1` | Off | Starts local stdio servers from `mcp.json`, registers only checked tools, confirm per call; see "MCP tool interface" |
 | `HARNESS_ALLOW_DSH_PLUGINS=1` | Off | Starts the Node sidecar to load DSH plugins, exposes only registered tools, confirm per call; see "DSH / Cordis plugin compatibility layer" |
 | `HARNESS_ALLOW_BACKEND=1` | Off | Registers `backend_control`, confirmed per call, and can never control the model the agent itself is using |
@@ -496,7 +500,7 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 | `HARNESS_APPROVAL_MODE` | `manual` (`manual` / `observer` / `allow_all`) |
 | `HARNESS_BLOCK_KEYWORDS` | `.env,sk-` (comma-separated) |
 | `HARNESS_FULL_ACCESS` / `ALLOW_EXEC` / `ALLOW_SKILL_WRITE` / `ALLOW_WEB_FETCH` | `0` |
-| `HARNESS_ALLOW_MCP` / `ALLOW_DSH_PLUGINS` / `ALLOW_BACKEND` | `0` |
+| `HARNESS_ALLOW_MCP` / `ALLOW_DSH_PLUGINS` / `ALLOW_BACKEND` / `ALLOW_MEDIA` | `0` |
 | `HARNESS_AUTO_APPROVE_READONLY` | `0` |
 | `HARNESS_DENY_DIRS` | `[]` (`[{"path": "/abs/path", "recursive": true}]`) |
 | `HARNESS_EXEC_SANDBOX` / `SANDBOX_FALLBACK` | `strict` (`strict`/`narrow`/`off`) / `confirm` (`confirm`/`fail`) |
@@ -601,6 +605,7 @@ Built on LangChain components, single-process and fully local:
 | Execution allowed | `run_bash` (POSIX) / `run_cmd` (Windows) / `run_python` | GUI confirmation per call; sandbox configurable |
 | Skill creation allowed | `create_skill` | Create only; cannot overwrite or write `.trusted` |
 | Web fetch allowed | `web_fetch` / `compare_file_with_url` | Public http(s) only, see security notes |
+| Media generation allowed | `generate_media` | Submits background image/video tasks; confirmed per call; result returns as `[MEDIA_RESULT_*]` |
 | MCP / DSH allowed | `mcp_<server>_<tool>` / `dsh_<plugin>_<tool>` | Only the tools you enabled; confirmed per call |
 | Background | `spawn_child` / `spawn_job` / `set_alarm` / `list_alarms` / `cancel_alarm` / `ask_user` | Background sub-agent, background command, one-shot alarm, choice card |
 | Memory | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | Cross-session long-term memory |
