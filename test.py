@@ -8381,7 +8381,8 @@ class AgentMediaToolTests(Base):
                 t = threading.Thread(target=run_rounds, daemon=True)
                 t.start()
                 deadline = time.time() + 3
-                while time.time() < deadline and "sleep" not in calls:
+                while time.time() < deadline and not (
+                        "sleep" in calls and ag.is_llm_sleeping()):
                     time.sleep(0.02)
                 self.assertIn("sleep", calls)
                 self.assertEqual(calls[0], "llm")
