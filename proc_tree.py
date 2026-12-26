@@ -84,8 +84,9 @@ def kill_process_tree(proc: Any, *, wait: float = 5.0) -> None:
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 capture_output=True, timeout=10)
             if getattr(r, "returncode", 1) != 0:
-                detail = (decode_output(getattr(r, "stderr", b""))
-                          or decode_output(getattr(r, "stdout", b""))).strip()
+                detail = (decode_output(getattr(r, "stderr", b""), prefer="oem")
+                          or decode_output(getattr(r, "stdout", b""),
+                                           prefer="oem")).strip()
                 error_log.report_error(
                     "proc_tree", "taskkill_failed",
                     RuntimeError(f"pid {pid} rc={getattr(r, 'returncode', '?')}: "

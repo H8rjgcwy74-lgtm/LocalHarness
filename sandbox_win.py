@@ -789,12 +789,18 @@ def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
     """
     if not paths:
         return lambda: None
-    adv, k32 = _acl_api()
+    try:
+        adv, k32 = _acl_api()
+    except Exception as e:
+        raise RuntimeError(f"transient read deny unavailable "
+                           f"(ACL API failed): {type(e).__name__}: {e}") from e
     try:
         user_sid = _acl_current_user_sid(adv, k32)
     except Exception as e:
-        sys.stderr.write(f"[sandbox_win] transient deny disabled: {type(e).__name__}: {e}\n")
-        return lambda: None
+        # fail-closed：拿不到当前用户 SID 就无法施加运行期读隔离，
+        # 不能继续以 restricted 名义启动一个可读受保护路径的子进程。
+        raise RuntimeError(f"transient read deny unavailable "
+                           f"(current user SID failed): {type(e).__name__}: {e}") from e
     records: list[dict] = []
     for raw_path in paths:
         path = str(raw_path)
@@ -803,9 +809,8 @@ def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
         try:
             protected, aces = _acl_read_entries(path)
         except Exception as e:
-            sys.stderr.write(f"[sandbox_win] read ACL failed for {path}: "
-                             f"{type(e).__name__}: {e}\n")
-            continue
+            raise RuntimeError(f"transient read deny failed reading ACL for "
+                               f"{path}: {type(e).__name__}: {e}") from e
         already = False
         for raw in aces:
             if len(raw) >= 8 and raw[0] == 1 and raw[8:] == user_sid:
@@ -826,27 +831,38 @@ def _transient_deny_read(paths: list[str] | None, state_path: str = ""):
                 json.dump({"records": state_records}, f)
             os.replace(tmp, state_path)
         except Exception as e:
-            sys.stderr.write(f"[sandbox_win] write transient state failed: "
-                             f"{type(e).__name__}: {e}\n")
-    for rec in records:
-        if not rec["apply"]:
-            continue
-        flags = 3 if os.path.isdir(rec["path"]) else 0     # 目录 OI|CI 继承到子项
-        deny = bytearray(8 + len(user_sid))
-        deny[0] = 1                                       # ACCESS_DENIED_ACE_TYPE
-        deny[1] = flags
-        deny[2:4] = len(deny).to_bytes(2, "little")
-        # 只拒绝读数据/列目录/读扩展属性/读属性 (0x89)，不拒绝 READ_CONTROL/SYNCHRONIZE：
-        # 仍能挡住 GENERIC_READ 打开（Python open/read、dir/list），同时保证
-        # 退出后 SetNamedSecurityInfoW 恢复原 DACL 可用。
-        deny[4:8] = (0x89).to_bytes(4, "little")
-        deny[8:] = user_sid
-        try:
-            _acl_write_entries(rec["path"], rec["protected"],
-                               [bytes(deny)] + rec["aces"])
-        except Exception as e:
-            sys.stderr.write(f"[sandbox_win] transient deny failed for {rec['path']}: "
-                             f"{type(e).__name__}: {e}\n")
+            raise RuntimeError(f"transient read deny failed writing state "
+                               f"{state_path}: {type(e).__name__}: {e}") from e
+    applied_records: list[dict] = []
+    try:
+        for rec in records:
+            if not rec["apply"]:
+                continue
+            flags = 3 if os.path.isdir(rec["path"]) else 0     # 目录 OI|CI 继承到子项
+            deny = bytearray(8 + len(user_sid))
+            deny[0] = 1                                       # ACCESS_DENIED_ACE_TYPE
+            deny[1] = flags
+            deny[2:4] = len(deny).to_bytes(2, "little")
+            # 只拒绝读数据/列目录/读扩展属性/读属性 (0x89)，不拒绝 READ_CONTROL/SYNCHRONIZE：
+            # 仍能挡住 GENERIC_READ 打开（Python open/read、dir/list），同时保证
+            # 退出后 SetNamedSecurityInfoW 恢复原 DACL 可用。
+            deny[4:8] = (0x89).to_bytes(4, "little")
+            deny[8:] = user_sid
+            try:
+                _acl_write_entries(rec["path"], rec["protected"],
+                                   [bytes(deny)] + rec["aces"])
+            except Exception as e:
+                raise RuntimeError(f"transient read deny failed for "
+                                   f"{rec['path']}: {type(e).__name__}: {e}") from e
+            applied_records.append(rec)
+    except BaseException:
+        # 部分 ACE 已写入时先自恢复；状态文件保留给父进程清理兜底再恢复一次。
+        if applied_records:
+            _restore_acl_records([
+                {"path": r["path"], "protected": r["protected"],
+                 "aces": [base64.b64encode(a).decode() for a in r["aces"]]}
+                for r in applied_records])
+        raise
     restored = {"done": False}
 
     def _restore() -> None:
@@ -1080,6 +1096,11 @@ def _spawn_and_wait(argv: list[str], cwd: str, env: dict[str, str], *,
                 k32.CloseHandle(job)
                 job = None
             if pi.hProcess:
+                # 挂起态进程若在恢复前启动失败，job 可能未关联成功；显式终止避免遗留。
+                if not k32.TerminateProcess(pi.hProcess, 1):
+                    err = ctypes.get_last_error()
+                    sys.stderr.write(f"[sandbox_win] terminate suspended helper failed: "
+                                     f"{ctypes.FormatError(err)} ({err})\n")
                 k32.CloseHandle(pi.hProcess)
                 pi.hProcess = None
     try:

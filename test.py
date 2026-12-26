@@ -694,22 +694,110 @@ class ProcessOutputTests(unittest.TestCase):
     def test_decode_windows_output_gbk_and_utf8(self):
         import win_text
         from win_text import decode_output, decode_windows_output
-        self.assertEqual(decode_windows_output("中文测试".encode("utf-8")),
-                         "中文测试")
+        utf8_samples = ("中文测试", "拒绝访问", "Привет мир", "Привет", "Да",
+                        "Я", "Ω", "αβ", "¡Hola!", "«hello»", "😀 Да",
+                        "拒绝访问 Привет", "café")
+        for s in utf8_samples:
+            self.assertEqual(decode_windows_output(s.encode("utf-8")), s)
+            # 显式 codepage 只是回退：默认仍是 UTF-8 严格优先
+            self.assertEqual(
+                decode_windows_output(s.encode("utf-8"), codepage=936), s)
         self.assertEqual(decode_windows_output(b""), "")
         with mock.patch.object(win_text, "windows_console_codepage",
                                return_value=936):
-            self.assertEqual(decode_windows_output("中文测试".encode("gbk")),
-                             "中文测试")
+            for s in utf8_samples:
+                self.assertEqual(
+                    decode_windows_output(s.encode("utf-8")), s)
+                self.assertEqual(
+                    decode_output(s.encode("utf-8"), windows=True), s)
+            # 已知来源（cmd 内置命令 / 系统工具）显式走控制台/OEM 代码页
+            gbk_samples = ("一", "目录", "中文", "一一一", "目录目录",
+                           "拒绝访问", "中文测试")
+            for s in gbk_samples:
+                self.assertEqual(
+                    decode_windows_output(s.encode("gbk"), prefer="oem"), s)
+                self.assertEqual(
+                    decode_output(s.encode("gbk"), windows=True,
+                                  prefer="oem"), s)
+                self.assertEqual(
+                    decode_output(s.encode("gbk"), windows=True,
+                                  encoding="gbk"), s)
             self.assertEqual(
                 decode_output("中文测试".encode("gbk"), windows=True),
                 "中文测试")
-        self.assertEqual(decode_windows_output("中文测试".encode("gbk"),
-                                               codepage=936), "中文测试")
+        # 控制台 cp=65001 但收到 GBK 时，OEM 代码页回退仍生效
+        with mock.patch.object(win_text, "windows_console_codepage",
+                               return_value=65001), \
+                mock.patch.object(win_text, "windows_oem_codepage",
+                                  return_value=936):
+            self.assertEqual(
+                decode_output("中文测试".encode("gbk"), windows=True,
+                              prefer="oem"), "中文测试")
         self.assertEqual(hc._decode_windows_output("中文测试".encode("utf-8")),
                          "中文测试")
         # 非 Windows 路径统一 UTF-8，坏字节不抛异常
         self.assertIn("x", decode_output(b"x\xff", windows=False))
+        # 显式 encoding 在非 Windows 也生效；非法参数明确报错
+        self.assertEqual(
+            decode_output("中文".encode("gbk"), windows=False, encoding="gbk"),
+            "中文")
+        self.assertEqual(decode_windows_output(b"x", prefer="oem "), "x")
+        with self.assertRaises(ValueError):
+            decode_windows_output(b"x", prefer="bogus")
+        with self.assertRaises(ValueError):
+            decode_windows_output("中文", prefer="bogus")
+        with self.assertRaises(ValueError):
+            decode_windows_output(b"x", codepage="not-a-number")
+        with self.assertRaises(ValueError):
+            decode_output(b"x", windows=True, encoding="bogus-codec")
+        with self.assertRaises(ValueError):
+            decode_output(b"", encoding="bogus-codec")
+        # 非 GBK OEM 代码页不无条件尝试 gbk
+        with mock.patch.object(win_text, "windows_console_codepage",
+                               return_value=1252), \
+                mock.patch.object(win_text, "windows_oem_codepage",
+                                  return_value=1252):
+            self.assertNotIn("丂", decode_output(b"\x81@", windows=True,
+                                                prefer="oem"))
+
+    def test_cmd_and_python_child_encoding_hints(self):
+        import win_text
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("echo 中文"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("echo.中文"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("echo:中文"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("echo(中文"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("echo/中文"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("(echo 中文)"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem("@dir /b"))
+        self.assertTrue(win_text.cmd_builtin_prefers_oem(
+            "chcp 936 >nul & echo 中文"))
+        # type 原样输出文件字节、call/start/for/if 可透传任意子进程输出
+        for cmd in ('type README.txt', 'call run.bat', 'start app.exe',
+                    'for %i in (*) do echo %i', 'if exist x echo y',
+                    'python -c "print(1)"',
+                    "chcp 65001>nul & echo 中文"):
+            self.assertFalse(win_text.cmd_builtin_prefers_oem(cmd), cmd)
+        with mock.patch.dict(os.environ, {"PYTHONUTF8": "1"},
+                             clear=False):
+            self.assertEqual(win_text.python_child_encoding(), "utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONUTF8": "0",
+                                          "PYTHONIOENCODING": "cp936:replace"},
+                             clear=False):
+            self.assertEqual(win_text.python_child_encoding(), "cp936")
+        self.assertEqual(win_text.python_child_encoding(["-X", "utf8"]),
+                         "utf-8")
+        with mock.patch.object(win_text.locale, "getpreferredencoding",
+                               return_value="cp1252"), \
+                mock.patch.dict(os.environ, {"PYTHONUTF8": "1",
+                                             "PYTHONIOENCODING": ""},
+                                clear=False):
+            # -E/-I 隔离模式下忽略 PYTHON* 环境变量（假设当前 <3.15）
+            if sys.version_info < (3, 15):
+                self.assertEqual(win_text.python_child_encoding(["-E"]),
+                                 "cp1252")
+            self.assertEqual(
+                win_text.python_child_encoding(["-X", "utf8=0"]),
+                "cp1252")
 
 
 class WindowsSandboxPlanTests(unittest.TestCase):
@@ -1120,6 +1208,32 @@ class WindowsSandboxPlanTests(unittest.TestCase):
         self.assertEqual((eff, prov), ("off", "none"))
         self.assertIn("AppContainer probe failed (rc=5)", detail)
         self.assertIn("host sandbox", detail)
+
+    def test_transient_deny_read_fails_closed_on_acl_failure(self):
+        import sandbox_win
+        with mock.patch.object(sandbox_win, "_acl_api",
+                               return_value=(object(), object())), \
+                mock.patch.object(sandbox_win, "_acl_current_user_sid",
+                                  return_value=b"SID"), \
+                mock.patch.object(sandbox_win.os.path, "exists",
+                                  return_value=True), \
+                mock.patch.object(sandbox_win, "_acl_read_entries",
+                                  side_effect=PermissionError("acl denied")):
+            with self.assertRaises(RuntimeError) as cm:
+                sandbox_win._transient_deny_read(["C:/secret"], "")
+        self.assertIn("transient read deny", str(cm.exception))
+        with mock.patch.object(sandbox_win, "_acl_api",
+                               side_effect=OSError("no advapi32")):
+            with self.assertRaises(RuntimeError) as cm3:
+                sandbox_win._transient_deny_read(["C:/secret"], "")
+        self.assertIn("ACL API failed", str(cm3.exception))
+        with mock.patch.object(sandbox_win, "_acl_api",
+                               return_value=(object(), object())), \
+                mock.patch.object(sandbox_win, "_acl_current_user_sid",
+                                  side_effect=RuntimeError("no sid")):
+            with self.assertRaises(RuntimeError) as cm2:
+                sandbox_win._transient_deny_read(["C:/secret"], "")
+        self.assertIn("current user SID", str(cm2.exception))
 
     def test_restricted_guard_conflict_adds_actionable_hint(self):
         import sandbox
@@ -8364,6 +8478,65 @@ class AgentMediaToolTests(Base):
             ag._turn_active = 0
             ag.runner.shutdown_now(0.5)
 
+    def test_agent_sleep_exception_after_unload_triggers_wake(self):
+        ag = self._agent(allow_media=True)
+        sid = ag._current_session_id()
+        ag._turn_active = 1
+        started = threading.Event()
+        gate = threading.Event()
+        calls = {"sleep": 0, "wake": 0, "free": 0}
+
+        def blocking_media(**kwargs):
+            started.set()
+            gate.wait(5)
+            return self._fake_media(**kwargs)
+
+        orig_cb = ag._on_log_fn
+        fired = {"done": False}
+
+        def flaky_log(msg):
+            if not fired["done"]:
+                fired["done"] = True
+                raise KeyboardInterrupt
+            if orig_cb:
+                orig_cb(msg)
+
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        ag._on_log_fn = flaky_log
+        try:
+            with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)), \
+                 mock.patch("backends.sleep_llm",
+                            side_effect=lambda *a, **k: calls.__setitem__("sleep", calls["sleep"] + 1) or {"ok": True}), \
+                 mock.patch("backends.wake_llm",
+                            side_effect=lambda *a, **k: calls.__setitem__("wake", calls["wake"] + 1) or {"ok": True}), \
+                 mock.patch("backends.free_comfy",
+                            side_effect=lambda *a, **k: calls.__setitem__("free", calls["free"] + 1) or {"ok": True}), \
+                 mock.patch("media_gen.generate", side_effect=blocking_media):
+                rec = ag._submit_agent_media("cat", kind="image")
+                self.assertTrue(started.wait(2))
+                with self.assertRaises(KeyboardInterrupt):
+                    ag._maybe_sleep_for_agent_media(sid)
+                self.assertEqual(calls["sleep"], 1)
+                deadline = time.time() + 3
+                while time.time() < deadline and calls["wake"] < 1:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(calls["wake"], 1)
+                self.assertFalse(ag._media_sleep_unloading())
+                self.assertTrue(ag._wait_media_wake(2))
+                gate.set()
+                deadline = time.time() + 3
+                while time.time() < deadline and ag._active_agent_media:
+                    time.sleep(0.02)
+                self.assertEqual(ag._active_agent_media, {})
+                self.assertEqual((ag.runner.detail(rec["id"]) or {}).get("status"),
+                                 "succeeded")
+        finally:
+            ag._on_log_fn = orig_cb
+            gate.set()
+            ag._turn_active = 0
+            ag.runner.shutdown_now(0.5)
+
     def test_agent_media_run_rounds_sleeps_after_graph_and_wake_async(self):
         ag = self._agent(allow_media=True)
         sid = ag._current_session_id()
@@ -8666,7 +8839,7 @@ class MediaSleepTests(Base):
                 break
             time.sleep(0.02)
         deadline = time.time() + 2
-        while time.time() < deadline and ag._free_comfy_pending:
+        while time.time() < deadline and (ag._free_comfy_pending or calls["free"] < 1):
             time.sleep(0.02)
         self.assertEqual(calls["wake"], 1)
         self.assertEqual(calls["free"], 1)
@@ -8712,6 +8885,167 @@ class MediaSleepTests(Base):
             ag._turn_active = 0
             gate_for("x").set()
             ag.runner.shutdown_now(0.5)
+
+    def test_resume_from_inbox_proceeds_after_failed_unload(self):
+        """卸载期间有 inbox：等待卸载结束；若卸载失败（模型未卸）继续汇总。"""
+        import backends
+        ag, calls, _events = self._agent_with_fakes()
+        self.addCleanup(ag.runner.shutdown_now, 0.5)
+        gate_for = self._blocking_media(ag)
+        sleep_started = threading.Event()
+        sleep_release = threading.Event()
+
+        def slow_fail_sleep(ws, vals, reason="media", run_id=""):
+            calls["sleep"] += 1
+            sleep_started.set()
+            sleep_release.wait(5)
+            return {"ok": False, "error": "unload failed"}
+
+        backends.sleep_llm = slow_fail_sleep
+        submit_rec = []
+        res_text = []
+        t1 = t2 = None
+        try:
+            t1 = threading.Thread(target=lambda: submit_rec.append(
+                ag.submit_media("x", sleep=True)), daemon=True)
+            t1.start()
+            self.assertTrue(sleep_started.wait(3))
+            self.assertTrue(ag._media_sleep_unloading())
+            sid = ag.sessions.active_id()
+            with ag.runner._lock:
+                ag.runner._inbox.append(("fake_run", "bg result", True, "agent", sid))
+
+            def fake_rounds(sid_arg, before, media_before, emit, **kw):
+                items = ag.runner.drain_inbox_for(sid_arg)
+                return f"summary:{len(items)}"
+
+            with mock.patch.object(ag, "_run_rounds", side_effect=fake_rounds):
+                t2 = threading.Thread(target=lambda: res_text.append(
+                    ag.resume_from_inbox()), daemon=True)
+                t2.start()
+                sleep_release.set()
+                t1.join(3)
+                t2.join(3)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(res_text, ["summary:1"])
+            self.assertFalse(ag.runner.has_inbox_for(sid))
+            self.assertFalse(submit_rec[0]["slept"])
+            self.assertFalse(ag.is_llm_sleeping())
+            self.assertFalse(ag._media_sleep_unloading())
+            self.assertFalse(ag._media_wake_in_progress())
+        finally:
+            sleep_release.set()
+            gate_for("x").set()
+            for t in (t1, t2):
+                if t is not None:
+                    t.join(2)
+
+    def test_enter_chat_turn_interrupt_rolls_back_turn_active(self):
+        ag, _calls, _events = self._agent_with_fakes()
+        self.addCleanup(ag.runner.shutdown_now, 0.5)
+        ag._sleep_unloading = 1
+        try:
+            with mock.patch.object(ag._wake_cond, "wait",
+                                   side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    ag._enter_chat_turn()
+            self.assertEqual(ag._turn_active, 0)
+            self.assertEqual(ag._sleep_unloading, 1)
+        finally:
+            ag._sleep_unloading = 0
+            ag._turn_active = 0
+
+    def test_chat_waits_for_inflight_unload_and_compensated_wake(self):
+        import backends
+        ag, calls, events = self._agent_with_fakes()
+        gate_for = self._blocking_media(ag)
+        order: list[str] = []
+        sleep_started = threading.Event()
+        sleep_release = threading.Event()
+        wake_started = threading.Event()
+        wake_release = threading.Event()
+
+        def slow_sleep(ws, vals, reason="media", run_id=""):
+            calls["sleep"] += 1
+            order.append("sleep_start")
+            sleep_started.set()
+            sleep_release.wait(5)
+            order.append("sleep_end")
+            return {"ok": True, "cmd": [], "output": ""}
+
+        def slow_wake(ws, vals):
+            order.append("wake_start")
+            wake_started.set()
+            wake_release.wait(5)
+            calls["wake"] += 1
+            events["wake"].set()
+            order.append("wake_end")
+            return {"ok": True, "cmd": [], "output": ""}
+
+        backends.sleep_llm = slow_sleep
+        backends.wake_llm = slow_wake
+        holder = {}
+
+        def fake_chat(*a, **k):
+            order.append("model_call")
+            return "ok"
+
+        ag._chat_impl = fake_chat
+        t1 = t2 = None
+        try:
+            t1 = threading.Thread(target=lambda: holder.setdefault(
+                "rec", ag.submit_media("x", sleep=True)), daemon=True)
+            t1.start()
+            self.assertTrue(sleep_started.wait(3))
+            t2 = threading.Thread(target=lambda: ag.chat("hi"), daemon=True)
+            t2.start()
+            deadline = time.time() + 3
+            while time.time() < deadline and ag._turn_active < 1:
+                time.sleep(0.01)
+            self.assertGreaterEqual(ag._turn_active, 1)
+            self.assertNotIn("model_call", order)
+            sleep_release.set()
+            self.assertTrue(wake_started.wait(3))
+            self.assertNotIn("model_call", order)
+            t1.join(3)
+            self.assertFalse(t1.is_alive())
+            wake_release.set()
+            t2.join(3)
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(order, ["sleep_start", "sleep_end", "wake_start",
+                                     "wake_end", "model_call"])
+            self.assertFalse(holder["rec"]["slept"])
+            self.assertEqual(holder["rec"]["sleep_skipped"], "concurrent_request")
+            self.assertEqual(calls["sleep"], 1)
+            self.assertEqual(calls["wake"], 1)
+            self.assertEqual(ag._turn_active, 0)
+            self.assertFalse(ag.is_llm_sleeping())
+            self.assertFalse(ag._media_wake_in_progress())
+            self.assertFalse(ag._media_sleep_unloading())
+        finally:
+            sleep_release.set()
+            wake_release.set()
+            gate_for("x").set()
+            for t in (t1, t2):
+                if t is not None:
+                    t.join(2)
+            ag.runner.shutdown_now(0.5)
+
+    def test_wake_thread_start_failure_resets_in_progress(self):
+        ag, calls, events = self._agent_with_fakes()
+        self.addCleanup(ag.runner.shutdown_now, 0.5)
+        with mock.patch("threading.Thread.start",
+                        side_effect=RuntimeError("cannot start thread")):
+            ag._wake_after_media("test")
+        self.assertEqual(ag._wake_in_progress, 0)
+        self.assertFalse(ag._media_wake_in_progress())
+        self.assertEqual(calls["wake"], 0)
+        # 失败后不能卡死后续唤醒
+        ag._wake_after_media("retry")
+        self.assertTrue(events["wake"].wait(3))
+        self.assertTrue(ag._wait_media_wake(2))
+        self.assertFalse(ag._media_wake_in_progress())
 
     def test_early_wake_tracks_in_progress_and_multi_task_free(self):
         import backends

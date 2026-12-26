@@ -248,7 +248,7 @@ def _pid_identity(pid: int, start: list[str]) -> str:
             return "unknown"
         if getattr(r, "returncode", 1) != 0:
             return "unknown"
-        out = decode_output(getattr(r, "stdout", b"")).strip()
+        out = decode_output(getattr(r, "stdout", b""), prefer="oem").strip()
         if not out or out.upper().startswith("INFO:"):
             return "mismatch"
         first = out.split(",")[0].strip().strip('"')

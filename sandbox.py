@@ -42,6 +42,7 @@ import app_paths
 import config_store
 import error_log
 import audit_integrity
+from win_text import decode_output
 
 REQUESTED_MODES = ("off", "narrow", "strict")
 
@@ -343,7 +344,7 @@ def _windows_restricted_probe(ws_r: Path, plan: dict | None = None) -> tuple[str
                 return strat, ""
             raw = ((r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"")
                    + (r.stdout or b""))
-            msg = (raw.decode("utf-8", "replace").strip().replace("\r", " ")
+            msg = (decode_output(raw).strip().replace("\r", " ")
                    .replace("\n", " ")[:100])
             errors.append(f"{strat}: rc={r.returncode}" + (f" {msg}" if msg else ""))
             low_msg = msg.lower()
@@ -409,7 +410,7 @@ def _win_probe(ws: Path) -> tuple[str, str, str]:
         if r.returncode == 0:
             return ("appcontainer", "appcontainer", "Windows AppContainer")
         _raw = (r.stderr or b"") + (b"\n" if r.stderr and r.stdout else b"") + (r.stdout or b"")
-        msg = _raw.decode("utf-8", "replace").strip().replace("\r", " ").replace("\n", " ")[:220]
+        msg = decode_output(_raw).strip().replace("\r", " ").replace("\n", " ")[:220]
         app_err = f"AppContainer probe failed (rc={r.returncode}): {msg}"
         if r.returncode == 5:
             app_err += (" (rc=5/ERROR_ACCESS_DENIED is often caused by external "
@@ -818,7 +819,8 @@ def _icacls(args: list[str]) -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {str(e)[:160]}"
     if r.returncode == 0:
         return True, ""
-    msg = (decode_output(r.stderr) + " " + decode_output(r.stdout)).strip()
+    msg = (decode_output(r.stderr, prefer="oem") + " "
+           + decode_output(r.stdout, prefer="oem")).strip()
     msg = msg.replace("\r", " ").replace("\n", " ")
     return False, (msg[:300] or f"icacls rc={r.returncode}")
 

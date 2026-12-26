@@ -66,7 +66,8 @@ import hooks as hooks_mod
 import sandbox
 from proc_tree import kill_process_tree
 from win_text import (decode_output as _decode_process_output,
-                      decode_windows_output as _decode_windows_output)
+                      decode_windows_output as _decode_windows_output,
+                      cmd_builtin_prefers_oem, python_child_encoding)
 import vision_bridge
 import file_bridge
 
@@ -1471,6 +1472,26 @@ def wrap_exec_argv(ws: Path, argv: list[str], values: dict | None = None):
     return wrapped, st, None
 
 
+def _argv_decode_kwargs(argv: list[str]) -> dict:
+    """按调用来源给出 Windows 子进程输出解码偏好（不靠字节启发式猜编码）。"""
+    if os.name != "nt" or not argv:
+        return {}
+    exe = os.path.basename(str(argv[0])).lower()
+    if exe in ("cmd", "cmd.exe"):
+        cmd_text = ""
+        for i, a in enumerate(argv):
+            if str(a).lower() in ("/c", "/k"):
+                cmd_text = " ".join(str(x) for x in argv[i + 1:])
+                break
+        if cmd_builtin_prefers_oem(cmd_text):
+            return {"prefer": "oem"}
+        return {}
+    py_exe = os.path.basename(sys.executable).lower()
+    if exe == py_exe or exe.startswith("python"):
+        return {"encoding": python_child_encoding(argv)}
+    return {}
+
+
 def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
                      timeout: int):
     """执行类子进程（run_bash / run_cmd / run_python 共用）。
@@ -1481,6 +1502,7 @@ def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
     """
     import subprocess
     cleanup = None
+    decode_kwargs = _argv_decode_kwargs(argv)
     try:
         cmd, cleanup = sandbox.materialize_launch(argv, ws, st)
         proc = subprocess.Popen(
@@ -1497,8 +1519,8 @@ def run_exec_capture(argv: list[str], ws: Path, st, cwd: str, env: dict,
             except Exception as e:
                 error_log.swallow("harness_core.run_exec_capture", e)
             return None, "", "", f"timed out ({timeout}s)"
-        out = _decode_process_output(out_b)
-        err = _decode_process_output(err_b)
+        out = _decode_process_output(out_b, **decode_kwargs)
+        err = _decode_process_output(err_b, **decode_kwargs)
         return proc.returncode, out, err, None
     finally:
         if cleanup is not None:
@@ -5211,6 +5233,7 @@ class Agent:
         self._sleep_lock = threading.RLock()
         self._wake_cond = threading.Condition(self._sleep_lock)
         self._wake_in_progress = 0     # 正在收尾唤醒（期间不发起新的休眠）
+        self._sleep_unloading = 0      # 正在执行 sleep_llm 卸载（对话需等待其结束/补偿唤醒）
         self._turn_active = 0          # 进行中的对话/汇总回合计数（期间禁止休眠）
         self._active_agent_media: dict[str, str] = {}  # run_id -> 发起会话（尚未收尾）
         self._free_comfy_pending = False  # 早退唤醒后仍需在最后一个媒体任务结束时释放 ComfyUI
@@ -6349,6 +6372,16 @@ class Agent:
         from audit_log import set_current_run
         set_current_run(run_id)
         lang = payload.get("language", "bash")
+        if lang == "cmd":
+            decode_kwargs = ({"prefer": "oem"}
+                             if cmd_builtin_prefers_oem(command) else {})
+        elif lang == "python":
+            decode_kwargs = (
+                {"encoding": python_child_encoding(
+                    [sys.executable, "-c", command])}
+                if os.name == "nt" else {})
+        else:
+            decode_kwargs = {}
         tmo = payload.get("timeout", 600)
         emit = self._on_log
         if emit:
@@ -6399,8 +6432,8 @@ class Agent:
                         except Exception as e:
                             error_log.swallow("harness_core.Agent._run_exec", e)
                             raw_out, raw_err = b"", b""
-                    out = _decode_process_output(raw_out)
-                    err = _decode_process_output(raw_err)
+                    out = _decode_process_output(raw_out, **decode_kwargs)
+                    err = _decode_process_output(raw_err, **decode_kwargs)
                 finally:
                     if _cleanup is not None:
                         _cleanup()
@@ -6474,6 +6507,8 @@ class Agent:
                 return False, "turn_active"
             if self._wake_in_progress > 0:
                 return False, "waking"
+            if self._sleep_unloading > 0:
+                return False, "unloading"
         try:
             if self.runner.running_count() > 0:
                 return False, "background_tasks"
@@ -6487,6 +6522,21 @@ class Agent:
     def _media_wake_in_progress(self) -> bool:
         with self._sleep_lock:
             return self._wake_in_progress > 0
+
+    def _media_sleep_unloading(self) -> bool:
+        with self._sleep_lock:
+            return self._sleep_unloading > 0
+
+    def _wait_media_sleep_settled(self, timeout: float = 180.0) -> bool:
+        """等待进行中的卸载/唤醒结束；返回是否已稳定。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._sleep_lock:
+            while self._sleep_unloading > 0 or self._wake_in_progress > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._wake_cond.wait(min(rem, 5.0))
+            return True
 
     def _wait_media_wake(self, timeout: float = 180.0) -> bool:
         """等待后台媒体唤醒线程完成；返回是否已无进行中的唤醒。"""
@@ -6515,7 +6565,8 @@ class Agent:
             return False
         sid = str(sid or "")
         with self._sleep_lock:
-            if self._media_sleep_depth > 0 or self._wake_in_progress > 0:
+            if (self._media_sleep_depth > 0 or self._wake_in_progress > 0
+                    or self._sleep_unloading > 0):
                 return False
             active = {rid: s for rid, s in self._active_agent_media.items()}
         if not active or any(s != sid for s in active.values()):
@@ -6536,61 +6587,97 @@ class Agent:
         except Exception as e:
             error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
             return False
-        res = _backends.sleep_llm(self.ws, vals, reason="media")
-        slept = bool(res.get("ok"))
-        if self.audit is not None:
-            try:
-                self.audit.log("backend.sleep", actor="agent",
-                               data={"reason": "media", "ok": slept,
-                                     "skipped": False, "cmd": res.get("cmd") or []})
-            except Exception as e:
-                error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
-        if self._on_log_fn:
-            try:
-                self._on_log_fn(f"[backend] sleep llm: ok={slept}"
-                                + ("" if slept else f" ({res.get('error', '')})") + "\n")
-            except Exception as e:
-                error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
-        if not slept:
-            return False
-        # 卸载最长可能几十秒；期间若出现新的并发请求/结果，立刻补唤醒并放弃本次休眠。
-        try:
-            raced = (self.runner.has_inbox()
-                     or self.runner.running_count() != len(active))
-        except Exception:
-            raced = True
-        if raced:
-            self._wake_after_media("concurrent_request")
-            return False
-        # 与 chat 的 _turn_active 递增共用 _sleep_lock：要么 chat 先看到 turn_active != 1
-        # 放弃休眠，要么我们先登记休眠，再由 chat 的 _end_media_sleep_early 提前唤醒。
+        # 原子占位：chat 看到 _sleep_unloading 会登记 _turn_active 并等待；
+        # 卸载返回后本函数会把 raced 转换为补偿唤醒，再放行等待中的对话。
         with self._sleep_lock:
-            if self._turn_active != 1 or self._wake_in_progress > 0:
-                raced = True
-                still: list[str] = []
-            else:
-                still = [rid for rid in active if rid in self._active_agent_media]
-                if still:
-                    self._sleep_runs.update(still)
-                    self._media_sleep_depth += len(still)
-        if raced:
-            self._wake_after_media("concurrent_request")
-            return False
-        if not still:
-            self._wake_after_media("media_fast_finish")
-            return False
+            if (self._media_sleep_depth > 0 or self._wake_in_progress > 0
+                    or self._sleep_unloading > 0 or self._turn_active != 1):
+                return False
+            if any(rid not in self._active_agent_media for rid in active):
+                return False
+            self._sleep_unloading += 1
+        unloading = True
+
+        def _release_unloading_locked() -> None:
+            nonlocal unloading
+            if unloading:
+                self._sleep_unloading = max(0, self._sleep_unloading - 1)
+                unloading = False
+                self._wake_cond.notify_all()
+
         try:
-            late_race = (self._turn_active != 1 or self.runner.has_inbox()
-                         or self.runner.running_count() != len(active)
-                         or self._media_wake_in_progress())
-        except Exception:
-            late_race = True
-        if late_race:
-            # 登记后又有并发结果/请求：只释放休眠计数，正在收尾的任务由
-            # _finish_agent_media 继续负责；不要提前清掉 pending free 集合。
-            self._release_sleep_runs(still, reason="concurrent_request")
-            return False
-        return True
+            did_unload = False
+            res = _backends.sleep_llm(self.ws, vals, reason="media")
+            slept = bool(res.get("ok"))
+            did_unload = slept
+            if self.audit is not None:
+                try:
+                    self.audit.log("backend.sleep", actor="agent",
+                                   data={"reason": "media", "ok": slept,
+                                         "skipped": False, "cmd": res.get("cmd") or []})
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
+            if self._on_log_fn:
+                try:
+                    self._on_log_fn(f"[backend] sleep llm: ok={slept}"
+                                    + ("" if slept else f" ({res.get('error', '')})") + "\n")
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
+            if not slept:
+                with self._sleep_lock:
+                    _release_unloading_locked()
+                return False
+            # 卸载最长可能几十秒；期间若出现新的并发请求/结果，立刻补唤醒并放弃本次休眠。
+            try:
+                raced = (self.runner.has_inbox()
+                         or self.runner.running_count() != len(active))
+            except Exception:
+                raced = True
+            still: list[str] = []
+            with self._sleep_lock:
+                try:
+                    if not raced and (self._turn_active != 1
+                                      or self._wake_in_progress > 0):
+                        raced = True
+                    if not raced:
+                        still = [rid for rid in active
+                                 if rid in self._active_agent_media]
+                        if still:
+                            self._sleep_runs.update(still)
+                            self._media_sleep_depth += len(still)
+                    if raced:
+                        # 必须在释放 unloading 前启动唤醒：等待中的 chat 看到
+                        # wake_in_progress 后会继续等到补偿唤醒完成才调用模型。
+                        self._wake_after_media("concurrent_request")
+                        did_unload = False
+                finally:
+                    _release_unloading_locked()
+            if raced:
+                return False
+            if not still:
+                self._wake_after_media("media_fast_finish")
+                did_unload = False
+                return False
+            did_unload = False
+            try:
+                late_race = (self._turn_active != 1 or self.runner.has_inbox()
+                             or self.runner.running_count() != len(active)
+                             or self._media_wake_in_progress()
+                             or self._media_sleep_unloading())
+            except Exception:
+                late_race = True
+            if late_race:
+                # 登记后又有并发结果/请求：只释放休眠计数，正在收尾的任务由
+                # _finish_agent_media 继续负责；不要提前清掉 pending free 集合。
+                self._release_sleep_runs(still, reason="concurrent_request")
+                return False
+            return True
+        except BaseException:
+            with self._sleep_lock:
+                _release_unloading_locked()
+            if did_unload:
+                self._wake_after_media("sleep_error")
+            raise
 
     def _free_comfy_after_media_async(self, reason: str = "media") -> None:
         """早退唤醒后仍有媒体任务收尾：最后一个任务结束时异步释放 ComfyUI 内存。"""
@@ -6725,56 +6812,118 @@ class Agent:
                         except Exception as e:
                             error_log.swallow("harness_core.Agent.submit_media", e)
                 else:
-                    res = _backends.sleep_llm(self.ws, vals, reason="media")
-                    unloaded = bool(res.get("ok"))
-                    did_unload = unloaded
-                    if self.audit is not None:
+                    pre_race = ""
+                    with self._sleep_lock:
+                        if (self._turn_active > 0 or self._wake_in_progress > 0
+                                or self._sleep_unloading > 0
+                                or self._media_sleep_depth > 0):
+                            pre_race = "concurrent_request"
+                        else:
+                            self._sleep_unloading += 1
+                    if pre_race:
+                        sleep_skipped = pre_race
+                        if self.audit is not None:
+                            try:
+                                self.audit.log("backend.sleep", actor="user",
+                                               data={"reason": "media", "ok": False,
+                                                     "skipped": True,
+                                                     "skip_reason": pre_race})
+                            except Exception as e:
+                                error_log.swallow("harness_core.Agent.submit_media", e)
+                        if self._on_log_fn:
+                            try:
+                                self._on_log_fn(
+                                    f"[backend] sleep llm skipped ({pre_race})\n")
+                            except Exception as e:
+                                error_log.swallow("harness_core.Agent.submit_media", e)
+                    else:
+                        unloading = True
+
+                        def _release_unloading_locked() -> None:
+                            nonlocal unloading
+                            if unloading:
+                                self._sleep_unloading = max(0, self._sleep_unloading - 1)
+                                unloading = False
+                                self._wake_cond.notify_all()
+
                         try:
-                            self.audit.log("backend.sleep", actor="user",
-                                           data={"reason": "media", "ok": unloaded,
-                                                 "skipped": False,
-                                                 "cmd": res.get("cmd") or []})
-                        except Exception as e:
-                            error_log.swallow("harness_core.Agent.submit_media", e)
-                    if self._on_log_fn:
-                        try:
-                            self._on_log_fn(
-                                f"[backend] sleep llm: ok={unloaded}"
-                                + ("" if unloaded else f" ({res.get('error', '')})")
-                                + "\n")
-                        except Exception as e:
-                            error_log.swallow("harness_core.Agent.submit_media", e)
-                    if unloaded:
-                        # 卸载最长几十秒：期间若已有并发请求/新任务/新结果，立刻补唤醒。
-                        try:
-                            queued = (self.runner.running_count() > 0
-                                      or self.runner.has_inbox())
-                        except Exception:
-                            queued = True
-                        token = ""
-                        with self._sleep_lock:
-                            raced = (queued or self._turn_active > 0
-                                     or self._wake_in_progress > 0
-                                     or self._media_sleep_depth > 0)
-                            if not raced:
-                                # 先占位，避免「休眠完成 → 提交任务」之间被并发对话穿透。
-                                token = "__sleep_submit__" + uuid.uuid4().hex
-                                self._sleep_runs.add(token)
-                                self._media_sleep_depth = 1
-                        if raced:
-                            did_unload = False
-                            sleep_skipped = "concurrent_request"
-                            self._wake_after_media("concurrent_request")
+                            res = _backends.sleep_llm(self.ws, vals, reason="media")
+                            unloaded = bool(res.get("ok"))
+                            did_unload = unloaded
+                            if self.audit is not None:
+                                try:
+                                    self.audit.log(
+                                        "backend.sleep", actor="user",
+                                        data={"reason": "media", "ok": unloaded,
+                                              "skipped": False,
+                                              "cmd": res.get("cmd") or []})
+                                except Exception as e:
+                                    error_log.swallow(
+                                        "harness_core.Agent.submit_media", e)
                             if self._on_log_fn:
                                 try:
                                     self._on_log_fn(
-                                        "[backend] sleep llm canceled (concurrent_request)\n")
+                                        f"[backend] sleep llm: ok={unloaded}"
+                                        + ("" if unloaded
+                                           else f" ({res.get('error', '')})")
+                                        + "\n")
                                 except Exception as e:
-                                    error_log.swallow("harness_core.Agent.submit_media", e)
-                        else:
-                            reserved_token = token
-                            did_unload = False
-                            slept = True
+                                    error_log.swallow(
+                                        "harness_core.Agent.submit_media", e)
+                            if unloaded:
+                                # 卸载最长几十秒：期间若已有并发请求/新任务/新结果，
+                                # 立刻补唤醒并放弃本次休眠。
+                                try:
+                                    queued = (self.runner.running_count() > 0
+                                              or self.runner.has_inbox())
+                                except Exception:
+                                    queued = True
+                                token = ""
+                                raced = False
+                                with self._sleep_lock:
+                                    try:
+                                        raced = (queued or self._turn_active > 0
+                                                 or self._wake_in_progress > 0
+                                                 or self._media_sleep_depth > 0)
+                                        if not raced:
+                                            # 先占位，避免「休眠完成 → 提交任务」
+                                            # 之间被并发对话穿透。
+                                            token = ("__sleep_submit__"
+                                                     + uuid.uuid4().hex)
+                                            self._sleep_runs.add(token)
+                                            self._media_sleep_depth = 1
+                                        else:
+                                            # 在释放 unloading 前启动补偿唤醒，
+                                            # 等待中的对话会继续等到唤醒完成。
+                                            self._wake_after_media(
+                                                "concurrent_request")
+                                    finally:
+                                        _release_unloading_locked()
+                                if raced:
+                                    did_unload = False
+                                    sleep_skipped = "concurrent_request"
+                                    if self._on_log_fn:
+                                        try:
+                                            self._on_log_fn(
+                                                "[backend] sleep llm canceled "
+                                                "(concurrent_request)\n")
+                                        except Exception as e:
+                                            error_log.swallow(
+                                                "harness_core.Agent.submit_media", e)
+                                else:
+                                    reserved_token = token
+                                    did_unload = False
+                                    slept = True
+                            else:
+                                with self._sleep_lock:
+                                    _release_unloading_locked()
+                        except BaseException:
+                            with self._sleep_lock:
+                                _release_unloading_locked()
+                            if did_unload:
+                                self._wake_after_media("submit_failed")
+                                did_unload = False
+                            raise
         try:
             rec = self.runner.submit(prompt, kind="media",
                                      session_id=self._current_session_id(),
@@ -7121,8 +7270,8 @@ class Agent:
 
     def _run_wake_after_media(self, reason: str = "media") -> None:
         """实际执行媒体任务收尾唤醒：释放 ComfyUI 内存 + 唤醒本地模型。"""
-        import backends as _backends
         try:
+            import backends as _backends
             try:
                 vals = config_store.read_values()
             except Exception:
@@ -7165,11 +7314,20 @@ class Agent:
     def _wake_after_media(self, reason: str = "media") -> None:
         """媒体任务全部收尾：先释放 ComfyUI 内存，再唤醒本地模型（后台线程）。"""
         with self._sleep_lock:
-            if self._media_sleep_depth > 0:
+            if self._media_sleep_depth > 0 or self._wake_in_progress > 0:
                 return
             self._wake_in_progress += 1
-        threading.Thread(target=self._run_wake_after_media, args=(reason,),
-                         daemon=True, name="backend-wake").start()
+        try:
+            threading.Thread(target=self._run_wake_after_media, args=(reason,),
+                             daemon=True, name="backend-wake").start()
+        except Exception as e:
+            # 线程起不来时必须回退计数并唤醒等待方，否则 resume_from_inbox /
+            # chat 会永远认为唤醒仍在进行。
+            with self._sleep_lock:
+                self._wake_in_progress = max(0, self._wake_in_progress - 1)
+                self._wake_cond.notify_all()
+            error_log.report_error("harness_core", "wake_thread_start_failed", e,
+                                   level="warning")
 
     def _recover_backend_sleep(self) -> None:
         """启动时发现上次是「为媒体休眠」状态：补一次唤醒，避免模型永远歇着。"""
@@ -7754,9 +7912,15 @@ class Agent:
         if not runner.has_inbox_for(sid):
             return ""
         # 本地模型正为媒体任务休眠或正在唤醒：延后汇总（结果留在收件箱/落盘，
-        # 唤醒回调会再次触发），不在这里把模型重新拉起来抢内存。
+        # 唤醒回调会再次触发）。若正在卸载（尚未决定是否进入休眠），先等它
+        # 稳定：卸载失败时模型未卸，可继续汇总；卸载成功则按休眠延后。
         if self.is_llm_sleeping() or self._media_wake_in_progress():
             return ""
+        if self._media_sleep_unloading():
+            if not self._wait_media_sleep_settled(180.0):
+                return ""
+            if self.is_llm_sleeping() or self._media_wake_in_progress():
+                return ""
 
         def emit(s: str):
             for fn in (self._on_log, on_progress):
@@ -7811,17 +7975,33 @@ class Agent:
             return answer
 
     def _enter_chat_turn(self) -> None:
-        """原子地登记用户回合：若正在媒体休眠，先提前唤醒再计入 _turn_active。"""
-        early = False
-        with self._sleep_lock:
-            if self._media_sleep_depth > 0:
-                early = True
-            else:
-                self._turn_active += 1
-        if early:
-            self._end_media_sleep_early("user_chat")
+        """原子地登记用户回合：若正在媒体休眠/卸载/唤醒，先等待或提前唤醒。"""
+        counted = False
+        try:
+            early = False
             with self._sleep_lock:
                 self._turn_active += 1
+                counted = True
+                deadline = time.monotonic() + 180.0
+                while self._sleep_unloading > 0 or self._wake_in_progress > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._wake_cond.wait(min(rem, 5.0))
+                if self._media_sleep_depth > 0:
+                    early = True
+            if not early:
+                return
+            # 有媒体任务处于休眠：提前结束休眠并等（可能由另一路发起的）唤醒完成。
+            self._end_media_sleep_early("user_chat")
+            self._wait_media_wake()
+        except BaseException:
+            # 等待/早退期间被 KeyboardInterrupt/SystemExit 等中断时回滚回合计数，
+            # 否则 _turn_active 永久 >=1 会让后续 agent 媒体休眠失效。
+            if counted:
+                with self._sleep_lock:
+                    self._turn_active = max(0, self._turn_active - 1)
+            raise
 
     def chat(self, user_text: str, on_progress: Callable[[str], None] | None = None,
              images: list[Path] | None = None,
