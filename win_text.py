@@ -84,9 +84,9 @@ def _decode_oem_fallback(raw: bytes, cp: int) -> str | None:
     if oem > 0 and f"cp{oem}" not in fallbacks:
         fallbacks.append(f"cp{oem}")
     if cp > 0 or oem > 0:
-        fallbacks.append("mbcs")
-        # 仅在中文 GBK 系代码页下尝试 gbk，避免 cp1252/cp932 等被误解码成汉字。
+        # 仅在中文 GBK 系代码页下尝试 mbcs/gbk，避免 cp1252/cp932 等被误解码成汉字。
         if _gbk_family(cp) or _gbk_family(oem):
+            fallbacks.append("mbcs")
             fallbacks.append("gbk")
     else:
         # 非 Windows 上直接调用 helper（测试）时没有系统代码页。
