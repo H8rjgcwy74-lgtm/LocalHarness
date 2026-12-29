@@ -12110,14 +12110,16 @@ class SpeechAutoTests(Base):
         sp = tools["speak_text"]
         self.assertFalse(sp.invoke({"text": ""})["ok"])
         self.assertFalse(sp.invoke({"text": "BADWORD 秘密"})["ok"])
-        res = sp.invoke({"text": "你好，测试语音", "play": False})
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["backend"], "say")
-        self.assertEqual(seen, ["speech"])
-        declined = {t.name: t for t in hc.build_tools(
-            self.ws, env, allow_speech=True, speech_fn=speech_fn,
-            confirm_fn=lambda k, d: False)}
-        self.assertTrue(declined["speak_text"].invoke({"text": "你好"}).get("cancelled"))
+        with mock.patch.object(hc.config_store, "read_values",
+                               return_value={"TTS_ENGINE": "say"}):
+            res = sp.invoke({"text": "你好，测试语音", "play": False})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["backend"], "say")
+            self.assertEqual(seen, ["speech"])
+            declined = {t.name: t for t in hc.build_tools(
+                self.ws, env, allow_speech=True, speech_fn=speech_fn,
+                confirm_fn=lambda k, d: False)}
+            self.assertTrue(declined["speak_text"].invoke({"text": "你好"}).get("cancelled"))
 
     def test_probe_speech_matches_engine_and_cache_key_includes_model(self):
         import tts, backends
