@@ -12052,7 +12052,7 @@ class SpeechAutoTests(Base):
         with mock.patch.object(tts.shutil, "which",
                                side_effect=lambda n: "/usr/bin/afplay" if n == "afplay" else None):
             self.assertEqual(tts._player_cmd(pathlib.Path("/tmp/a.wav")),
-                             ["/usr/bin/afplay", "/tmp/a.wav"])
+                             ["/usr/bin/afplay", str(pathlib.Path("/tmp/a.wav"))])
         with mock.patch.object(tts.shutil, "which", return_value=None), \
                 mock.patch.object(tts.os, "name", "posix"):
             self.assertEqual(tts._player_cmd(pathlib.Path("/tmp/a.wav")), [])
