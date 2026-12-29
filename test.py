@@ -12220,5 +12220,305 @@ class SpeechAutoTests(Base):
             self.assertIn("say", gui._tts_probe_label.text)
 
 
+class AceStepAudioTests(Base):
+    def _official_result(self, file_ref, status=1):
+        return json.dumps({
+            "data": [{"task_id": "t1", "status": status,
+                      "result": json.dumps([{"file": file_ref, "status": status}])}],
+            "code": 200, "error": None}).encode()
+
+    def test_acestep_audio_official_result_file(self):
+        """官方 result[0].file 是 /v1/audio?path=...，扩展名要从 path 参数取。"""
+        import media_gen
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append((url, payload))
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                return self._official_result("/v1/audio?path=%2Fsrv%2Face%2Fout.wav")
+            if "/v1/audio" in url:
+                return b"x" * 2000
+            raise AssertionError(url)
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            p = media_gen.generate(
+                protocol="auto", base="http://127.0.0.1:8188", api_key="local",
+                model="", kind="audio", prompt="欢快的钢琴曲",
+                audio_base="http://127.0.0.1:8001",
+                audio_model="acestep-v15-turbo",
+                audio_duration=30, steps=8, seed=42,
+                out_dir=self.ws / "generated")
+        self.assertTrue(p.is_file())
+        self.assertEqual(p.stat().st_size, 2000)
+        self.assertEqual(p.suffix, ".wav")
+        self.assertEqual(calls[0][0], "http://127.0.0.1:8001/release_task")
+        self.assertEqual(calls[0][1]["prompt"], "欢快的钢琴曲")
+        self.assertEqual(calls[0][1]["model"], "acestep-v15-turbo")
+        self.assertEqual(calls[0][1]["audio_format"], "wav")
+        self.assertEqual(calls[0][1]["audio_duration"], 30.0)
+        self.assertEqual(calls[0][1]["inference_steps"], 8)
+        self.assertEqual(calls[0][1]["seed"], 42)
+        self.assertFalse(calls[0][1]["use_random_seed"])
+        self.assertEqual(calls[2][0],
+                         "http://127.0.0.1:8001/v1/audio?path=%2Fsrv%2Face%2Fout.wav")
+
+    def test_audio_ignores_media_protocol_and_empty_audio_base(self):
+        """MEDIA_PROTOCOL=comfyui 且 audio_base 为空时，仍强制走 ACE-Step 8001。"""
+        import media_gen
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append(url)
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                return self._official_result("/v1/audio?path=%2Fsrv%2Fout.mp3")
+            return b"x" * 2000
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            p = media_gen.generate(
+                protocol="comfyui", base="http://127.0.0.1:8188", api_key="",
+                model="", kind="audio", prompt="轻音乐", audio_base="",
+                out_dir=self.ws)
+        self.assertEqual(p.suffix, ".mp3")
+        self.assertEqual(calls[0], media_gen.ACESTEP_DEFAULT_BASE + "/release_task")
+        self.assertNotIn("8188", calls[0])
+
+    def test_audio_absolute_url_and_local_fallback(self):
+        """完整 /v1/audio URL 直接请求；下载失败时回退读服务端本地文件。"""
+        import urllib.parse
+        import media_gen
+        local = self.ws / "generated.mp3"
+        local.write_bytes(b"y" * 2000)
+        qpath = urllib.parse.quote(str(local), safe="")
+        full_url = "http://127.0.0.1:8001/v1/audio?path=" + qpath
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append(url)
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                return self._official_result(full_url)
+            raise OSError("download failed")
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            p = media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                   api_key="", model="", kind="audio", prompt="x",
+                                   out_dir=self.ws)
+        self.assertEqual(calls[2], full_url)
+        self.assertEqual(p.read_bytes(), local.read_bytes())
+
+    def test_acestep_audio_query_error_fails_fast(self):
+        """顶层 error / 非 200 code 立即报错，不当成排队中轮询。"""
+        import media_gen
+        for body in ({"error": "unauthorized", "code": 401},
+                     {"error": None, "code": 500, "data": []}):
+            calls = []
+            def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+                calls.append(url)
+                if url.endswith("/release_task"):
+                    return json.dumps({"data": {"task_id": "t1"}}).encode()
+                return json.dumps(body).encode()
+            with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                    mock.patch.object(media_gen.time, "sleep", return_value=None):
+                with self.assertRaises(media_gen.MediaError) as cm:
+                    media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                       api_key="", model="", kind="audio", prompt="x",
+                                       out_dir=self.ws)
+            self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+            self.assertEqual(len(calls), 2)
+
+    def test_acestep_audio_query_exception_cap(self):
+        """连续请求异常达到上限就报错，不无限重试。"""
+        import media_gen
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append(url)
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            raise OSError("connection reset")
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                   api_key="", model="", kind="audio", prompt="x",
+                                   out_dir=self.ws)
+        self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+        self.assertEqual(len(calls), 11)
+
+    def test_acestep_audio_failed_status_raises(self):
+        import media_gen
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t2"}}).encode()
+            return json.dumps({"data": [{"status": 2, "error": "oom"}]}).encode()
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen.generate(protocol="acestep", kind="audio",
+                                   base="http://127.0.0.1:8001", api_key="",
+                                   model="", prompt="x", out_dir=self.ws)
+        self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+
+    def test_run_media_audio_forces_acestep(self):
+        import harness_core as hc
+        import media_gen
+        agent = object.__new__(hc.Agent)
+        agent.ws = self.ws
+        agent._on_log = None
+        seen = {}
+        def fake_generate(**kw):
+            seen.update(kw)
+            return self.ws / "generated" / "acestep.mp3"
+        with mock.patch("harness_core.config_store.read_values", return_value={
+                "MEDIA_PROTOCOL": "comfyui",
+                "MEDIA_BASE_URL": "http://127.0.0.1:8188",
+                "MEDIA_AUDIO_BASE_URL": ""}), \
+                mock.patch.object(media_gen, "generate", side_effect=fake_generate):
+            rel = agent._run_media("轻音乐", "runid1", threading.Event(),
+                                   {"kind": "audio"})
+        self.assertEqual(rel, "generated/acestep.mp3")
+        self.assertEqual(seen["protocol"], "acestep")
+        self.assertEqual(seen["audio_base"], media_gen.ACESTEP_DEFAULT_BASE)
+        self.assertEqual(seen["kind"], "audio")
+
+    def test_generate_media_audio_kind_uses_acestep_confirm(self):
+        import harness_core as hc
+        seen = []
+        with mock.patch("harness_core.config_store.read_values", return_value={
+                "MEDIA_PROTOCOL": "comfyui",
+                "MEDIA_AUDIO_BASE_URL": "",
+                "MEDIA_AUDIO_MODEL": "acestep-v15-turbo"}):
+            tools = {t.name: t for t in hc.build_tools(
+                self.ws, hc.CloudBridge(self.ws), allow_media=True,
+                media_fn=lambda *a, **k: {"id": "rid1"},
+                confirm_fn=lambda k, d: seen.append((k, d)) or True)}
+            res = tools["generate_media"].invoke({"kind": "audio", "prompt": "轻音乐"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["kind"], "audio")
+            self.assertEqual(seen[0][0], "media")
+            self.assertIn("protocol=acestep", seen[0][1])
+            self.assertIn("127.0.0.1:8001", seen[0][1])
+
+    def test_acestep_rejects_foreign_audio_url(self):
+        """服务端返回非同源、非回环的下载 URL 必须拒绝（SSRF 防护）。"""
+        import media_gen
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append(url)
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                return self._official_result("http://192.168.1.10:8080/secret.wav")
+            raise AssertionError("should not fetch foreign URL: " + url)
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                   api_key="", model="", kind="audio", prompt="x",
+                                   out_dir=self.ws)
+        self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+        self.assertIn("host not allowed", cm.exception.params["detail"])
+        self.assertFalse(any("192.168.1.10" in u for u in calls))
+
+    def test_acestep_rejects_non_audio_local_fallback(self):
+        """无论 base 是否回环，服务端返回的非音频绝对路径都不得本地直读。"""
+        import urllib.parse
+        import media_gen
+        secret = self.ws / "id_rsa"
+        secret.write_bytes(b"SECRET_KEY_MUST_NOT_LEAK" * 100)
+        qpath = urllib.parse.quote(str(secret), safe="")
+        for audio_base in ("http://example.com:8001", ""):
+            calls = []
+            def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+                calls.append(url)
+                if url.endswith("/release_task"):
+                    return json.dumps({"data": {"task_id": "t1"}}).encode()
+                if url.endswith("/query_result"):
+                    return self._official_result("/v1/audio?path=" + qpath)
+                raise OSError("download failed")
+            with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                    mock.patch.object(media_gen.time, "sleep", return_value=None):
+                with self.assertRaises(media_gen.MediaError) as cm:
+                    media_gen.generate(protocol="acestep",
+                                       base="http://127.0.0.1:8001",
+                                       api_key="", model="", kind="audio",
+                                       prompt="x", audio_base=audio_base,
+                                       out_dir=self.ws)
+            self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+        generated = self.ws / "generated"
+        self.assertFalse(generated.exists() and any(
+            b"SECRET_KEY_MUST_NOT_LEAK" in p.read_bytes() for p in generated.iterdir()))
+
+    def test_acestep_rejects_loopback_url_from_remote_base(self):
+        """远程 ACE-Step 不能把客户端引向本机其他端口；127. 前缀域名也不算回环。"""
+        import media_gen
+        self.assertFalse(media_gen._acestep_loopback("127.evil.com"))
+        self.assertTrue(media_gen._acestep_loopback("127.0.0.1"))
+        self.assertTrue(media_gen._acestep_loopback("::1"))
+        self.assertTrue(media_gen._acestep_loopback("localhost"))
+        for base, ref in (
+                ("http://example.com:8001", "http://127.0.0.1:8188/secret.wav"),
+                ("http://127.0.0.1:8001", "http://127.0.0.1:8188/secret.wav"),
+                ("http://127.0.0.1:8001", "https://127.0.0.1:8001/secret.wav")):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen._acestep_download(base, ref)
+            self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+
+    def test_acestep_release_http_error_classified_as_failed(self):
+        """release_task 的 4xx 校验错误报 acestep_failed 并带服务端详情。"""
+        import io
+        import urllib.error
+        import media_gen
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            raise urllib.error.HTTPError(
+                url, 422, "Unprocessable Entity", {},
+                io.BytesIO(b'{"error":"audio_duration out of range"}'))
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                   api_key="", model="", kind="audio", prompt="x",
+                                   out_dir=self.ws)
+        self.assertEqual(cm.exception.key, "media.err.acestep_failed")
+        self.assertIn("422", cm.exception.params["detail"])
+        self.assertIn("audio_duration out of range", cm.exception.params["detail"])
+
+    def test_acestep_cancel_before_download(self):
+        """轮询完成后、下载前若已取消，不得发起下载。"""
+        import media_gen
+        cancel = threading.Event()
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append(url)
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                cancel.set()
+                return self._official_result("/v1/audio?path=%2Fsrv%2Fout.wav")
+            raise AssertionError("should not download after cancel: " + url)
+        with mock.patch.object(media_gen, "_req", side_effect=fake_req), \
+                mock.patch.object(media_gen.time, "sleep", return_value=None):
+            with self.assertRaises(media_gen.MediaError) as cm:
+                media_gen.generate(protocol="acestep", base="http://127.0.0.1:8001",
+                                   api_key="", model="", kind="audio", prompt="x",
+                                   out_dir=self.ws, cancel=cancel)
+        self.assertEqual(cm.exception.key, "media.err.cancelled")
+        self.assertFalse(any("/v1/audio" in u for u in calls))
+
+    def test_file_bridge_recognizes_audio(self):
+        import file_bridge
+        p = self.ws / "workspace" / "generated" / "song.mp3"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"z" * 1200)
+        before = file_bridge.snapshot_media(self.ws)
+        self.assertIn("workspace/generated/song.mp3", before)
+        self.assertEqual(file_bridge.new_media_since(self.ws, {}),
+                         ["workspace/generated/song.mp3"])
+        paths = file_bridge.find_media_paths(self.ws, "生成好了 <workspace/generated/song.mp3>")
+        self.assertEqual(paths, [p.resolve()])
+        arts = file_bridge.list_artifacts(self.ws)
+        self.assertTrue(arts and arts[0]["is_audio"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

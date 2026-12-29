@@ -56,7 +56,7 @@ By default there is exactly one outbound tool channel for the agent: **the restr
 | Code execution `run_bash` / `run_cmd` / `run_python` / `spawn_job` | Off | Per-call confirmation, keyword and source gates, environment scrubbing + exec sandbox; the shell itself can still reach the network |
 | MCP (BETA) | Off | Only checked tools are registered, per-call confirmation, results untrusted, environment scrubbing + main sandbox (`follow` by default) |
 | DSH plugins (BETA) | Off | Separate Node sidecar, only plugin tools registered, per-call confirmation, environment scrubbing + path scope control |
-| Media generation | Off (`HARNESS_ALLOW_MEDIA=0`) | When enabled, the agent can submit background image/video tasks via `generate_media`; confirmed per call; results return to the originating session via inbox; a remote Base URL receives the prompt |
+| Media generation | Off (`HARNESS_ALLOW_MEDIA=0`) | When enabled, the agent can submit background image/video/music tasks via `generate_media`; confirmed per call; results return to the originating session via inbox; a remote Base URL receives the prompt |
 | Speech synthesis | Off (`HARNESS_ALLOW_SPEECH=0`) | When enabled, the agent can call `speak_text` to synthesize audio per call and return its file path; confirmed per call; no auto-play; user-initiated read-aloud still available |
 | Full file access / skill creation / backend control | Off | Per-call confirmation; each has its own limits, see "Security and permissions" |
 
@@ -259,11 +259,13 @@ With "Generate media directly" checked, the input **bypasses the language model*
 - Optional **Chroma1-HD** (~14.4 GB total, no extra plugins): `Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`. Set "Settings → Media → Model" to the Chroma filename and image / image-to-image use the Chroma workflow automatically (on a 24G Mac, 512² takes ~4–5 min and 1024² ~15–20 min; timeout at least 1800 s). SDXL checkpoints are text-to-image only; the OpenAI-compatible protocol has no such limit.
 - Video presets use the official Wan 2.1 1.3B workflows; other model families require editing the workflow in `media_gen.py`. Video is fixed at 832×480, 33 frames (16fps, ~2 seconds).
 
-**Inputs**: type (image / image-to-image / video / image-to-video; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
+**Music generation (ACE-Step 1.5)**: requires the official REST runner (`ACE-Step/ACE-Step-1.5`; set `ACESTEP_CHECKPOINTS_DIR` in its `.env` to the weights directory, then `uv run acestep-api` on port 8001). Point "Settings → Media → ACE-Step API URL" to it; Music kind / `generate_media(kind="audio")` always uses the `acestep` protocol.
+
+**Inputs**: type (image / image-to-image / video / image-to-video / music; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
 
 **Outputs, failures and safety**: outputs go to `workspace/generated/` with suffixes on name collisions; results preview inline (image thumbnails, clickable video chips, right-click Save As). User submission writes one notice; only on success are the user message and `Generated: <path>` written to the session; failures show the reason in chat without writing session/history; cancellation removes the task from the ComfyUI queue and interrupts it. Results go to the originating session, never another. If the Base URL is remote, prompts are sent to that machine—this is user-configured egress not governed by the `ask_cloud` gate.
 
-**Agent-initiated generation (optional, off by default)**: enable "Security → Permissions → Allow the agent to generate media" or `HARNESS_ALLOW_MEDIA=1` to register `generate_media(kind, prompt, input_image="", steps=0, seed=0)`. `kind` is `image` / `i2i` / `video` / `i2v`; every call needs GUI confirmation, the prompt passes the keyword gate, and input images follow file-path rules. The tool only submits a background `media` task and returns a `run_id`; on success/failure/cancellation the result returns to the **originating session** inbox as `[MEDIA_RESULT_<nonce>]`, so the main agent can reply or revise and generate again—enabling multimodal models to inspect and iterate. Agent-initiated tasks also honor `MEDIA_SLEEP_LLM`: the local model is unloaded only when the current turn is the sole waiter and there are no other concurrent turns, background tasks or pending inbox results; the model is woken before the turn resumes after media completes.
+**Agent-initiated generation (optional, off by default)**: enable "Security → Permissions → Allow the agent to generate media" or `HARNESS_ALLOW_MEDIA=1` to register `generate_media(kind, prompt, input_image="", steps=0, seed=0)`. `kind` is `image` / `i2i` / `video` / `i2v` / `audio` (`audio` uses ACE-Step 1.5 music generation); every call needs GUI confirmation, the prompt passes the keyword gate, and input images follow file-path rules. The tool only submits a background `media` task and returns a `run_id`; on success/failure/cancellation the result returns to the **originating session** inbox as `[MEDIA_RESULT_<nonce>]`, so the main agent can reply or revise and generate again—enabling multimodal models to inspect and iterate. Agent-initiated tasks also honor `MEDIA_SLEEP_LLM`: the local model is unloaded only when the current turn is the sole waiter and there are no other concurrent turns, background tasks or pending inbox results; the model is woken before the turn resumes after media completes.
 
 ## Read-aloud (TTS)
 
@@ -519,9 +521,10 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 
 | Variable | Default / notes |
 |---|---|
-| `MEDIA_PROTOCOL` | `auto` (`auto`/`comfyui`/`openai`) |
+| `MEDIA_PROTOCOL` | `auto` (`auto`/`comfyui`/`openai`/`acestep`; `kind=audio` always uses `acestep`) |
 | `MEDIA_BASE_URL` / `MEDIA_MODEL` / `MEDIA_API_KEY` | `http://127.0.0.1:8188` / `sdxl_lightning_4step.safetensors` / `local` |
 | `MEDIA_VIDEO_BASE_URL` / `MEDIA_VIDEO_MODEL` / `MEDIA_I2V_MODEL` | `http://127.0.0.1:8188` / `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B` |
+| `MEDIA_AUDIO_BASE_URL` / `MEDIA_AUDIO_MODEL` / `MEDIA_AUDIO_DURATION` | `http://127.0.0.1:8001` / `acestep-v15-turbo` / empty (ACE-Step 1.5 music) |
 | `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |
 | `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
 | `MEDIA_SLEEP_LLM` | `0` (sleep the local model during media; needs the `lms` CLI) |

@@ -18,11 +18,14 @@ from typing import Any
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff"}
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".webm", ".mkv", ".m4v"}
-MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
-# 匹配消息里出现的图片/视频路径（相对或绝对），支持空格用 <...> 包裹
+AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".opus", ".aac", ".m4a"}
+MEDIA_EXT = IMAGE_EXT | VIDEO_EXT | AUDIO_EXT
+_MEDIA_SUFFIXES = ("png|jpe?g|gif|webp|bmp|tiff|mp4|mov|avi|webm|mkv|m4v|"
+                   "mp3|wav|flac|ogg|opus|aac|m4a")
+# 匹配消息里出现的图片/视频/音频路径（相对或绝对），支持空格用 <...> 包裹
 _IMG_RE = re.compile(
-    r"(?:<([^>]+?\.(?:png|jpe?g|gif|webp|bmp|tiff|mp4|mov|avi|webm|mkv|m4v))>|"
-    r"([^\s，,；;）)]+?\.(?:png|jpe?g|gif|webp|bmp|tiff|mp4|mov|avi|webm|mkv|m4v)))", re.I)
+    r"(?:<([^>]+?\.(?:" + _MEDIA_SUFFIXES + r"))>|"
+    r"([^\s，,；;）)]+?\.(?:" + _MEDIA_SUFFIXES + r")))", re.I)
 
 
 def _log(audit: Any, event: str, data: dict):
@@ -69,6 +72,7 @@ def upload_files(ws: Path, sources: list[str], audit: Any = None,
             "mime": mimetypes.guess_type(dst.name)[0] or "application/octet-stream",
             "is_image": dst.suffix.lower() in IMAGE_EXT,
             "is_video": dst.suffix.lower() in VIDEO_EXT,
+            "is_audio": dst.suffix.lower() in AUDIO_EXT,
         }
         uploaded.append(info)
         _log(audit, "file.upload", {"name": info["name"],
@@ -114,6 +118,7 @@ def list_artifacts(ws: Path, limit: int = 300) -> list[dict]:
                 "mtime": st.st_mtime,
                 "is_image": p.suffix.lower() in IMAGE_EXT,
                 "is_video": p.suffix.lower() in VIDEO_EXT,
+                "is_audio": p.suffix.lower() in AUDIO_EXT,
             })
     items.sort(key=lambda x: x["mtime"], reverse=True)
     return items[:limit]

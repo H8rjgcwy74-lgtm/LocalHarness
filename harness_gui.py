@@ -3011,7 +3011,8 @@ class HarnessGUI:
         self._media_kinds = [(t("media.kind.image"), "image"),
                              (t("media.kind.i2i"), "i2i"),
                              (t("media.kind.video"), "video"),
-                             (t("media.kind.i2v"), "i2v")]
+                             (t("media.kind.i2v"), "i2v"),
+                             (t("media.kind.audio"), "audio")]
         ttk.Checkbutton(tools, text=t("media.mode"), variable=self.media_var,
                         style="Settings.TCheckbutton",
                         command=self._toggle_media_mode).pack(side="right", padx=(0, 8))
@@ -3492,6 +3493,11 @@ class HarnessGUI:
         fldM(t("field.media_i2v_model"), "MEDIA_I2V_MODEL")
         fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP")
         fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE")
+        # 音乐生成（ACE-Step 1.5 REST API）
+        secM(t("section.media_audio"))
+        fldM(t("field.media_audio_base"), "MEDIA_AUDIO_BASE_URL")
+        fldM(t("field.media_audio_model"), "MEDIA_AUDIO_MODEL")
+        fldM(t("field.media_audio_duration"), "MEDIA_AUDIO_DURATION")
         fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
@@ -8060,29 +8066,34 @@ class HarnessGUI:
         for p in file_bridge.find_media_paths(self.ws, text):
             self._media_ph_seq = getattr(self, "_media_ph_seq", 0) + 1
             tag = f"img_{self._media_ph_seq}"
-            is_video = p.suffix.lower() in file_bridge.VIDEO_EXT
+            ext = p.suffix.lower()
+            is_image = ext in file_bridge.IMAGE_EXT
+            is_audio = ext in file_bridge.AUDIO_EXT
+            chip_key = ("audio.chip" if is_audio else
+                        "video.chip" if ext in file_bridge.VIDEO_EXT else
+                        "media.image_chip")
             self.chat.insert("end", "\n", "system")
             if lazy:
-                label = (t("video.chip", name=p.name) if is_video
-                         else t("media.image_chip", name=p.name))
+                label = t(chip_key, name=p.name)
                 self.chat.insert("end", "  " + label + "  ", tag)
                 self.chat.insert("end", "\n")
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
                                         background=CHIP_BG,
                                         font=(UI_FONT, 10, "bold"))
-                if is_video:
-                    self.chat.tag_bind(tag, "<Button-1>",
-                                       lambda e, path=p: _open_path(path))
-                else:
+                if is_image:
                     self.chat.tag_bind(tag, "<Button-1>",
                                        lambda e, tg=tag, path=p:
                                        self._expand_lazy_image(tg, path))
+                else:
+                    # 视频/音频用系统播放器打开
+                    self.chat.tag_bind(tag, "<Button-1>",
+                                       lambda e, path=p: _open_path(path))
                 self.chat.tag_bind(tag, "<Button-3>",
                                    lambda e, path=p: self._save_media(path))
                 continue
-            if is_video:
-                # 视频无法用 PIL 抽帧，显示可点击的文件标签
-                self.chat.insert("end", "  " + t("video.chip", name=p.name) + "  ", tag)
+            if not is_image:
+                # 视频/音频无法用 PIL 抽帧，显示可点击的文件标签
+                self.chat.insert("end", "  " + t(chip_key, name=p.name) + "  ", tag)
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
                                         background=CHIP_BG,
                                         font=(UI_FONT, 10, "bold"))
@@ -10002,8 +10013,9 @@ class HarnessGUI:
             self.entry.delete("1.0", "end")
             return
         self.entry.delete("1.0", "end")
-        # 从消息里提取图片/视频路径：多模态模型直接看，纯文本模型自动降级为路径文字
-        images = file_bridge.find_media_paths(self.ws, text)
+        # 只把图片作为多模态附件送模型；视频/音频交给媒体芯片展示
+        images = [p for p in file_bridge.find_media_paths(self.ws, text)
+                  if p.suffix.lower() in file_bridge.IMAGE_EXT]
         self._begin_turn(sid, text, images)
 
     def _show_stop(self):
@@ -10050,7 +10062,7 @@ class HarnessGUI:
             error_log.swallow("harness_gui.HarnessGUI._toggle_media_mode", e)
 
     # 各类型的推荐步数：图 = SDXL Lightning 的 4 步；视频 = Wan 的 12 步
-    MEDIA_DEFAULT_STEPS = {"image": 4, "i2i": 26, "video": 12, "i2v": 12}
+    MEDIA_DEFAULT_STEPS = {"image": 4, "i2i": 26, "video": 12, "i2v": 12, "audio": 8}
 
     def _on_media_kind_change(self, event=None):
         """切换图片/视频时把步数带到该类默认值；用户手填过就保持不动。"""

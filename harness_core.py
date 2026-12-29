@@ -4210,10 +4210,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
         def generate_media(kind: str = "image", prompt: str = "",
                            input_image: str = "", steps: int = 0,
                            seed: int = 0) -> dict:
-            """Submit an IMAGE or VIDEO generation task in the BACKGROUND.
+            """Submit an IMAGE, VIDEO or MUSIC generation task in the BACKGROUND.
 
             kind: image (text-to-image), i2i (image-to-image), video (text-to-video),
-            or i2v (image-to-video). input_image is required for i2i/i2v and may be a
+            i2v (image-to-video), or audio (text-to-music via ACE-Step 1.5).
+            input_image is required for i2i/i2v and may be a
             workspace path (or an accessible path when full access is enabled).
             steps=0 uses the configured/default step count; seed=0 means random.
             Returns a run_id immediately; the result arrives in your inbox as a
@@ -4227,11 +4228,13 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 "image_to_image": "i2i", "image-to-image": "i2i",
                 "text_to_video": "video", "text-to-video": "video",
                 "image_to_video": "i2v", "image-to-video": "i2v",
+                "music": "audio", "text_to_music": "audio",
+                "text-to-music": "audio", "text-to-audio": "audio",
             }
             k = aliases.get(k, k)
-            if k not in ("image", "i2i", "video", "i2v"):
+            if k not in ("image", "i2i", "video", "i2v", "audio"):
                 return {"ok": False,
-                        "error": "kind must be image, i2i, video or i2v"}
+                        "error": "kind must be image, i2i, video, i2v or audio"}
             p_text = str(prompt or "").strip()
             if not p_text:
                 return {"ok": False, "error": "prompt is empty"}
@@ -4279,7 +4282,15 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return _kw_block(hit, "generate_media", "prompt")
             vals = _backend_vals()
             proto = str(vals.get("MEDIA_PROTOCOL") or "auto").strip().lower() or "auto"
-            if k in ("video", "i2v"):
+            if k == "audio":
+                # 音乐生成固定走 ACE-Step 1.5，不受 MEDIA_PROTOCOL 影响；
+                # 空地址时用默认 8001，与实际执行地址保持一致
+                import media_gen
+                proto = "acestep"
+                base = (str(vals.get("MEDIA_AUDIO_BASE_URL") or "").strip()
+                        or media_gen.ACESTEP_DEFAULT_BASE)
+                model = str(vals.get("MEDIA_AUDIO_MODEL") or "acestep-v15-turbo")
+            elif k in ("video", "i2v"):
                 base = (str(vals.get("MEDIA_VIDEO_BASE_URL") or "").strip()
                         or str(vals.get("MEDIA_BASE_URL") or ""))
                 v_model = str(vals.get("MEDIA_I2V_MODEL" if k == "i2v"
@@ -6051,14 +6062,15 @@ class Agent:
         if self.allow_media:
             prompt += (
                 "\n[MEDIA GENERATION]\n"
-                "Tool generate_media submits an image/video generation task in the "
-                "background (kinds: image, i2i, video, i2v). It returns a run_id "
+                "Tool generate_media submits an image/video/music generation task in the "
+                "background (kinds: image, i2i, video, i2v, audio). It returns a run_id "
                 "immediately and does not block; each call needs the user's GUI "
-                "confirmation and uses the media backend configured in Settings → Media. "
+                "confirmation and uses the media backend configured in Settings → Media "
+                "(kind=audio uses the ACE-Step 1.5 API). "
                 "The result arrives later in this session's inbox as a [MEDIA_RESULT_*] "
                 "block with the generated path or a failure/cancel reason. You may call "
                 "it multiple times or revise the prompt/input image after inspecting a "
-                "result; do not claim an image/video was generated until the result "
+                "result; do not claim an image/video/audio was generated until the result "
                 "arrives. Use backend_status to check whether ComfyUI is running.\n"
             )
         if self.allow_speech:
@@ -7188,8 +7200,9 @@ class Agent:
                 error_log.swallow("harness_core.Agent._run_media", e)
         try:
             vals = config_store.read_values()
+            is_audio = str(kind or "").strip().lower() == "audio"
             path = media_gen.generate(
-                protocol=vals.get("MEDIA_PROTOCOL") or "comfyui",
+                protocol="acestep" if is_audio else (vals.get("MEDIA_PROTOCOL") or "comfyui"),
                 base=vals.get("MEDIA_BASE_URL") or "http://127.0.0.1:8188",
                 api_key=vals.get("MEDIA_API_KEY") or "",
                 model=vals.get("MEDIA_MODEL") or "sdxl_lightning_4step.safetensors",
@@ -7201,6 +7214,10 @@ class Agent:
                 openai_edit_path=vals.get("MEDIA_OPENAI_EDIT_PATH") or "/images/edits",
                 openai_video_path=vals.get("MEDIA_OPENAI_VIDEO_PATH") or "/videos/generations",
                 openai_status_path=vals.get("MEDIA_OPENAI_STATUS_PATH") or "/videos",
+                audio_base=(vals.get("MEDIA_AUDIO_BASE_URL") or "").strip()
+                           or media_gen.ACESTEP_DEFAULT_BASE,
+                audio_model=vals.get("MEDIA_AUDIO_MODEL") or "",
+                audio_duration=vals.get("MEDIA_AUDIO_DURATION") or 0,
                 kind=kind, prompt=prompt, image=image,
                 steps=int(payload.get("steps") or 0),
                 seed=payload.get("seed"),

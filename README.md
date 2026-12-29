@@ -69,7 +69,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 | 代码执行 `run_bash` / `run_cmd` / `run_python` / `spawn_job` | 关 | 逐条确认、关键词与源码闸门、环境清洗 + 执行沙箱；shell 本身仍可联网 |
 | MCP（BETA） | 关 | 只注册勾选工具、逐次确认、结果不可信、环境清洗 + 跟随主沙箱（默认 `follow`） |
 | DSH 插件（BETA） | 关 | 独立 Node sidecar、只注册插件工具、逐次确认、环境清洗 + 路径范围控制 |
-| 媒体生成 | 关（`HARNESS_ALLOW_MEDIA=0`） | 开启后 agent 可用 `generate_media` 提交图片/视频后台任务；每次确认；结果经 inbox 回到发起会话；若 Base URL 指向远程，提示词会发送到那台机器 |
+| 媒体生成 | 关（`HARNESS_ALLOW_MEDIA=0`） | 开启后 agent 可用 `generate_media` 提交图片/视频/音乐后台任务；每次确认；结果经 inbox 回到发起会话；若 Base URL 指向远程，提示词会发送到那台机器 |
 | 语音合成 | 关（`HARNESS_ALLOW_SPEECH=0`） | 开启后 agent 可用 `speak_text` 按次合成音频并返回文件路径；每次确认；不自动播放；仍支持用户主动朗读 |
 | 全文件访问 / 新建技能 / 后端控制 | 关 | 逐次确认；各有独立限制，见「安全与权限」 |
 
@@ -272,11 +272,13 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 - 可选 **Chroma1-HD**（约 14.4 GB，不需要额外插件）：`Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`。把「设置 → 媒体 → 模型」改成 Chroma 文件名后，图片与图生图自动走 Chroma 工作流（24G Mac 上 512² 约 4–5 分钟、1024² 约 15–20 分钟，超时至少 1800 秒）。SDXL checkpoint 只能文生图；OpenAI 兼容协议无此限制。
 - 视频预设是官方 Wan 2.1 1.3B 两套工作流；换其它模型族需修改 `media_gen.py` 的工作流。视频固定 832×480、33 帧（16fps，约 2 秒）。
 
-**输入件**：类型（图片 / 图生图 / 视频 / 图生视频；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
+**音乐生成（ACE-Step 1.5）**：另需启动官方 REST 运行器（`ACE-Step/ACE-Step-1.5` 仓库，`uv sync --frozen` 后在 `.env` 设 `ACESTEP_CHECKPOINTS_DIR` 指向已下载权重目录，再 `uv run acestep-api`，默认监听 `127.0.0.1:8001`）。把「设置 → 媒体 → ACE-Step 接口地址」填为该地址即可；选「音乐」类型或 `generate_media(kind="audio")` 走 `/release_task` → `/query_result` → `/v1/audio`，固定使用 acestep 协议，不受 `MEDIA_PROTOCOL` 影响；输出 WAV（不依赖系统 ffmpeg），提示词发往该本地服务。
+
+**输入件**：类型（图片 / 图生图 / 视频 / 图生视频 / 音乐；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
 
 **产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。用户提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
 
-**Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v`；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务同样遵守 `MEDIA_SLEEP_LLM`：仅当当前回合独自等待结果、没有其它并发回合 / 后台任务 / 待处理 inbox 结果时才休眠；媒体完成后先唤醒本地模型再恢复推理。
+**Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v` / `audio`（`audio` 走 ACE-Step 1.5 音乐生成）；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务同样遵守 `MEDIA_SLEEP_LLM`：仅当当前回合独自等待结果、没有其它并发回合 / 后台任务 / 待处理 inbox 结果时才休眠；媒体完成后先唤醒本地模型再恢复推理。
 
 ## 语音朗读
 
@@ -532,9 +534,10 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 
 | 变量 | 默认 / 说明 |
 |---|---|
-| `MEDIA_PROTOCOL` | `auto`（`auto`/`comfyui`/`openai`） |
+| `MEDIA_PROTOCOL` | `auto`（`auto`/`comfyui`/`openai`/`acestep`；`kind=audio` 固定 `acestep`） |
 | `MEDIA_BASE_URL` / `MEDIA_MODEL` / `MEDIA_API_KEY` | `http://127.0.0.1:8188` / `sdxl_lightning_4step.safetensors` / `local` |
 | `MEDIA_VIDEO_BASE_URL` / `MEDIA_VIDEO_MODEL` / `MEDIA_I2V_MODEL` | `http://127.0.0.1:8188` / `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B` |
+| `MEDIA_AUDIO_BASE_URL` / `MEDIA_AUDIO_MODEL` / `MEDIA_AUDIO_DURATION` | `http://127.0.0.1:8001` / `acestep-v15-turbo` / 空（ACE-Step 1.5 音乐生成） |
 | `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |
 | `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
 | `MEDIA_SLEEP_LLM` | `0`（媒体期间休眠本地模型，需 `lms` CLI） |
@@ -612,7 +615,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | 允许执行 | `run_bash`（POSIX）/ `run_cmd`（Windows）/ `run_python` | 每次调用 GUI 确认；可配沙箱 |
 | 允许新建技能 | `create_skill` | 只能新建，不能覆盖已有 skill、不能写 `.trusted` |
 | 允许抓取网页 | `web_fetch` / `compare_file_with_url` | 仅公网 http(s)，见安全说明 |
-| 允许媒体生成 | `generate_media` | 提交图片/视频后台任务；每次确认；结果以 `[MEDIA_RESULT_*]` 回到 inbox |
+| 允许媒体生成 | `generate_media` | 提交图片/视频/音乐后台任务；每次确认；结果以 `[MEDIA_RESULT_*]` 回到 inbox |
 | 允许 MCP / DSH | `mcp_<server>_<tool>` / `dsh_<plugin>_<tool>` | 只含你启用的工具，每次确认 |
 | 后台 | `spawn_child` / `spawn_job` / `set_alarm` / `list_alarms` / `cancel_alarm` / `ask_user` | 后台子代理、后台命令、定时闹钟、决策卡 |
 | 记忆 | `save_memory` / `update_memory` / `forget_memory` / `load_memory` / `search_memory` | 跨会话长期记忆 |

@@ -6,6 +6,7 @@ from __future__ import annotations
 import error_log
 
 import base64
+import ipaddress
 import json
 import time
 import urllib.error
@@ -507,6 +508,214 @@ def _openai_video(base, key, model, prompt, *, image: Path | None,
     raise MediaError("media.err.timeout", seconds=int(timeout))
 
 
+_ACESTEP_AUDIO_EXT = {".mp3", ".wav", ".flac", ".ogg", ".opus", ".aac", ".m4a"}
+ACESTEP_DEFAULT_BASE = "http://127.0.0.1:8001"
+
+
+def _acestep_result_ref(item: dict) -> str:
+    """从 /query_result 的单个任务对象里取音频引用。
+
+    官方格式：item["result"] 是 JSON 字符串，解析后元素含
+    ``{"file": "/v1/audio?path=...", "status": 1, ...}``。
+    同时兼容历史/第三方响应里的 audio_paths、first_audio_path 与顶层 file。
+    """
+    candidates: list[str] = []
+    try:
+        res = json.loads(item.get("result") or "[]")
+        if isinstance(res, dict):
+            res = [res]
+        if isinstance(res, list):
+            for r in res:
+                if not isinstance(r, dict):
+                    continue
+                for key in ("file", "first_audio_path"):
+                    if r.get(key):
+                        candidates.append(str(r[key]))
+                paths = r.get("audio_paths") or []
+                if paths:
+                    candidates.append(str(paths[0]))
+    except Exception as e:
+        error_log.swallow("media_gen._acestep_audio.result", e)
+    if item.get("file"):
+        candidates.append(str(item["file"]))
+    for c in candidates:
+        if c.strip():
+            return c.strip()
+    return ""
+
+
+def _acestep_loopback(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _url_port(u: urllib.parse.ParseResult) -> int:
+    return u.port or (443 if u.scheme == "https" else 80)
+
+
+def _acestep_download(base: str, ref: str) -> tuple[str, str, str]:
+    """把官方音频引用解析成 (下载 URL, 允许的本地回退路径, 扩展名)。
+
+    ref 可能是：
+      * ``/v1/audio?path=%2Ftmp%2Fx.wav`` —— 官方相对 URL（最常见）
+      * ``http://host:8001/v1/audio?path=...`` —— 完整 URL
+      * ``/tmp/x.mp3`` / ``C:\\x.mp3`` —— 服务端本地路径
+
+    安全边界（服务端响应不可信）：
+      * 完整 URL 的 origin 必须与 base 一致，或指向回环地址，避免被当成 SSRF 跳板；
+      * 仅在 base 为回环地址且路径为音频后缀时才允许本地直读回退，
+        防止远程/恶意服务借 ``path`` 把本机任意文件拷进 workspace。
+    """
+    parsed = urllib.parse.urlparse(ref)
+    base_u = urllib.parse.urlparse(base)
+    qs = urllib.parse.parse_qs(parsed.query)
+    qpath = urllib.parse.unquote((qs.get("path") or [""])[0])
+    is_audio_endpoint = parsed.path.rstrip("/") in ("/v1/audio", "v1/audio")
+    if parsed.scheme in ("http", "https"):
+        same_origin = (parsed.scheme, parsed.netloc.lower()) == (
+            base_u.scheme, base_u.netloc.lower())
+        both_loopback_same_port = (
+            parsed.scheme == base_u.scheme
+            and _acestep_loopback(base_u.hostname or "")
+            and _acestep_loopback(parsed.hostname or "")
+            and _url_port(parsed) == _url_port(base_u))
+        if not (same_origin or both_loopback_same_port):
+            raise MediaError("media.err.acestep_failed",
+                             detail="audio URL host not allowed")
+        url = ref
+    elif is_audio_endpoint or "path=" in parsed.query:
+        url = base + (ref if ref.startswith("/") else "/" + ref)
+    else:
+        url = base + "/v1/audio?path=" + urllib.parse.quote(ref, safe="")
+    local = qpath if qpath else ("" if is_audio_endpoint else ref)
+    local = urllib.parse.unquote(local or "")
+    ext = Path(local or parsed.path).suffix.lower()
+    if ext not in _ACESTEP_AUDIO_EXT:
+        ext = ".mp3"
+    # 本地直读只在本机 ACE-Step + 音频路径下放行
+    if not (_acestep_loopback(base_u.hostname or "")
+            and Path(local).suffix.lower() in _ACESTEP_AUDIO_EXT):
+        local = ""
+    return url, local, ext
+
+
+def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
+                   duration: float = 0, steps: int = 0, seed: int | None = None,
+                   out_dir: Path,
+                   on_progress: Callable[[str], None] | None = None,
+                   cancel=None, timeout: float | None = None) -> Path:
+    """ACE-Step 1.5 REST API（acestep-api）：/release_task → 轮询 /query_result → /v1/audio。"""
+    base = (base or "").strip().rstrip("/")
+    if not base:
+        raise MediaError("media.err.no_base")
+    key = (api_key or "").strip()
+    auth = {"Authorization": f"Bearer {key}"} if key and key != "local" else {}
+    if timeout is None:
+        timeout = 600
+    # WAV 由 soundfile 直接写出，不依赖系统 ffmpeg（MP3/AAC/Opus 需要 ffmpeg）
+    payload = {"prompt": prompt, "audio_format": "wav"}
+    if model:
+        payload["model"] = model
+    if duration and duration > 0:
+        payload["audio_duration"] = float(duration)
+    if steps and steps > 0:
+        payload["inference_steps"] = int(steps)
+    if seed is not None and seed >= 0:
+        payload["seed"] = int(seed)
+        payload["use_random_seed"] = False
+    else:
+        payload["use_random_seed"] = True
+    try:
+        raw = _req(base + "/release_task", payload, headers=auth, timeout=30)
+        resp = json.loads(raw.decode() or "{}")
+    except urllib.error.HTTPError as e:
+        # 服务可达但请求被拒（400/422 等），要把服务端错误显示出来，别报“连不上”
+        try:
+            body = e.read().decode(errors="replace").strip()[:200]
+        except Exception:
+            body = ""
+        raise MediaError("media.err.acestep_failed",
+                         detail=f"HTTP {e.code}: {body or e.reason}")
+    except Exception as e:
+        raise MediaError("media.err.acestep_unreachable", base=base,
+                         detail=f"{type(e).__name__}: {str(e)[:160]}")
+    if resp.get("error"):
+        raise MediaError("media.err.acestep_failed", detail=str(resp["error"])[:200])
+    task_id = str(((resp.get("data") or {}).get("task_id")) or "")
+    if not task_id:
+        raise MediaError("media.err.acestep_failed", detail="no task_id")
+    if on_progress:
+        on_progress(f"ACE-Step 已提交任务 {task_id[:10]}")
+
+    deadline = time.monotonic() + float(timeout or 600)
+    ref = ""
+    fails = 0
+    while True:
+        if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            raise MediaError("media.err.cancelled")
+        if time.monotonic() > deadline:
+            raise MediaError("media.err.timeout", seconds=int(timeout or 600))
+        try:
+            raw = _req(base + "/query_result", {"task_id_list": [task_id]},
+                       headers=auth, timeout=30)
+            q = json.loads(raw.decode() or "{}")
+        except Exception as e:
+            fails += 1
+            if fails >= 10:
+                raise MediaError("media.err.acestep_failed",
+                                 detail=f"query failed {fails} times: {str(e)[:120]}")
+            error_log.swallow("media_gen._acestep_audio.query", e)
+            time.sleep(1.5)
+            continue
+        fails = 0
+        # 顶层错误 / 非 200 码要立即报出，别当成“排队中”一直轮询到超时
+        if q.get("error"):
+            raise MediaError("media.err.acestep_failed", detail=str(q["error"])[:200])
+        code = q.get("code")
+        if code is not None and str(code) not in ("200", "0"):
+            raise MediaError("media.err.acestep_failed", detail=f"query code={code}")
+        items = q.get("data") or []
+        item = items[0] if items and isinstance(items[0], dict) else {}
+        status = int(item.get("status") or 0)
+        if status == 2:
+            detail = str(item.get("error") or item.get("stage") or "failed")[:200]
+            raise MediaError("media.err.acestep_failed", detail=detail)
+        if status == 1:
+            ref = _acestep_result_ref(item)
+            if not ref:
+                raise MediaError("media.err.acestep_failed", detail="completed without audio")
+            break
+        time.sleep(1.5)
+
+    url, local, ext = _acestep_download(base, ref)
+    if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+        raise MediaError("media.err.cancelled")
+    # 优先走官方 /v1/audio 下载（服务端路径，也可跨机），失败再试受限的本地直读
+    data = b""
+    try:
+        data = _req(url, headers=auth, timeout=60)
+    except Exception as e:
+        error_log.swallow("media_gen._acestep_audio.download", e)
+        if local and not (cancel is not None
+                          and getattr(cancel, "is_set", lambda: False)()):
+            lp = Path(local)
+            if lp.is_file():
+                data = lp.read_bytes()
+    if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+        raise MediaError("media.err.cancelled")
+    if len(data) < 1000:
+        raise MediaError("media.err.acestep_failed", detail="audio download empty")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"acestep_{int(time.time())}_{uuid.uuid4().hex[:6]}{ext}"
+    dest.write_bytes(data)
+    return dest
+
+
 def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              prompt: str, image: Path | None = None, width: int = 0,
              height: int = 0, length: int = 33, steps: int = 0, seed: int | None = None,
@@ -516,15 +725,28 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              openai_edit_path: str = "/images/edits",
              openai_video_path: str = "/videos/generations",
              openai_status_path: str = "/videos",
+             audio_base: str = "", audio_model: str = "", audio_duration: float = 0,
              cancel=None, timeout: float | None = None) -> Path:
-    """统一入口。kind ∈ image / video / i2v；返回产出的文件路径（在 out_dir 下）。
+    """统一入口。kind ∈ image / i2i / video / i2v / audio；返回产出文件路径（在 out_dir 下）。
 
-    video_base 留空表示沿用 base；视频/图生视频的模型名、文本编码器、VAE
-    都可由配置传入（ComfyUI 里的文件名）。cancel 是 threading.Event，置位即中断。
+    video_base 留空表示沿用 base；音频固定走 ACE-Step 1.5，audio_base 留空用默认 8001；
+    cancel 是 threading.Event，置位即中断。
     """
     protocol = (protocol or "auto").strip().lower()
     kind = (kind or "image").lower()
     base = (base or "").strip()
+    if kind == "audio":
+        # 音乐生成固定走 ACE-Step 1.5 REST API，不受 MEDIA_PROTOCOL 影响；
+        # 绝不回退到 ComfyUI 的 base，避免误请求 8188。
+        protocol = "acestep"
+        audio_url = (audio_base or "").strip() or ACESTEP_DEFAULT_BASE
+        return _acestep_audio(
+            audio_url, api_key,
+            (audio_model or "").strip() or model, prompt,
+            duration=float(audio_duration or 0),
+            steps=int(steps or 0), seed=seed,
+            out_dir=out_dir, on_progress=on_progress,
+            cancel=cancel, timeout=timeout)
     if kind in ("video", "i2v") and (video_base or "").strip():
         base = video_base.strip()
     if not base:

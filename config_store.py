@@ -107,10 +107,14 @@ DEFAULTS = {
     "HARNESS_EXEC_ENV_CLEAN": "1",
     "HARNESS_EXEC_ENV_ALLOW": "",     # 逗号分隔，显式保留的变量名
     # 媒体生成（直接生成 / 原生工具）：用户自己填接口地址与模型
-    "MEDIA_PROTOCOL": "auto",                         # auto | comfyui | openai
+    "MEDIA_PROTOCOL": "auto",                         # auto | comfyui | openai | acestep
     "MEDIA_BASE_URL": "http://127.0.0.1:8188",
     "MEDIA_MODEL": "sdxl_lightning_4step.safetensors",  # ComfyUI checkpoint / OpenAI 模型名
     "MEDIA_API_KEY": "local",
+    # 音乐生成（ACE-Step 1.5 REST API，acestep-api 默认 8001；也复用 MEDIA_API_KEY 作可选 Bearer）
+    "MEDIA_AUDIO_BASE_URL": "http://127.0.0.1:8001",
+    "MEDIA_AUDIO_MODEL": "acestep-v15-turbo",
+    "MEDIA_AUDIO_DURATION": "",        # 可选，秒；留空由模型决定
     # 视频工作流（ComfyUI）：URL 留空表示沿用 MEDIA_BASE_URL，模型名都按 ComfyUI 里的文件名填
     "MEDIA_VIDEO_BASE_URL": "http://127.0.0.1:8188",
     "MEDIA_VIDEO_MODEL": "Wan2.1-T2V-1.3B",                 # 官方名；保存时映射到 ComfyUI 文件名
