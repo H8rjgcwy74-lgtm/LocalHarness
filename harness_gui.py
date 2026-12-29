@@ -3516,11 +3516,11 @@ class HarnessGUI:
                               variable=close_bg, onvalue="1", offvalue="0",
                               style="Settings.TCheckbutton"))
 
-        # ---- 语音朗读（多引擎：speech / openai / say）----
+        # ---- 语音朗读（auto 自动探测 / speech / openai / piper / say）----
         secV(t("section.tts"))
         tts_engine = tk.StringVar(value=config_store.DEFAULTS["TTS_ENGINE"])
         self.setting_vars["TTS_ENGINE"] = tts_engine
-        _codes = ("off", "speech", "openai", "say")
+        _codes = ("auto", "off", "speech", "openai", "piper", "say")
         _labels = [t(f"tts.engine.{c}") for c in _codes]
         _labels_disp = [x + "  ▾" for x in _labels]
         _r = rV[0]
@@ -3612,7 +3612,8 @@ class HarnessGUI:
         sp_engine.trace_add("write", _sp_code)
         rVS[0] += 1
         # CLI / 模型目录 / tokenizer / 额外参数不进界面：自动探测，必要时可写 .env
-        for _k in ("TTS_CLI", "TTS_BUNDLE_DIR", "TTS_TOKENIZER", "TTS_SPEECH_ARGS"):
+        for _k in ("TTS_CLI", "TTS_BUNDLE_DIR", "TTS_TOKENIZER", "TTS_SPEECH_ARGS",
+                   "TTS_AUTO_ORDER", "TTS_PIPER_CLI", "TTS_PIPER_MODEL", "TTS_PIPER_ARGS"):
             self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
         fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL")
         fullVS(tk.Label(speech_frame, text=t("tts.model_hint"), bg=CARD, fg=MUTED,
@@ -3638,13 +3639,95 @@ class HarnessGUI:
         secVY(t("section.tts_say"))
         fldVY(t("field.tts_say_voice"), "TTS_SAY_VOICE")
 
+        auto_frame = tk.Frame(prov_holder, bg=CARD)
+        secVA, fldVA, fullVA, rVA = make_builder(auto_frame)
+        secVA(t("section.tts_auto"))
+        self.setting_vars["TTS_AUTO_PREFER"] = tk.StringVar(
+            value=config_store.DEFAULTS["TTS_AUTO_PREFER"])
+        _prefer_codes = ("auto", "speech", "openai", "piper", "say")
+        _prefer_labels = [t(f"tts.engine.{c}") for c in _prefer_codes]
+        _pref_var = self.setting_vars["TTS_AUTO_PREFER"]
+
+        def _pick_pref(i):
+            _pref_var.set(_prefer_codes[i])
+            pref_btn.set_text(_prefer_labels[i] + "  ▾")
+            self._refresh_tts_probe()
+
+        pref_menu = tk.Menu(auto_frame, tearoff=0, bg=ENTRY_BG, fg=TEXT,
+                            activebackground=CYAN_DARK, activeforeground="#FFFFFF",
+                            bd=0, relief="flat")
+        for _i, _l in enumerate(_prefer_labels):
+            pref_menu.add_command(label=_l, command=lambda i=_i: _pick_pref(i))
+
+        def _popup_pref():
+            try:
+                pref_menu.tk_popup(pref_btn.winfo_rootx(),
+                                   pref_btn.winfo_rooty() + pref_btn.winfo_height())
+            finally:
+                pref_menu.grab_release()
+
+        try:
+            _pi = _prefer_codes.index(str(_pref_var.get()))
+        except ValueError:
+            _pi = 0
+        pref_btn = self._btn(auto_frame, _prefer_labels[_pi] + "  ▾", _popup_pref,
+                             parent_bg=CARD, radius=8, padx=10, pady=4,
+                             font=(UI_FONT, 10))
+        _pref_lab = ttk.Label(auto_frame, text=t("field.tts_auto_prefer"),
+                              style="Settings.Field.TLabel")
+        _pref_lab.grid(row=rVA[0], column=0, sticky="w",
+                       padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
+        _reg(_pref_lab, "field_y", "pad_x")
+        pref_btn.grid(row=rVA[0], column=1, sticky="w",
+                      padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
+                      pady=_px(M["field_y"], 1))
+        _reg(pref_btn, "field_y")
+        rVA[0] += 1
+        self._tts_probe_label = tk.Label(auto_frame, bg=CARD, fg=MUTED,
+                                         font=(UI_FONT, 9), justify="left",
+                                         wraplength=880, anchor="w")
+        def _refresh_tts_probe(*, refresh: bool = False):
+            """刷新 auto 探测状态：默认用内存缓存，refresh=True 才重新探测。"""
+            try:
+                import tts as _tts
+                _vals = config_store.read_values(self.env_path)
+                _primary, _avail = _tts.resolve_backend(_vals, refresh=refresh)
+                _txt = t("tts.auto_probe_ready", primary=_primary or "-",
+                         avail=", ".join(_avail) or "-")
+            except Exception as e:
+                error_log.swallow("harness_gui._tts_probe", e)
+                _txt = t("tts.auto_probe_hint")
+            try:
+                self._tts_probe_label.configure(text=_txt)
+            except Exception as e:
+                error_log.swallow("harness_gui._tts_probe_ui", e)
+
+        self._refresh_tts_probe = _refresh_tts_probe
+        self._tts_pref_btn = pref_btn
+        self._tts_prefer_codes = _prefer_codes
+        self._tts_prefer_labels = _prefer_labels
+        self._tts_probe_label.configure(text=t("tts.auto_probe_hint"))
+        fullVA(self._tts_probe_label, pady="hint_y")
+
+        piper_frame = tk.Frame(prov_holder, bg=CARD)
+        secVP, fldVP, fullVP, rVP = make_builder(piper_frame)
+        secVP(t("section.tts_piper"))
+        fldVP(t("field.tts_piper_model"), "TTS_PIPER_MODEL")
+        fullVP(tk.Label(piper_frame, text=t("tts.piper_hint"), bg=CARD, fg=MUTED,
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
+               pady="hint_y")
+
         def _tts_sync(*_):
-            for f in (speech_frame, openai_frame, say_frame):
+            for f in (auto_frame, speech_frame, openai_frame, piper_frame, say_frame):
                 f.pack_forget()
-            chosen = {"speech": speech_frame, "openai": openai_frame,
+            chosen = {"auto": auto_frame, "speech": speech_frame,
+                      "openai": openai_frame, "piper": piper_frame,
                       "say": say_frame}.get(str(tts_engine.get() or "off"))
             if chosen is not None:
                 chosen.pack(fill="x")
+                if chosen is auto_frame:
+                    # 探测含网络/文件扫描：放后台线程，结果走主线程队列更新控件
+                    self._refresh_tts_probe_async()
                 prov_holder.update_idletasks()
                 # 显式给高度，避免 pack_forget 后残留上一块的旧高度
                 prov_holder.configure(height=max(1, chosen.winfo_reqheight()))
@@ -4625,10 +4708,17 @@ class HarnessGUI:
                 # 空目录与 speaker 编码器之类的组件会被过滤掉
                 vals = config_store.read_values(self.env_path)
                 for m in _backends.speech_models(vals):
-                    target = (t("backend.target.tts_model")
-                              if m.get("engine") == "qwen3"
-                              else t("backend.target.tts_bundle"))
-                    rows.append((m["name"], target))
+                    fmt = str(m.get("fmt") or "mlx")
+                    if fmt == "onnx":
+                        # Piper 的 TTS_PIPER_MODEL 要完整 .onnx 路径，显示/复制 path
+                        target = t("backend.target.tts_onnx")
+                        disp = m["path"]
+                    else:
+                        target = (t("backend.target.tts_model")
+                                  if m.get("engine") == "qwen3"
+                                  else t("backend.target.tts_bundle"))
+                        disp = m["name"]
+                    rows.append((disp, target))
         elif groups:
             for folder in sorted(groups):
                 for n in groups[folder]:
@@ -5157,6 +5247,15 @@ class HarnessGUI:
                         variable=_var("HARNESS_ALLOW_MEDIA"),
                         onvalue="1", offvalue="0").pack(side="left")
         _hint(tk.Label(card, text=t("perm.allow_media_hint"), bg=CARD,
+                       fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
+                       anchor="w"))
+        speech_row = tk.Frame(card, bg=CARD)
+        _row(speech_row)
+        ttk.Checkbutton(speech_row, style="Settings.TCheckbutton",
+                        text=t("perm.allow_speech"),
+                        variable=_var("HARNESS_ALLOW_SPEECH"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        _hint(tk.Label(card, text=t("perm.allow_speech_hint"), bg=CARD,
                        fg=MUTED, font=(UI_FONT, 9), justify="left", wraplength=860,
                        anchor="w"))
         # 只读命令自动放行（默认关）
@@ -6160,7 +6259,7 @@ class HarnessGUI:
                 detail = str(req.get("detail") or "")
                 label = t(f"confirm.kind.{kind}") if kind in (
                     "bash", "cmd", "python", "memory", "mcp", "dsh_plugin",
-                    "poison", "hook", "media") else kind
+                    "poison", "hook", "media", "speech") else kind
                 high = _is_high_risk(kind, detail)
                 if kind == "hook":
                     preview = str(detail)
@@ -9047,6 +9146,19 @@ class HarnessGUI:
             self._refresh_ext_mode_buttons()
         except Exception as e:
             error_log.swallow("harness_gui._load_settings", e)
+        # 首选后端按钮文字跟着已加载值走（_load_settings 只更新 StringVar）
+        try:
+            _btn = getattr(self, "_tts_pref_btn", None)
+            if _btn is not None:
+                _codes = self._tts_prefer_codes
+                _labels = self._tts_prefer_labels
+                _cur = str(self.setting_vars["TTS_AUTO_PREFER"].get())
+                _i = _codes.index(_cur) if _cur in _codes else 0
+                _btn.set_text(_labels[_i] + "  ▾")
+                if hasattr(self, "_refresh_tts_probe"):
+                    self._refresh_tts_probe()
+        except Exception as e:
+            error_log.swallow("harness_gui._load_settings.tts_pref", e)
 
     def _rotate_poison_canaries(self):
         g = getattr(self.agent, "poison_guard", None)
@@ -9075,7 +9187,7 @@ class HarnessGUI:
         security_keys = {
             "HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_SKILL_WRITE",
             "HARNESS_ALLOW_WEB_FETCH", "HARNESS_ALLOW_MCP", "HARNESS_ALLOW_DSH_PLUGINS",
-            "HARNESS_ALLOW_MEDIA",
+            "HARNESS_ALLOW_MEDIA", "HARNESS_ALLOW_SPEECH",
             "HARNESS_MCP_FS_MODE", "HARNESS_DSH_FS_MODE", "HARNESS_EXT_ENV_ALLOW",
             "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
             "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS", "HARNESS_SANDBOX_EXTRA_DIRS",
@@ -9115,6 +9227,7 @@ class HarnessGUI:
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
                 allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
+                allow_speech=config_store.enabled(new, "HARNESS_ALLOW_SPEECH"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             # 上下文窗口 / 自动折叠 / 历史回查开关热更新
             self.agent.apply_context_settings(new)
@@ -9150,7 +9263,7 @@ class HarnessGUI:
                for k in config_store.DEFAULTS}
         for k in ("HARNESS_FULL_ACCESS", "HARNESS_ALLOW_EXEC",
                   "HARNESS_ALLOW_SKILL_WRITE", "HARNESS_ALLOW_WEB_FETCH",
-                  "HARNESS_ALLOW_MEDIA",
+                  "HARNESS_ALLOW_MEDIA", "HARNESS_ALLOW_SPEECH",
                   "HARNESS_AUTO_APPROVE_READONLY", "HARNESS_EXEC_SANDBOX",
                   "HARNESS_BLOCK_KEYWORDS", "HARNESS_DENY_DIRS",
                   "HARNESS_SANDBOX_EXTRA_DIRS"):
@@ -9170,6 +9283,7 @@ class HarnessGUI:
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
                 allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
+                allow_speech=config_store.enabled(new, "HARNESS_ALLOW_SPEECH"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             try:
                 self.agent.refresh_poison_sources()
@@ -9217,6 +9331,7 @@ class HarnessGUI:
                 allow_dsh_plugins=config_store.enabled(new, "HARNESS_ALLOW_DSH_PLUGINS"),
                 allow_backend=config_store.enabled(new, "HARNESS_ALLOW_BACKEND"),
                 allow_media=config_store.enabled(new, "HARNESS_ALLOW_MEDIA"),
+                allow_speech=config_store.enabled(new, "HARNESS_ALLOW_SPEECH"),
                 block_keywords=new.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
             try:
                 self.agent.refresh_poison_sources()
@@ -10010,16 +10125,34 @@ class HarnessGUI:
         """后端休眠 / 唤醒回调（后台线程）：投队列，主线程刷新面板。"""
         self.q.put(("backend", info or {}))
 
+    def _refresh_tts_probe_async(self):
+        """后台探测 auto 后端，结果投主线程队列（不在后台线程直接操作 Tk）。"""
+        def _probe_bg():
+            try:
+                import tts as _tts
+                _vals = config_store.read_values(self.env_path)
+                _primary, _avail = _tts.resolve_backend(_vals, refresh=True)
+                _txt = t("tts.auto_probe_ready", primary=_primary or "-",
+                         avail=", ".join(_avail) or "-")
+            except Exception as e:
+                error_log.swallow("harness_gui._tts_probe", e)
+                return
+            try:
+                self.q.put(("tts_probe", _txt))
+            except Exception as e:
+                error_log.swallow("harness_gui._tts_probe_q", e)
+        threading.Thread(target=_probe_bg, daemon=True).start()
+
     def _speak_async(self, text):
         """点击「朗读」/ 自动朗读：后台合成，主线程播放；可随时停止。"""
         try:
             vals = config_store.read_values(self.env_path)
         except Exception:
             vals = {}
-        eng_now = str(vals.get("TTS_ENGINE") or "off").lower()
+        eng_now = str(vals.get("TTS_ENGINE") or "auto").lower()
         if eng_now == "cosyvoice":     # 旧配置兼容
             eng_now = "speech"
-        if eng_now not in ("speech", "openai", "say"):
+        if eng_now not in ("auto", "speech", "openai", "piper", "say"):
             self._toast(t("tts.disabled"), error=True)
             return
         if not tts.clean_text(text, 10):
@@ -10040,11 +10173,14 @@ class HarnessGUI:
                 path = tts.synthesize(text, vals, cache)
                 if gen != self._tts_gen:
                     return
-                proc = tts.play_wav(path)
+                proc = tts.play_audio(path)
                 self._tts_proc = proc
                 self.q.put(("tts_state", ("playing", gen)))
-                proc.wait()
-                self.q.put(("tts_state", ("done", gen)))
+                rc = proc.wait()
+                if rc == 0:
+                    self.q.put(("tts_state", ("done", gen)))
+                else:
+                    self.q.put(("tts_error", (f"player rc={rc}", gen)))
             except Exception as e:
                 self.q.put(("tts_error", (str(e), gen)))
 
@@ -10396,6 +10532,11 @@ class HarnessGUI:
                         self._start_auto_turn(sid)
                     if sid == viewed_now:
                         self._update_turn_controls()
+                elif kind == "tts_probe":
+                    try:
+                        self._tts_probe_label.configure(text=str(payload or ""))
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.tts_probe", e)
                 elif kind == "tts_state":
                     state, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
@@ -10757,6 +10898,7 @@ def main(splash=None):
     allow_dsh_plugins = config_store.enabled(vals, "HARNESS_ALLOW_DSH_PLUGINS")
     allow_backend = config_store.enabled(vals, "HARNESS_ALLOW_BACKEND")
     allow_media = config_store.enabled(vals, "HARNESS_ALLOW_MEDIA")
+    allow_speech = config_store.enabled(vals, "HARNESS_ALLOW_SPEECH")
     app_holder: dict = {}
     def _confirm_from_agent(kind, detail):
         app = app_holder.get("app")
@@ -10784,6 +10926,7 @@ def main(splash=None):
                   allow_dsh_plugins=allow_dsh_plugins,
                   allow_backend=allow_backend,
                   allow_media=allow_media,
+                  allow_speech=allow_speech,
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))

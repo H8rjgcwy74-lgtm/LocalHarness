@@ -70,7 +70,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 | MCP（BETA） | 关 | 只注册勾选工具、逐次确认、结果不可信、环境清洗 + 跟随主沙箱（默认 `follow`） |
 | DSH 插件（BETA） | 关 | 独立 Node sidecar、只注册插件工具、逐次确认、环境清洗 + 路径范围控制 |
 | 媒体生成 | 关（`HARNESS_ALLOW_MEDIA=0`） | 开启后 agent 可用 `generate_media` 提交图片/视频后台任务；每次确认；结果经 inbox 回到发起会话；若 Base URL 指向远程，提示词会发送到那台机器 |
-| 语音朗读 | 用户主动操作 | 不是 agent 工具 |
+| 语音合成 | 关（`HARNESS_ALLOW_SPEECH=0`） | 开启后 agent 可用 `speak_text` 按次合成音频并返回文件路径；每次确认；不自动播放；仍支持用户主动朗读 |
 | 全文件访问 / 新建技能 / 后端控制 | 关 | 逐次确认；各有独立限制，见「安全与权限」 |
 
 工作区边界、硬禁区、关键词/源码闸门、执行沙箱、审计链与权限开关的完整说明见「安全与权限」。**开源许可**：[GNU AGPL-3.0](LICENSE)。
@@ -282,16 +282,18 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 把助手回复读出来；引擎保存后立即生效：
 
-- **speech**：speech-swift CLI 本地合成，内部引擎可选 `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等；`cosyvoice` 做零样本克隆（需 `brew install speech` 与 8bit/16bit 模型目录，4bit 不接受）。模型字段只对 `qwen3` 生效（留空默认 `aufklarer/Qwen3-TTS-CoreML`）。
+- **auto**（默认）：按 `TTS_AUTO_ORDER` 依次探测已就绪后端（`openai` / `speech` / `piper` / `say`），选定 `TTS_AUTO_PREFER`（可为 `auto` 即全自动）并把失败有限回退到下一个可用后端；只探测不下载。
+- **speech**：speech-swift CLI 本地合成（macOS Apple Silicon），内部引擎可选 `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等；`cosyvoice` 做零样本克隆（需 `brew install speech` 与 8bit/16bit 模型目录，4bit 不接受）。模型字段只对 `qwen3` 生效（留空默认 `aufklarer/Qwen3-TTS-CoreML`）。
 - **openai**：任意 OpenAI 兼容 `/v1/audio/speech` 服务，自填 Base URL、模型、声音与 key。
+- **piper**：跨平台本地 ONNX 引擎（Windows / Linux / macOS），需 piper CLI（`TTS_PIPER_CLI` 或 PATH）与 `.onnx` 模型（`TTS_PIPER_MODEL`，须配套 `.onnx.json`）；文本经 stdin 传入。
 - **say**：macOS 内置 `say`，零依赖、最快。
-- **off**：关闭（默认）。
+- **off**：关闭。
 
-可选 `.env` 覆盖：`TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS`。后端页 `tts` 行可「查看模型…」：扫描 `~/ai-models`、speech CLI 缓存 `~/Library/Caches/qwen3-speech/models` 与 Hugging Face 缓存，过滤空目录、只有 refs 的缓存和组件。每条回复下有「朗读」，可勾「自动朗读新回复」；合成/播放期间输入框右侧出现「停止朗读」；音频缓存在 `data/tts_cache/`；代码块、链接地址、产物路径自动略过。
+可选 `.env` 覆盖：`TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` / `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS`。后端页 `tts` 行可「查看模型…」：扫描 `~/ai-models`、`~/models`、speech CLI 缓存 `~/Library/Caches/qwen3-speech/models`、Hugging Face 缓存，按格式标注（mlx / onnx），过滤空目录、只有 refs 的缓存和组件；原生 PyTorch 权重（如 OpenBMB/VoxCPM2）不参与 LH 合成，缺少配套 `.onnx.json` 的 ONNX 也不列出。播放按平台选择 `afplay` / `ffplay` / `aplay` / `paplay` / PowerShell（`SoundPlayer` 仅 WAV，mp3 需 `ffplay`）。每条回复下有「朗读」，可勾「自动朗读新回复」；合成/播放期间输入框右侧出现「停止朗读」；音频缓存在 `data/tts_cache/`；代码块、链接地址、产物路径自动略过。
 
 | 设置项 | 作用 | 说明 |
 |---|---|---|
-| 引擎 | 选择 TTS 后端 | `off` / `speech` / `openai` / `say`（`TTS_ENGINE`） |
+| 引擎 | 选择 TTS 后端 | `auto`（默认）/ `off` / `speech` / `openai` / `piper` / `say`（`TTS_ENGINE`） |
 | speech-swift 引擎 | speech CLI 内部引擎 | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等 |
 | 模型（可选） | speech 引擎模型 | `qwen3` 用 `--model` 传变体名；其它引擎可留空 |
 | 参考音色 wav / 文字 | 克隆参考声音与逐字稿 | 仅 `cosyvoice`；wav 留空会自动用系统 `say` 生成；填了 wav 必须填一致的文字 |
@@ -299,6 +301,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 | Base URL | openai 接口地址 | 填到 `/v1`，例如 `http://127.0.0.1:8880/v1` |
 | 模型名 / 声音 / API key | openai 参数 | 按服务填写；本地服务 key 可填 `local` |
 | 系统嗓音 | say 的声音 | `say -v '?'` 中的名字，如 `Tingting`、`Samantha` |
+| 首选后端 / Piper 模型 | auto / piper 参数 | `TTS_AUTO_PREFER` 选首选；`TTS_PIPER_MODEL` 为 `.onnx` 路径 |
 | 单次最大字数 | 朗读截断 | 默认 1500，只统计可朗读正文 |
 | 自动朗读新回复 | 自动播放 | 默认关 |
 
@@ -414,6 +417,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `HARNESS_ALLOW_SKILL_WRITE=1` | 关 | 注册 `create_skill(name, content)`，每次确认；只能新建、不能覆盖已有 skill、不能写 `.trusted`，新 skill 标记为不可信 |
 | `HARNESS_ALLOW_WEB_FETCH=1` | 关 | 注册 `web_fetch` 与 `compare_file_with_url`，每次确认；仅公网 http(s)，禁内网/回环/云元数据（含 DNS 解析结果）、禁重定向与 URL 凭据、关键词闸门；`web_fetch` 1MB/20s，URL 比对远端上限 512MB；内容包在 `[WEB_DATA]` |
 | `HARNESS_ALLOW_MEDIA=1` | 关 | 注册 `generate_media`，每次确认；只使用已配置的媒体后端，提交后立即返回 `run_id`；结果进入发起会话 inbox，支持多轮改写生成；远程后端会收到提示词 |
+| `HARNESS_ALLOW_SPEECH=1` | 关 | 注册 `speak_text`，每次确认；按次合成音频并返回本地文件路径，不自动播放；文本过关键词闸门，仅使用当前配置的语音后端 |
 | `HARNESS_ALLOW_MCP=1` | 关 | 按 `mcp.json` 启动本地 stdio server，只注册勾选工具，每次确认；详见「MCP 工具接口」 |
 | `HARNESS_ALLOW_DSH_PLUGINS=1` | 关 | 启动 Node sidecar 加载 DSH 插件，只暴露注册工具，每次确认；详见「DSH / Cordis 插件兼容层」 |
 | `HARNESS_ALLOW_BACKEND=1` | 关 | 注册 `backend_control`，每次确认，不能启停 agent 自己正在用的模型 |
@@ -542,11 +546,14 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 
 | 变量 | 默认 / 说明 |
 |---|---|
-| `TTS_ENGINE` | `off`（`off` / `speech` / `openai` / `say`） |
+| `HARNESS_ALLOW_SPEECH` | `0`（`1` = 注册 agent `speak_text` 工具，见权限开关表） |
+| `TTS_ENGINE` | `auto`（`auto` / `off` / `speech` / `openai` / `piper` / `say`） |
 | `TTS_CLI` / `TTS_SPEECH_ENGINE` / `TTS_SPEECH_MODEL` | `speech` / `cosyvoice` / 空 |
 | `TTS_SPEECH_ARGS` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` | 空（强制指定 speech 额外参数 / CosyVoice 目录 / tokenizer） |
 | `TTS_REF_AUDIO` / `TTS_REF_TEXT` / `TTS_LANGUAGE` | 空 / 空 / `chinese` |
 | `TTS_BASE_URL` / `TTS_MODEL` / `TTS_VOICE` / `TTS_API_KEY` | `http://127.0.0.1:8880/v1` / `tts-1` / `alloy` / `local` |
+| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / 空（默认 `openai,speech,piper,say`） |
+| `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS` | 空（跨平台本地 ONNX 引擎参数） |
 | `TTS_SAY_VOICE` / `TTS_AUTO_READ` | `Tingting` / `0` |
 
 ## 目录结构

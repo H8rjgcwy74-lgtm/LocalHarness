@@ -70,7 +70,7 @@ By default there is exactly one outbound tool channel for the agent: **the restr
 | MCP (BETA) | Off | Only checked tools are registered, per-call confirmation, results untrusted, environment scrubbing + main sandbox (`follow` by default) |
 | DSH plugins (BETA) | Off | Separate Node sidecar, only plugin tools registered, per-call confirmation, environment scrubbing + path scope control |
 | Media generation | Off (`HARNESS_ALLOW_MEDIA=0`) | When enabled, the agent can submit background image/video tasks via `generate_media`; confirmed per call; results return to the originating session via inbox; a remote Base URL receives the prompt |
-| Speech | User-initiated | Not an agent tool |
+| Speech synthesis | Off (`HARNESS_ALLOW_SPEECH=0`) | When enabled, the agent can call `speak_text` to synthesize audio per call and return its file path; confirmed per call; no auto-play; user-initiated read-aloud still available |
 | Full file access / skill creation / backend control | Off | Per-call confirmation; each has its own limits, see "Security and permissions" |
 
 Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandbox, the audit chain and permission switches are documented in "Security and permissions". **License**: [GNU AGPL-3.0](LICENSE).
@@ -282,16 +282,18 @@ With "Generate media directly" checked, the input **bypasses the language model*
 
 Reads assistant replies aloud; the engine applies on save:
 
-- **speech**: local synthesis via the speech-swift CLI; internal engines include `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. `cosyvoice` does zero-shot cloning (needs `brew install speech` and 8bit/16bit model directories; 4bit is rejected). The model field applies only to `qwen3` (default `aufklarer/Qwen3-TTS-CoreML`).
+- **auto** (default): probes ready backends in `TTS_AUTO_ORDER` (`openai` / `speech` / `piper` / `say`), honors `TTS_AUTO_PREFER` (`auto` = fully automatic), and falls back to the next available backend on failure; probe-only, no downloads.
+- **speech**: local synthesis via the speech-swift CLI (macOS Apple Silicon); internal engines include `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. `cosyvoice` does zero-shot cloning (needs `brew install speech` and 8bit/16bit model directories; 4bit is rejected). The model field applies only to `qwen3` (default `aufklarer/Qwen3-TTS-CoreML`).
 - **openai**: any OpenAI-compatible `/v1/audio/speech` service with your own Base URL, model, voice and key.
+- **piper**: cross-platform local ONNX engine (Windows / Linux / macOS), needs the piper CLI (`TTS_PIPER_CLI` or PATH) and a `.onnx` model (`TTS_PIPER_MODEL`, with its companion `.onnx.json`); text is passed via stdin.
 - **say**: the built-in macOS `say`, zero dependencies, fastest.
-- **off**: disabled (default).
+- **off**: disabled.
 
-Optional `.env` overrides: `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS`. The `tts` row in Backends has "View models…": it scans `~/ai-models`, the speech CLI cache `~/Library/Caches/qwen3-speech/models` and Hugging Face caches, filtering empty directories, refs-only caches and components. Each reply has a "Read" button; "Auto-read new replies" is optional; "Stop reading" appears next to the input while synthesizing/playing; audio is cached in `data/tts_cache/`; code blocks, URLs and artifact paths are skipped.
+Optional `.env` overrides: `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` / `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS`. The `tts` row in Backends has "View models…": it scans `~/ai-models`, `~/models`, the speech CLI cache `~/Library/Caches/qwen3-speech/models`, Hugging Face caches, labeling formats (mlx / onnx), filtering empty directories, refs-only caches and components; native PyTorch weights (e.g. OpenBMB/VoxCPM2) are not used by LH synthesis, and `.onnx` files without a companion `.onnx.json` are skipped. Playback picks `afplay` / `ffplay` / `aplay` / `paplay` / PowerShell by platform (`SoundPlayer` is WAV-only; mp3 needs `ffplay`). Each reply has a "Read" button; "Auto-read new replies" is optional; "Stop reading" appears next to the input while synthesizing/playing; audio is cached in `data/tts_cache/`; code blocks, URLs and artifact paths are skipped.
 
 | Setting | Purpose | Notes |
 |---|---|---|
-| Engine | TTS backend | `off` / `speech` / `openai` / `say` (`TTS_ENGINE`) |
+| Engine | TTS backend | `auto` (default) / `off` / `speech` / `openai` / `piper` / `say` (`TTS_ENGINE`) |
 | speech-swift engine | Internal engine for speech CLI | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. |
 | Model (optional) | Speech engine model | `qwen3` passes the variant via `--model`; others may leave it blank |
 | Reference wav / text | Cloning reference and transcript | `cosyvoice` only; blank wav auto-generates a default with `say`; if wav is set, matching text is required |
@@ -299,6 +301,7 @@ Optional `.env` overrides: `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS
 | Base URL | OpenAI engine endpoint | Up to `/v1`, e.g. `http://127.0.0.1:8880/v1` |
 | Model / voice / API key | OpenAI parameters | As required by the service; `local` works for local servers |
 | System voice | `say` voice | A name from `say -v '?'`, e.g. `Tingting`, `Samantha` |
+| Preferred backend / Piper model | auto / piper params | `TTS_AUTO_PREFER` picks the preferred backend; `TTS_PIPER_MODEL` is the `.onnx` path |
 | Max chars per read | Truncation length | Default 1500, read-aloud text only |
 | Auto-read new replies | Auto-play | Off by default |
 
@@ -414,6 +417,7 @@ Inject **pre-confirmed reminders** into the system prompt's `[HOOK_REMINDERS]` b
 | `HARNESS_ALLOW_SKILL_WRITE=1` | Off | Registers `create_skill(name, content)`, confirmed per call; create only—never overwrites an existing skill and never writes `.trusted`; new skills are untrusted |
 | `HARNESS_ALLOW_WEB_FETCH=1` | Off | Registers `web_fetch` and `compare_file_with_url`, confirmed per call; public http(s) only; blocks private/loopback/cloud-metadata addresses (including resolved DNS), redirects and URL credentials; keyword gate; `web_fetch` 1MB/20s, URL comparison remote limit 512MB; content wrapped in `[WEB_DATA]` |
 | `HARNESS_ALLOW_MEDIA=1` | Off | Registers `generate_media`, confirmed per call; uses only the configured media backend; returns a `run_id` immediately; results enter the originating session inbox and support iterative refinement; remote backends receive the prompt |
+| `HARNESS_ALLOW_SPEECH=1` | Off | Registers `speak_text`, confirmed per call; synthesizes audio per call and returns its local file path without auto-playing; text passes the keyword gate; uses only the configured speech backend |
 | `HARNESS_ALLOW_MCP=1` | Off | Starts local stdio servers from `mcp.json`, registers only checked tools, confirm per call; see "MCP tool interface" |
 | `HARNESS_ALLOW_DSH_PLUGINS=1` | Off | Starts the Node sidecar to load DSH plugins, exposes only registered tools, confirm per call; see "DSH / Cordis plugin compatibility layer" |
 | `HARNESS_ALLOW_BACKEND=1` | Off | Registers `backend_control`, confirmed per call, and can never control the model the agent itself is using |
@@ -542,11 +546,14 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 
 | Variable | Default / notes |
 |---|---|
-| `TTS_ENGINE` | `off` (`off` / `speech` / `openai` / `say`) |
+| `HARNESS_ALLOW_SPEECH` | `0` (`1` = register the agent `speak_text` tool; see permission switches) |
+| `TTS_ENGINE` | `auto` (`auto` / `off` / `speech` / `openai` / `piper` / `say`) |
 | `TTS_CLI` / `TTS_SPEECH_ENGINE` / `TTS_SPEECH_MODEL` | `speech` / `cosyvoice` / empty |
 | `TTS_SPEECH_ARGS` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` | Empty (extra speech args / CosyVoice dir / tokenizer) |
 | `TTS_REF_AUDIO` / `TTS_REF_TEXT` / `TTS_LANGUAGE` | Empty / empty / `chinese` |
 | `TTS_BASE_URL` / `TTS_MODEL` / `TTS_VOICE` / `TTS_API_KEY` | `http://127.0.0.1:8880/v1` / `tts-1` / `alloy` / `local` |
+| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / empty (default `openai,speech,piper,say`) |
+| `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS` | empty (cross-platform local ONNX engine params) |
 | `TTS_SAY_VOICE` / `TTS_AUTO_READ` | `Tingting` / `0` |
 
 ## Directory layout

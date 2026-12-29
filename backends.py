@@ -350,10 +350,18 @@ def build(vals: dict) -> list[Backend]:
         log=str(Path.home() / ".lmstudio" / "server-logs") if lms else "",
         model=vals.get("LOCAL_MODEL") or ""))
 
-    # 语音：say / speech 是按次合成（没有常驻进程），openai 引擎才是服务。
-    # 三种情况都列出来，但要标明运行方式，别让人以为「没启动」。
+    # 语音：say / speech / piper 是按次合成（没有常驻进程），openai 引擎才是服务。
+    # 标明运行方式，别让人以为「没启动」；auto 显示实际探测到的后端。
     tts_url = vals.get("TTS_BASE_URL") or ""
-    tts_engine = str(vals.get("TTS_ENGINE") or "off").strip().lower()
+    tts_engine = str(vals.get("TTS_ENGINE") or "auto").strip().lower()
+    resolved = ""
+    if tts_engine == "auto":
+        try:
+            import tts as _tts
+            primary, avail = _tts.resolve_backend(vals)
+            resolved = " → ".join([primary] + [x for x in avail if x != primary]) if avail else ""
+        except Exception as e:
+            error_log.swallow("backends.build.tts_auto", e)
     if tts_engine == "say":
         tts_mode = "ondemand"
         tts_model = vals.get("TTS_SAY_VOICE") or "Tingting"
@@ -361,6 +369,12 @@ def build(vals: dict) -> list[Backend]:
         tts_mode = "ondemand"
         tts_model = (vals.get("TTS_SPEECH_MODEL")
                      or vals.get("TTS_SPEECH_ENGINE") or "speech")
+    elif tts_engine == "piper":
+        tts_mode = "ondemand"
+        tts_model = Path(str(vals.get("TTS_PIPER_MODEL") or "")).name
+    elif tts_engine == "auto":
+        tts_mode = "ondemand" if resolved else "off"
+        tts_model = resolved
     elif tts_engine == "openai" and tts_url:
         tts_mode = "process"
         tts_model = vals.get("TTS_MODEL") or ""
@@ -450,15 +464,16 @@ def _scan_speech_models(cfg_bundle: str = "") -> list[dict]:
     out: list[dict] = []
     seen: set[str] = set()
 
-    def add(path: Path, kind: str, engine: str = "") -> None:
+    def add(path: Path, kind: str, engine: str = "", fmt: str = "") -> None:
         key = str(path.resolve())
         if key in seen:
             return
         seen.add(key)
         out.append({"name": path.name, "path": key, "kind": kind,
-                    "engine": engine or _engine_of(path.name)})
+                    "engine": engine or _engine_of(path.name),
+                    "fmt": fmt or "mlx"})
 
-    def add_hf(path: Path, kind: str, engine: str = "") -> None:
+    def add_hf(path: Path, kind: str, engine: str = "", fmt: str = "mlx") -> None:
         # HF 缓存目录名是 models--org--repo；展示时还原成 org/repo
         key = str(path.resolve())
         if key in seen:
@@ -467,7 +482,7 @@ def _scan_speech_models(cfg_bundle: str = "") -> list[dict]:
         disp = path.name[len("models--"):].replace("--", "/") \
             if path.name.startswith("models--") else path.name
         out.append({"name": disp, "path": key, "kind": kind,
-                    "engine": engine or _engine_of(disp)})
+                    "engine": engine or _engine_of(disp), "fmt": fmt})
 
     # 1) 本地 CosyVoice bundle（含 llm.safetensors 才算完整）
     for base in (Path.home() / "ai-models", Path.home() / "models"):
@@ -518,6 +533,19 @@ def _scan_speech_models(cfg_bundle: str = "") -> list[dict]:
             add_hf(repo, "hf", eng)
     except Exception as e:
         error_log.swallow("backends._scan_speech_models", e)
+
+    # 4) 跨平台 Piper / ONNX 模型：记录 .onnx 文件本身（可直接填 TTS_PIPER_MODEL），
+    #    且要求配套 .onnx.json（Piper 必需），避免把任意 ONNX 权重误当 TTS 模型
+    for base in (Path.home() / "ai-models", Path.home() / "models"):
+        try:
+            for p in sorted(base.glob("**/*.onnx")):
+                if p.stat().st_size < 5 * 1024 * 1024:   # 过滤极小/占位文件
+                    continue
+                if not (p.parent / (p.name + ".json")).is_file():
+                    continue
+                add(p, "piper", "piper", fmt="onnx")
+        except Exception as e:
+            error_log.swallow("backends._scan_speech_models", e)
 
     return out
 

@@ -13,6 +13,7 @@ test.py — Local Harness 核心回归测试（标准库 unittest，无外部依
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -11975,6 +11976,246 @@ class MiniCpmCompatTests(Base):
         self.assertEqual(rec["operation"], "xml_parse_failed")
 
 
+
+
+class SpeechAutoTests(Base):
+    def setUp(self):
+        super().setUp()
+        import tts
+        tts._PROBE_CACHE.clear()
+
+    def test_auto_probe_order_prefer_and_no_download(self):
+        import tts
+        @contextlib.contextmanager
+        def probe(**over):
+            d = {"_probe_speech": False, "_probe_piper": False,
+                 "_probe_say": False, "_probe_openai": False}
+            d.update(over)
+            with contextlib.ExitStack() as st:
+                for k, v in d.items():
+                    st.enter_context(mock.patch.object(tts, k, return_value=v))
+                yield
+        cfg = {"TTS_ENGINE": "auto"}
+        with probe():
+            self.assertEqual(tts.resolve_backend(cfg, refresh=True), ("", []))
+        with probe(_probe_openai=True, _probe_say=True):
+            self.assertEqual(tts.resolve_backend(cfg, refresh=True),
+                             ("openai", ["openai", "say"]))
+            cfg["TTS_AUTO_PREFER"] = "say"
+            self.assertEqual(tts.resolve_backend(cfg, refresh=True),
+                             ("say", ["openai", "say"]))
+        with probe(_probe_speech=True):
+            cfg["TTS_AUTO_PREFER"] = "auto"
+            cfg["TTS_AUTO_ORDER"] = "piper,speech"
+            self.assertEqual(tts.resolve_backend(cfg, refresh=True),
+                             ("speech", ["speech"]))
+
+    def test_auto_fallback_and_cache_key_separates_backends(self):
+        import tts
+        cfg = {"TTS_ENGINE": "auto", "TTS_MAX_CHARS": 1500}
+        self.assertNotEqual(tts._cache_key("你好", cfg, "openai"),
+                            tts._cache_key("你好", cfg, "say"))
+        def bad(*a, **k):
+            raise tts.TTSError("openai down")
+        def ok(s, c, cd, t):
+            t.write_bytes(b"x" * 2000)
+            return t
+        with mock.patch.object(tts, "resolve_backend",
+                               return_value=("openai", ["openai", "say"])), \
+                mock.patch.object(tts, "_synth_openai", side_effect=bad), \
+                mock.patch.object(tts, "_synth_say", side_effect=ok):
+            path = tts.synthesize("你好", cfg, self.ws)
+            self.assertTrue(path.is_file())
+            self.assertGreaterEqual(path.stat().st_size, 1000)
+
+    def test_piper_command_and_player_platform_dispatch(self):
+        import tts
+        model = self.ws / "voice.onnx"
+        model.write_bytes(b"x" * 100)
+        cli = self.ws / "piper"
+        cli.write_text("#!/bin/sh\n", encoding="utf-8")
+        cfg = {"TTS_PIPER_CLI": str(cli), "TTS_PIPER_MODEL": str(model)}
+        seen = {}
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            seen["input"] = kw.get("input")
+            out = pathlib.Path(cmd[cmd.index("--output_file") + 1])
+            out.write_bytes(b"w" * 2000)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        with mock.patch.object(tts.subprocess, "run", side_effect=fake_run):
+            p = tts._synth_piper("你好", cfg, self.ws, self.ws / "o.wav")
+            self.assertEqual(seen["cmd"][0], str(cli))
+            self.assertIn("--model", seen["cmd"])
+            self.assertNotIn("你好", seen["cmd"])          # 文本走 stdin，非位置参数
+            self.assertEqual(seen["input"], "你好".encode("utf-8"))
+            self.assertTrue(p.is_file())
+        with mock.patch.object(tts.shutil, "which",
+                               side_effect=lambda n: "/usr/bin/afplay" if n == "afplay" else None):
+            self.assertEqual(tts._player_cmd(pathlib.Path("/tmp/a.wav")),
+                             ["/usr/bin/afplay", "/tmp/a.wav"])
+        with mock.patch.object(tts.shutil, "which", return_value=None), \
+                mock.patch.object(tts.os, "name", "posix"):
+            self.assertEqual(tts._player_cmd(pathlib.Path("/tmp/a.wav")), [])
+            with self.assertRaises(tts.TTSError):
+                tts.play_audio(pathlib.Path("/tmp/a.wav"))
+
+    def test_speech_model_scan_records_onnx_file_and_filters_native(self):
+        import backends
+        home = self.ws / "fakehome"
+        onnx_dir = home / "ai-models" / "piper-voice"
+        onnx_dir.mkdir(parents=True)
+        (onnx_dir / "voice.onnx").write_bytes(b"x" * (6 * 1024 * 1024))
+        (onnx_dir / "voice.onnx.json").write_text("{}", encoding="utf-8")
+        # 无配套 .onnx.json 的 ONNX 不应被误列为 TTS 模型
+        (onnx_dir / "other.onnx").write_bytes(b"x" * (6 * 1024 * 1024))
+        native = home / "ai-models" / "VoxCPM2"
+        native.mkdir()
+        (native / "config.json").write_text('{"architecture":"voxcpm2"}', encoding="utf-8")
+        (native / "model.safetensors").write_bytes(b"x" * (21 * 1024 * 1024))
+        old = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "HF_HOME")}
+        try:
+            os.environ["HOME"] = str(home)
+            os.environ["USERPROFILE"] = str(home)
+            os.environ["HF_HOME"] = str(home / ".cache" / "huggingface")
+            backends.clear_cache()
+            models = {m["name"]: m for m in backends.speech_models({})}
+            self.assertIn("voice.onnx", models)
+            self.assertEqual(models["voice.onnx"]["fmt"], "onnx")
+            self.assertEqual(models["voice.onnx"]["path"], str((onnx_dir / "voice.onnx").resolve()))
+            self.assertNotIn("other.onnx", models)
+            self.assertNotIn("VoxCPM2", models)            # 无合成引擎的原生权重不展示为可用
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            backends.clear_cache()
+
+    def test_speak_text_tool_opt_in_confirm_and_keyword_gate(self):
+        import harness_core as hc
+        seen = []
+        def speech_fn(text, play=False):
+            return {"ok": True, "path": "/tmp/a.wav", "backend": "say", "played": play}
+        def confirm(kind, detail):
+            seen.append(kind)
+            return True
+        env = hc.CloudBridge(self.ws)
+        off = {t.name for t in hc.build_tools(self.ws, env)}
+        self.assertNotIn("speak_text", off)
+        tools = {t.name: t for t in hc.build_tools(
+            self.ws, env, allow_speech=True, speech_fn=speech_fn,
+            confirm_fn=confirm, block_keywords="BADWORD")}
+        self.assertIn("speak_text", tools)
+        sp = tools["speak_text"]
+        self.assertFalse(sp.invoke({"text": ""})["ok"])
+        self.assertFalse(sp.invoke({"text": "BADWORD 秘密"})["ok"])
+        res = sp.invoke({"text": "你好，测试语音", "play": False})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backend"], "say")
+        self.assertEqual(seen, ["speech"])
+        declined = {t.name: t for t in hc.build_tools(
+            self.ws, env, allow_speech=True, speech_fn=speech_fn,
+            confirm_fn=lambda k, d: False)}
+        self.assertTrue(declined["speak_text"].invoke({"text": "你好"}).get("cancelled"))
+
+    def test_probe_speech_matches_engine_and_cache_key_includes_model(self):
+        import tts, backends
+        cfg = {"TTS_ENGINE": "auto", "TTS_SPEECH_ENGINE": "qwen3"}
+        with mock.patch.object(tts, "resolve_cli", return_value="/usr/bin/speech"), \
+                mock.patch.object(backends, "speech_models", return_value=[
+                    {"name": "CosyVoice3-0.5B-MLX-8bit", "kind": "bundle",
+                     "engine": "cosyvoice"}]):
+            self.assertFalse(tts._probe_speech(cfg))
+        with mock.patch.object(tts, "resolve_cli", return_value="/usr/bin/speech"), \
+                mock.patch.object(backends, "speech_models", return_value=[
+                    {"name": "aufklarer/Qwen3-TTS-CoreML", "kind": "hf",
+                     "engine": "qwen3"}]):
+            self.assertTrue(tts._probe_speech(cfg))
+            cfg["TTS_SPEECH_MODEL"] = "nonexistent-model"
+            self.assertFalse(tts._probe_speech(cfg))
+        self.assertNotEqual(tts._cfg_probe_key({"TTS_SPEECH_MODEL": "a"}),
+                            tts._cfg_probe_key({"TTS_SPEECH_MODEL": "b"}))
+        self.assertNotEqual(tts._cfg_probe_key({"TTS_SPEECH_ARGS": "--a"}),
+                            tts._cfg_probe_key({"TTS_SPEECH_ARGS": "--b"}))
+
+    def test_explicit_engine_reports_configured_backend_and_off_rejected(self):
+        import harness_core as hc, tts
+        seen = []
+        with mock.patch.object(hc.config_store, "read_values",
+                               return_value={"TTS_ENGINE": "say"}), \
+                mock.patch.object(tts, "resolve_backend",
+                                  side_effect=AssertionError("explicit engine must not probe")):
+            tools = {t.name: t for t in hc.build_tools(
+                self.ws, hc.CloudBridge(self.ws), allow_speech=True,
+                speech_fn=lambda text, play=False: {"ok": True, "path": "/tmp/a.wav",
+                                                    "backend": "say", "played": play},
+                confirm_fn=lambda k, d: seen.append(d) or True)}
+            res = tools["speak_text"].invoke({"text": "你好"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["backend"], "say")
+            self.assertIn("backend=say", seen[-1])
+        with mock.patch.object(hc.config_store, "read_values",
+                               return_value={"TTS_ENGINE": "off"}):
+            tools = {t.name: t for t in hc.build_tools(
+                self.ws, hc.CloudBridge(self.ws), allow_speech=True,
+                speech_fn=lambda *a, **k: {"ok": True},
+                confirm_fn=lambda k, d: True)}
+            self.assertFalse(tools["speak_text"].invoke({"text": "你好"})["ok"])
+
+    def test_windows_mp3_player_and_played_uses_returncode(self):
+        import tts, harness_core as hc
+        ps = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        with mock.patch.object(tts.shutil, "which", return_value=None), \
+                mock.patch.object(tts.os, "name", "nt"):
+            self.assertEqual(tts._player_cmd(pathlib.Path("C:/a.mp3")), [])
+            with self.assertRaises(tts.TTSError):
+                tts.play_audio(pathlib.Path("C:/a.mp3"))
+        with mock.patch.object(tts.shutil, "which", return_value=ps), \
+                mock.patch.object(tts.os, "name", "nt"):
+            self.assertEqual(tts._player_cmd(pathlib.Path("C:/a.wav"))[0], ps)
+        class FakeProc:
+            def __init__(self, rc):
+                self.rc = rc
+            def wait(self, timeout=None):
+                return self.rc
+        with mock.patch.object(hc.config_store, "read_values",
+                               return_value={"TTS_ENGINE": "say"}), \
+                mock.patch.object(tts, "synthesize_with_backend",
+                                  return_value=(self.ws / "a.wav", "say")), \
+                mock.patch.object(tts, "play_audio", return_value=FakeProc(3)):
+            ag = hc.Agent(self.ws, hc.LocalConfig())
+            res = ag._speak_agent("你好", play=True)
+            self.assertFalse(res["played"])
+            self.assertEqual(res["backend"], "say")
+
+    def test_tts_probe_async_posts_to_queue_and_poll_updates_label(self):
+        import harness_gui as hg, tts, queue
+        gui = object.__new__(hg.HarnessGUI)
+        gui.env_path = self.ws / ".env"
+        gui.q = queue.Queue()
+        gui.busy = False
+        gui._background = False
+        gui._poll_tick = 0
+        gui._quitting = False
+        gui._current_tab_key = "settings"
+        class FakeLabel:
+            def __init__(self):
+                self.text = ""
+            def configure(self, **kw):
+                if "text" in kw:
+                    self.text = kw["text"]
+        gui._tts_probe_label = FakeLabel()
+        with mock.patch("harness_gui.config_store.read_values",
+                        return_value={"TTS_ENGINE": "auto"}), \
+                mock.patch.object(tts, "resolve_backend", return_value=("say", ["say"])):
+            gui._refresh_tts_probe_async()
+            kind, txt = gui.q.get(timeout=3)
+            self.assertEqual(kind, "tts_probe")
+            self.assertIn("say", txt)
+            gui.q.put((kind, txt))
+            gui._poll(once=True)
+            self.assertIn("say", gui._tts_probe_label.text)
 
 
 if __name__ == "__main__":

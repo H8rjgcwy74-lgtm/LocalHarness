@@ -1,12 +1,14 @@
-"""tts.py — 本地语音朗读（多引擎）
+"""tts.py — 本地语音朗读（多引擎 + auto 自动探测后端）
 
-支持三种引擎，用户在「设置 → 语音」里自己选：
-  * speech  —— speech-swift CLI + CosyVoice3 MLX（本地克隆音色，零样本）
-  * openai —— OpenAI 兼容的 /v1/audio/speech（本地或自建 TTS 服务）
+引擎由用户在「设置 → 语音」里选，可选 auto 自动按本机可用性挑后端：
+  * auto    —— 按 TTS_AUTO_ORDER 依次探测已就绪后端，失败时有限回退下一个
+  * speech  —— speech-swift CLI + MLX 模型（macOS Apple Silicon，本地克隆音色）
+  * openai  —— OpenAI 兼容的 /v1/audio/speech（本地或自建服务，跨平台）
+  * piper   —— Piper / ONNX 本地语音模型（跨平台，需 CLI + .onnx 模型）
   * say     —— macOS 内置 say（零依赖，最快）
 
 只做两件事：把文字合成为音频文件、（可选）用系统播放器播放。
-不依赖 Python 第三方库；文本与音频都留在本机；结果按内容哈希缓存。
+不依赖 Python 第三方库；文本与音频都留在本机；结果按内容哈希缓存（含实际后端）。
 """
 from __future__ import annotations
 import error_log
@@ -20,6 +22,8 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -200,6 +204,41 @@ def _synth_speech(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     return tmp
 
 
+def _synth_piper(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
+    """跨平台本地 ONNX 引擎：piper --model <onnx> --output_file <tmp>，文本经 stdin 传入。"""
+    raw = str(cfg.get("TTS_PIPER_CLI") or "").strip()
+    cli = ""
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_file():
+            cli = str(p)
+        else:
+            cli = shutil.which(raw) or ""
+    if not cli:
+        cli = shutil.which("piper") or ""
+    if not cli:
+        raise TTSError("未找到 piper CLI（设置 TTS_PIPER_CLI 或安装到 PATH）")
+    model = str(cfg.get("TTS_PIPER_MODEL") or "").strip()
+    if not model:
+        raise TTSError("未设置 Piper ONNX 模型路径（TTS_PIPER_MODEL）")
+    mp = Path(model).expanduser()
+    if not mp.is_file():
+        raise TTSError(f"找不到 Piper ONNX 模型：{model}")
+    cmd = [cli, "--model", str(mp), "--output_file", str(tmp)]
+    cmd += _split_extra_args(cfg.get("TTS_PIPER_ARGS") or "")
+    try:
+        # 标准 piper CLI 从 stdin 读文本（不接位置参数）
+        r = subprocess.run(cmd, input=spoken.encode("utf-8"),
+                           capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise TTSError("Piper 合成超时（300s）")
+    if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 1000:
+        err = decode_output(r.stderr) + decode_output(r.stdout)
+        lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        raise TTSError("Piper 合成失败：" + (" / ".join(lines[-3:])[:300] or f"rc={r.returncode}"))
+    return tmp
+
+
 def _synth_openai(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     base = str(cfg.get("TTS_BASE_URL") or "").strip().rstrip("/")
     if not base:
@@ -262,8 +301,140 @@ def _synth_say(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     return tmp
 
 
-def _cache_key(spoken: str, cfg: dict) -> str:
-    engine = str(cfg.get("TTS_ENGINE") or "off").lower()
+# auto 探测顺序：TTS_AUTO_ORDER 可覆盖（逗号分隔）；TTS_AUTO_PREFER 可把某后端提到首位
+AUTO_ORDER = ("openai", "speech", "piper", "say")
+_PROBE_TTL = 60.0
+_PROBE_CACHE: dict = {}
+
+
+def _cfg_probe_key(cfg: dict) -> str:
+    keys = ("TTS_ENGINE", "TTS_AUTO_PREFER", "TTS_AUTO_ORDER",
+            "TTS_BASE_URL", "TTS_CLI", "TTS_SPEECH_ENGINE", "TTS_SPEECH_MODEL",
+            "TTS_SPEECH_ARGS", "TTS_LANGUAGE", "TTS_BUNDLE_DIR",
+            "TTS_TOKENIZER", "TTS_PIPER_CLI", "TTS_PIPER_MODEL",
+            "TTS_REF_AUDIO", "TTS_SAY_VOICE", "TTS_MODEL", "TTS_VOICE",
+            "TTS_API_KEY", "TTS_MAX_CHARS")
+    return "\x1f".join(f"{k}={cfg.get(k, '')}" for k in keys)
+
+
+def _probe_openai(cfg: dict) -> bool:
+    """默认 TTS_BASE_URL 探活：只认真正在监听的 HTTP 服务，不发音频、不下载。"""
+    base = str(cfg.get("TTS_BASE_URL") or "").strip().rstrip("/")
+    if not base:
+        return False
+    try:
+        u = urllib.parse.urlparse(base)
+        host = u.hostname or ""
+        if not host:
+            return False
+        port = u.port or (443 if u.scheme == "https" else 80)
+        req = urllib.request.Request(base + "/models", method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=1.5) as r:
+            r.read(2048)
+        return True
+    except urllib.error.HTTPError:
+        # 服务在监听但 /models 未实现（部分 TTS 服务只提供 /audio/speech），仍算可达
+        return True
+    except Exception as e:
+        error_log.swallow("tts.probe_openai", e)
+        return False
+
+
+def _probe_speech(cfg: dict) -> bool:
+    """CLI 存在且本机已有可用模型才算就绪（不触发首次下载）。"""
+    try:
+        resolve_cli(cfg)
+    except TTSError:
+        return False
+    eng = str(cfg.get("TTS_SPEECH_ENGINE") or "cosyvoice").strip().lower()
+    if eng == "cosyvoice":
+        bundle = str(cfg.get("TTS_BUNDLE_DIR") or "").strip()
+        if not bundle:
+            for cand in (Path.home() / "ai-models/CosyVoice3-0.5B-MLX-8bit",
+                         Path.home() / "ai-models/CosyVoice3-0.5B-MLX-16bit"):
+                if (cand / "llm.safetensors").is_file():
+                    bundle = str(cand)
+                    break
+        if not bundle:
+            return False
+        if not (Path(bundle).expanduser() / "llm.safetensors").is_file():
+            return False
+        return True
+    # qwen3 / voxcpm2 等：按 engine 匹配当前 TTS_SPEECH_ENGINE（避免有
+    # CosyVoice 就把默认 qwen3 判为就绪而触发首次下载），且只认 speech CLI 来源
+    model = str(cfg.get("TTS_SPEECH_MODEL") or "").strip().lower()
+    try:
+        import backends
+        for m in backends.speech_models(cfg):
+            if m.get("kind") not in ("bundle", "cache", "hf"):
+                continue
+            if str(m.get("engine") or "").strip().lower() != eng:
+                continue
+            if model and model not in str(m.get("name") or "").lower():
+                continue
+            return True
+        return False
+    except Exception as e:
+        error_log.swallow("tts.probe_speech", e)
+        return False
+
+
+def _probe_piper(cfg: dict) -> bool:
+    raw = str(cfg.get("TTS_PIPER_CLI") or "").strip()
+    cli = ""
+    if raw:
+        p = Path(raw).expanduser()
+        cli = str(p) if p.is_file() else (shutil.which(raw) or "")
+    if not cli:
+        cli = shutil.which("piper") or ""
+    model = str(cfg.get("TTS_PIPER_MODEL") or "").strip()
+    return bool(cli and model and Path(model).expanduser().is_file())
+
+
+def _probe_say(cfg: dict) -> bool:
+    return bool(shutil.which("say") and shutil.which("afconvert"))
+
+
+def resolve_backend(cfg: dict, *, refresh: bool = False) -> tuple[str, list[str]]:
+    """返回 (首选后端, 可用后端有序列表)；auto 只探测已就绪后端，不下载。"""
+    global _PROBE_CACHE
+    key = _cfg_probe_key(cfg)
+    now = time.time()
+    if (not refresh and _PROBE_CACHE.get("key") == key
+            and now - float(_PROBE_CACHE.get("ts", 0)) < _PROBE_TTL):
+        return _PROBE_CACHE["primary"], list(_PROBE_CACHE["available"])
+    probes = {"openai": _probe_openai, "speech": _probe_speech,
+              "piper": _probe_piper, "say": _probe_say}
+    order_raw = str(cfg.get("TTS_AUTO_ORDER") or "").strip()
+    order = [x.strip().lower() for x in order_raw.split(",") if x.strip()] if order_raw else list(AUTO_ORDER)
+    available: list[str] = []
+    seen = set()
+    for name in order:
+        if name in probes and name not in seen:
+            seen.add(name)
+            if probes[name](cfg):
+                available.append(name)
+    prefer = str(cfg.get("TTS_AUTO_PREFER") or "auto").strip().lower()
+    primary = prefer if prefer in available else (available[0] if available else "")
+    _PROBE_CACHE = {"key": key, "ts": now, "primary": primary, "available": available}
+    return primary, available
+
+
+def _synth_for(engine: str, spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
+    if engine == "speech":
+        return _synth_speech(spoken, cfg, cache_dir, tmp)
+    if engine == "openai":
+        return _synth_openai(spoken, cfg, cache_dir, tmp)
+    if engine == "piper":
+        return _synth_piper(spoken, cfg, cache_dir, tmp)
+    if engine == "say":
+        return _synth_say(spoken, cfg, cache_dir, tmp)
+    raise TTSError(f"未知语音引擎：{engine}")
+
+
+def _cache_key(spoken: str, cfg: dict, resolved: str = "") -> str:
+    engine = str(resolved or cfg.get("TTS_ENGINE") or "off").lower()
     parts = [engine, spoken]
     if engine == "speech":
         parts += [str(cfg.get("TTS_SPEECH_ENGINE") or "cosyvoice"),
@@ -278,57 +449,105 @@ def _cache_key(spoken: str, cfg: dict) -> str:
         parts += [str(cfg.get("TTS_BASE_URL") or ""),
                   str(cfg.get("TTS_MODEL") or ""),
                   str(cfg.get("TTS_VOICE") or "")]
+    elif engine == "piper":
+        parts += [str(cfg.get("TTS_PIPER_MODEL") or ""),
+                  str(cfg.get("TTS_PIPER_ARGS") or "")]
     elif engine == "say":
         parts += [str(cfg.get("TTS_SAY_VOICE") or "")]
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
-def synthesize(text: str, cfg: dict, cache_dir: Path) -> Path:
-    """合成一段文字，返回音频路径（带缓存）。失败抛 TTSError。"""
+def synthesize_with_backend(text: str, cfg: dict, cache_dir: Path) -> tuple[Path, str]:
+    """合成一段文字，返回 (音频路径, 实际使用的后端)。失败抛 TTSError。"""
     engine = str(cfg.get("TTS_ENGINE") or "off").lower()
     if engine == "cosyvoice":      # 旧配置兼容
         engine = "speech"
-    if engine not in ("speech", "openai", "say"):
+    if engine == "auto":
+        primary, available = resolve_backend(cfg)
+        if not available:
+            raise TTSError("朗读未启用：没有找到可用的语音后端（设置 → 语音）")
+        candidates = [primary] + [x for x in available if x != primary]
+    elif engine in ("speech", "openai", "piper", "say"):
+        candidates = [engine]
+    else:
         raise TTSError("朗读未启用（设置 → 语音）")
     spoken = clean_text(text, int(cfg.get("TTS_MAX_CHARS") or 1500))
     if not spoken:
         raise TTSError("没有可朗读的文字")
 
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key = _cache_key(spoken, cfg)
-    for ext in (".wav", ".mp3"):
-        dest = cache_dir / f"{key}{ext}"
-        if dest.is_file() and dest.stat().st_size > 1000:
-            return dest
+    last_err = ""
+    for idx, eng in enumerate(candidates):
+        key = _cache_key(spoken, cfg, resolved=eng)
+        for ext in (".wav", ".mp3"):
+            dest = cache_dir / f"{key}{ext}"
+            if dest.is_file() and dest.stat().st_size > 1000:
+                return dest, eng
+        tmp = cache_dir / f".{key}.{int(time.time())}.wav"
+        try:
+            out = _synth_for(eng, spoken, cfg, cache_dir, tmp)
+        except Exception as e:
+            last_err = f"{eng}: {str(e)[:160]}"
+            if engine == "auto" and idx + 1 < len(candidates):
+                error_log.swallow("tts.synthesize.fallback", e)
+                continue
+            raise TTSError("合成失败：" + last_err) from e
+        if out != tmp:
+            # openai 返回 mp3 时：out 已有正确后缀
+            replace_with_retry(out, cache_dir / f"{key}{out.suffix}")
+            dest = cache_dir / f"{key}{out.suffix}"
+        else:
+            replace_with_retry(tmp, cache_dir / f"{key}.wav")
+            dest = cache_dir / f"{key}.wav"
+        try:
+            files = sorted(cache_dir.glob("*.*"), key=lambda p: p.stat().st_mtime,
+                           reverse=True)
+            for old in files[40:]:
+                old.unlink()
+        except Exception as e:
+            error_log.swallow("tts.synthesize", e)
+        return dest, eng
+    raise TTSError("合成失败：" + (last_err or "无可用后端"))
 
-    tmp = cache_dir / f".{key}.{int(time.time())}.wav"
-    if engine == "speech":
-        out = _synth_speech(spoken, cfg, cache_dir, tmp)
-    elif engine == "openai":
-        out = _synth_openai(spoken, cfg, cache_dir, tmp)
-    else:
-        out = _synth_say(spoken, cfg, cache_dir, tmp)
-    if out != tmp:
-        # openai 返回 mp3 时：out 已有正确后缀
-        replace_with_retry(out, cache_dir / f"{key}{out.suffix}")
-        dest = cache_dir / f"{key}{out.suffix}"
-    else:
-        replace_with_retry(tmp, cache_dir / f"{key}.wav")
-        dest = cache_dir / f"{key}.wav"
-    try:
-        files = sorted(cache_dir.glob("*.*"), key=lambda p: p.stat().st_mtime,
-                       reverse=True)
-        for old in files[40:]:
-            old.unlink()
-    except Exception as e:
-        error_log.swallow("tts.synthesize", e)
-    return dest
+
+def synthesize(text: str, cfg: dict, cache_dir: Path) -> Path:
+    """合成一段文字，返回音频路径（带缓存）。失败抛 TTSError。"""
+    return synthesize_with_backend(text, cfg, cache_dir)[0]
+
+
+def _player_cmd(path: Path) -> list[str]:
+    """按平台挑播放器：macOS afplay → ffplay/aplay/paplay → Windows PowerShell。"""
+    player = shutil.which("afplay")
+    if player:
+        return [player, str(path)]
+    ffplay = shutil.which("ffplay")
+    if ffplay:
+        return [ffplay, "-nodisp", "-autoexit", "-loglevel", "error", str(path)]
+    for name in ("aplay", "paplay"):
+        p = shutil.which(name)
+        if p:
+            return [p, str(path)]
+    if os.name == "nt" and path.suffix.lower() == ".wav":
+        # SoundPlayer 只支持 WAV；mp3 需 ffplay（上面已优先尝试）
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if ps:
+            safe = str(path).replace("'", "''")
+            return [ps, "-NoProfile", "-NonInteractive", "-Command",
+                    f"(New-Object System.Media.SoundPlayer '{safe}').PlaySync()"]
+    return []
+
+
+def play_audio(path: Path) -> subprocess.Popen:
+    """用系统播放器播放音频（wav/mp3），返回进程句柄（可 terminate 停止）。"""
+    cmd = _player_cmd(Path(path))
+    if not cmd:
+        if os.name == "nt" and Path(path).suffix.lower() != ".wav":
+            raise TTSError("Windows 下播放 mp3 需要 ffplay（或让 TTS 服务返回 wav）")
+        raise TTSError("找不到可用的音频播放器（afplay / ffplay / aplay / paplay）")
+    return subprocess.Popen(cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def play_wav(path: Path) -> subprocess.Popen:
-    """用系统播放器播放音频（wav/mp3），返回进程句柄（可 terminate 停止）。"""
-    player = shutil.which("afplay")
-    if not player:
-        raise TTSError("找不到 afplay，无法播放")
-    return subprocess.Popen([player, str(path)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """兼容旧调用名。"""
+    return play_audio(path)

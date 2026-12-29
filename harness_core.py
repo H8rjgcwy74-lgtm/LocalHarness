@@ -2100,6 +2100,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 allow_skill_write: bool = False, allow_web_fetch: bool = False,
                 allow_backend: bool = False, allow_media: bool = False,
                 media_fn: Callable[..., dict] | None = None,
+                allow_speech: bool = False,
+                speech_fn: Callable[..., dict] | None = None,
                 confirm_fn: Callable[[str, str], bool] | None = None,
                 audit: Any = None, block_keywords: str | None = None,
                 spawn_fn: Callable[..., dict] | None = None,
@@ -4337,6 +4339,73 @@ def build_tools(ws: Path, bridge: CloudBridge,
 
         tools.append(generate_media)
 
+    if allow_speech and speech_fn is not None:
+        @tool
+        def speak_text(text: str = "", play: bool = False) -> dict:
+            """Synthesize text to an audio file using the configured local speech backend.
+
+            Runs one-shot (no background task): returns the generated audio path plus the
+            resolved backend. play=True also plays the audio through the system player.
+            Every call needs the user's GUI confirmation and passes the blocked-keyword
+            gate. Text is cleaned and capped by TTS_MAX_CHARS. The speech backend is the
+            one configured in Settings → Voice (auto probes local available backends).
+            Do not claim audio was produced until this call returns ok=True."""
+            import tts as _tts
+            raw = str(text or "").strip()
+            if not raw:
+                return {"ok": False, "error": "text is empty"}
+            try:
+                max_chars = int(_backend_vals().get("TTS_MAX_CHARS") or 1500)
+            except Exception:
+                max_chars = 1500
+            spoken = _tts.clean_text(raw, max_chars)
+            if not spoken:
+                return {"ok": False, "error": "no speakable text after cleaning"}
+            hit = _kw_hit(spoken)
+            if hit:
+                return _kw_block(hit, "speak_text", "text")
+            vals = _backend_vals()
+            engine = str(vals.get("TTS_ENGINE") or "auto").strip().lower()
+            if engine == "cosyvoice":      # 旧配置兼容
+                engine = "speech"
+            resolved, avail = "", []
+            if engine == "auto":
+                try:
+                    resolved, avail = _tts.resolve_backend(vals)
+                except Exception as e:
+                    error_log.swallow("harness_core.speak_text.resolve", e)
+                if not resolved:
+                    return {"ok": False, "error": "no available speech backend"}
+            elif engine in ("speech", "openai", "piper", "say"):
+                # 显式引擎：不做 auto 探测，确认详情/返回值直接反映配置引擎
+                resolved, avail = engine, [engine]
+            else:
+                return {"ok": False, "error": f"speech disabled or unknown engine: {engine}"}
+            detail = (f"engine={engine} | backend={resolved or 'none'} | "
+                      f"available={','.join(avail) or 'none'} | play={bool(play)} | "
+                      f"text={' '.join(spoken.split())[:160]!r}")
+            args_box = {"text": spoken, "play": bool(play)}
+            if confirm_fn is None or not _poison_confirm(
+                    "speech", detail, "speak_text", args_box):
+                return {"ok": False, "cancelled": True,
+                        "error": "user declined or no confirmation"}
+            try:
+                rec = speech_fn(spoken, play=bool(play))
+            except Exception as e:
+                return {"ok": False,
+                        "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            if not rec or not rec.get("ok"):
+                return {"ok": False,
+                        "error": f"speech synthesis failed: {str((rec or {}).get('error') or 'unknown')[:160]}"}
+            emit(f"[speak_text] {rec.get('path', '')} backend={rec.get('backend', '?')}\n")
+            return {"ok": True, "path": rec.get("path", ""),
+                    "backend": rec.get("backend", resolved),
+                    "played": bool(rec.get("played", False)),
+                    "note": ("Audio synthesized; the file is saved locally. "
+                             "Only report success after this call returns ok=True.")}
+
+        tools.append(speak_text)
+
     if allow_backend:
         @tool
         def backend_control(action: str, name: str = "comfyui") -> dict:
@@ -5181,6 +5250,7 @@ class Agent:
                  full_access: bool = False, allow_exec: bool = False,
                  allow_skill_write: bool = False, allow_web_fetch: bool = False,
                  allow_backend: bool = False, allow_media: bool = False,
+                 allow_speech: bool = False,
                  confirm_fn: Callable[[str, str], bool] | None = None,
                  block_keywords: str | None = None,
                  ask_fn: Callable[[str, list[str]], str] | None = None,
@@ -5227,6 +5297,7 @@ class Agent:
         self.allow_web_fetch = bool(allow_web_fetch)
         self.allow_backend = bool(allow_backend)
         self.allow_media = bool(allow_media)
+        self.allow_speech = bool(allow_speech)
         # 媒体任务期间休眠本地模型：提交前卸载，全部媒体任务结束后唤醒
         self._media_sleep_depth = 0
         self._sleep_runs: set[str] = set()
@@ -5304,6 +5375,8 @@ class Agent:
                             allow_backend=self.allow_backend,
                             allow_media=self.allow_media,
                             media_fn=self._submit_agent_media if self.allow_media else None,
+                            allow_speech=self.allow_speech,
+                            speech_fn=self._speak_agent if self.allow_speech else None,
                             confirm_fn=confirm_fn, audit=self.audit,
                             block_keywords=self.block_keywords,
                             spawn_fn=self._submit_child if self._spawn_active else None,
@@ -5493,6 +5566,8 @@ class Agent:
             allow_backend=self.allow_backend,
             allow_media=self.allow_media,
             media_fn=self._submit_agent_media if self.allow_media else None,
+            allow_speech=self.allow_speech,
+            speech_fn=self._speak_agent if self.allow_speech else None,
             confirm_fn=self._confirm_fn, audit=self.audit,
             block_keywords=self.block_keywords,
             spawn_fn=self._submit_child if self._spawn_active else None,
@@ -5536,9 +5611,9 @@ class Agent:
                         allow_skill_write: bool = False, allow_web_fetch: bool = False,
                         block_keywords: str | None = None, allow_mcp: bool = False,
                         allow_backend: bool = False, allow_dsh_plugins: bool = False,
-                        allow_media: bool = False):
+                        allow_media: bool = False, allow_speech: bool = False):
         """设置页改权限后热更新：全访问只切模块开关（所有工具走 safe_resolve）；
-        执行/新建技能/MCP/后端/媒体开关影响工具定义，需重建 tools + graph。"""
+        执行/新建技能/MCP/后端/媒体/语音开关影响工具定义，需重建 tools + graph。"""
         new_kw = block_keywords if block_keywords is not None else self.block_keywords
         changed = (full_access != self.full_access) or (allow_exec != self.allow_exec) \
                   or (allow_skill_write != self.allow_skill_write) \
@@ -5547,6 +5622,7 @@ class Agent:
                   or (bool(allow_mcp) != self.allow_mcp) \
                   or (bool(allow_dsh_plugins) != self.allow_dsh_plugins) \
                   or (bool(allow_media) != self.allow_media) \
+                  or (bool(allow_speech) != self.allow_speech) \
                   or (parse_block_keywords(new_kw) != parse_block_keywords(self.block_keywords))
         self.full_access = bool(full_access)
         self.allow_exec = bool(allow_exec)
@@ -5554,6 +5630,7 @@ class Agent:
         self.allow_web_fetch = bool(allow_web_fetch)
         self.allow_backend = bool(allow_backend)
         self.allow_media = bool(allow_media)
+        self.allow_speech = bool(allow_speech)
         self.block_keywords = new_kw
         if changed:
             # MCP 总开关：开 → 建注册表并启动启用的 server；关 → 杀进程并注销全部 MCP 工具
@@ -5983,6 +6060,17 @@ class Agent:
                 "it multiple times or revise the prompt/input image after inspecting a "
                 "result; do not claim an image/video was generated until the result "
                 "arrives. Use backend_status to check whether ComfyUI is running.\n"
+            )
+        if self.allow_speech:
+            prompt += (
+                "\n[SPEECH SYNTHESIS]\n"
+                "Tool speak_text synthesizes text into a local audio file using the "
+                "speech backend configured in Settings → Voice (auto probes available "
+                "backends). It returns synchronously with the audio path and resolved "
+                "backend; play=True also plays it through the system player. Each call "
+                "needs the user's GUI confirmation and passes the blocked-keyword gate. "
+                "This tool is for generating audio assets on request, not for speaking "
+                "your chat replies automatically.\n"
             )
         prompt += (
             "\n[REMINDER HOOKS]\n"
@@ -7026,6 +7114,59 @@ class Agent:
             timeout = 0
         return self.submit_media(prompt, kind=k, steps=st, seed=seed, image=image,
                                  timeout=timeout, sleep=None, origin="agent")
+
+    def _speak_agent(self, text: str, *, play: bool = False) -> dict:
+        """speak_text 工具入口：按次合成音频并返回路径，可选播放；记审计。"""
+        import tts as _tts
+        try:
+            vals = config_store.read_values()
+        except Exception:
+            vals = {}
+        engine = str(vals.get("TTS_ENGINE") or "auto").strip().lower()
+        if engine == "cosyvoice":      # 旧配置兼容
+            engine = "speech"
+        resolved = ""
+        if engine == "auto":
+            try:
+                resolved, _avail = _tts.resolve_backend(vals)
+            except Exception as e:
+                error_log.swallow("harness_core._speak_agent.resolve", e)
+            if not resolved:
+                return {"ok": False, "error": "no available speech backend"}
+        elif engine in ("speech", "openai", "piper", "say"):
+            resolved = engine
+        else:
+            return {"ok": False, "error": f"speech disabled or unknown engine: {engine}"}
+        cache = self.ws.parent / "tts_cache"
+        try:
+            path, used_backend = _tts.synthesize_with_backend(text, vals, cache)
+            played = False
+            if play:
+                proc = _tts.play_audio(path)
+                if hasattr(proc, "wait"):
+                    try:
+                        played = (proc.wait(timeout=120) == 0)
+                    except Exception as e:
+                        error_log.swallow("harness_core._speak_agent.wait", e)
+                        try:
+                            proc.terminate()
+                        except Exception as e2:
+                            error_log.swallow("harness_core._speak_agent.terminate", e2)
+                        played = False
+                else:
+                    played = True
+            try:
+                self.audit.log("speech.synthesize", actor="agent",
+                               data={"backend": used_backend, "play": bool(play),
+                                     "path": str(path.name),
+                                     "chars": len(str(text or ""))})
+            except Exception as e:
+                error_log.swallow("harness_core._speak_agent.audit", e)
+            return {"ok": True, "path": str(path), "backend": used_backend,
+                    "played": played}
+        except Exception as e:
+            error_log.swallow("harness_core._speak_agent", e)
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
     def _run_media(self, prompt: str, run_id: str, cancel_event, payload: dict) -> str:
         """media 任务执行体（TaskRunner 线程）：直接调媒体后端，不经过语言模型。

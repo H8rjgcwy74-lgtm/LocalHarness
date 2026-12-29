@@ -49,6 +49,7 @@ DEFAULTS = {
     "HARNESS_ALLOW_MCP": "0",         # 1 = 启用 MCP 工具（只注册 mcp.json 里勾选过的工具，每条仍需 GUI 确认）
     "HARNESS_ALLOW_DSH_PLUGINS": "0", # 1 = 启用 DSH/Cordis 插件兼容层（实验性；按 plugins.json 加载，需 Node.js）
     "HARNESS_ALLOW_MEDIA": "0",       # 1 = 注册 generate_media（后台提交图片/视频生成，每条仍需 GUI 确认）
+    "HARNESS_ALLOW_SPEECH": "0",      # 1 = 注册 speak_text（按次语音合成，每条仍需 GUI 确认）
     # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（默认开启；云端观察员仍默认禁止）
     "HARNESS_POISON_GUARD": "1",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
     "HARNESS_POISON_REVIEWER": "auto",    # auto | off | local | dedicated | cloud
@@ -134,8 +135,10 @@ DEFAULTS = {
     "BACKEND_LLM_WAKE_CMD": "",         # 可选：默认不执行（LM Studio 按需加载）
     "BACKEND_TTS_START": "",            # 可选：仅 TTS_ENGINE=openai 时生效
     "BACKEND_TTS_STOP": "",
-    # 语音合成（朗读）：外部 speech-swift CLI + CosyVoice3 MLX 模型，纯本地
-    "TTS_ENGINE": "off",                # off | speech | openai | say
+    # 语音合成（朗读）：auto 自动探测后端，或手动指定 speech/openai/piper/say
+    "TTS_ENGINE": "auto",               # auto | off | speech | openai | piper | say
+    "TTS_AUTO_PREFER": "auto",          # auto 首选后端（auto/speech/openai/piper/say）
+    "TTS_AUTO_ORDER": "",               # auto 探测顺序（逗号分隔，留空用默认）
     "TTS_CLI": "speech",                # speech 引擎：speech-swift CLI（PATH 或绝对路径）
     "TTS_SPEECH_ENGINE": "cosyvoice",   # speech-swift 内部引擎：cosyvoice/qwen3/kokoro/...
     "TTS_SPEECH_MODEL": "",             # speech 引擎的模型（可选，qwen3 用 --model）
@@ -149,6 +152,9 @@ DEFAULTS = {
     "TTS_MODEL": "tts-1",               # openai 引擎：模型名
     "TTS_VOICE": "alloy",               # openai 引擎：声音
     "TTS_API_KEY": "local",             # openai 引擎：API key（本地服务可随便填）
+    "TTS_PIPER_CLI": "",                # piper 引擎：CLI 命令或绝对路径（留空找 PATH）
+    "TTS_PIPER_MODEL": "",              # piper 引擎：.onnx 模型路径（必填）
+    "TTS_PIPER_ARGS": "",               # piper 引擎：额外参数（原样传给 piper）
     "TTS_SAY_VOICE": "Tingting",        # say 引擎：系统嗓音名
     "TTS_AUTO_READ": "0",               # 1 = 自动朗读新回复
     "TTS_MAX_CHARS": "1500",            # 单次朗读的最大字符数
