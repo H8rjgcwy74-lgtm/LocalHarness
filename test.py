@@ -12377,7 +12377,7 @@ class AceStepAudioTests(Base):
                 mock.patch.object(media_gen, "generate", side_effect=fake_generate):
             rel = agent._run_media("轻音乐", "runid1", threading.Event(),
                                    {"kind": "audio"})
-        self.assertEqual(rel, "generated/acestep.mp3")
+        self.assertEqual(rel, str(pathlib.Path("generated") / "acestep.mp3"))
         self.assertEqual(seen["protocol"], "acestep")
         self.assertEqual(seen["audio_base"], media_gen.ACESTEP_DEFAULT_BASE)
         self.assertEqual(seen["kind"], "audio")
@@ -12511,9 +12511,9 @@ class AceStepAudioTests(Base):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"z" * 1200)
         before = file_bridge.snapshot_media(self.ws)
-        self.assertIn("workspace/generated/song.mp3", before)
-        self.assertEqual(file_bridge.new_media_since(self.ws, {}),
-                         ["workspace/generated/song.mp3"])
+        rel = str(pathlib.Path("workspace") / "generated" / "song.mp3")
+        self.assertIn(rel, before)
+        self.assertEqual(file_bridge.new_media_since(self.ws, {}), [rel])
         paths = file_bridge.find_media_paths(self.ws, "生成好了 <workspace/generated/song.mp3>")
         self.assertEqual(paths, [p.resolve()])
         arts = file_bridge.list_artifacts(self.ws)
