@@ -12921,6 +12921,138 @@ class MediaVoiceSmartTests(Base):
         gi = (pathlib.Path(__file__).resolve().parent / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("ui_prefs.json", gi)
 
+    # ---------- 内置 skill 启动同步 ----------
+    def test_seed_sync_adds_updates_respects_changes_and_deletions(self):
+        import skill_manager as sm
+        ws = self.ws / "ws_sync"
+        ws.mkdir()
+        seed = self.ws / "seed_fake"
+
+        def mkskill(name, body):
+            d = seed / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(body, encoding="utf-8")
+            return d
+        mkskill("alpha", "skill a v1")
+        mkskill("beta", "skill b v1")
+        with mock.patch.object(sm, "SEED", seed):
+            r = sm.sync_seed(ws, audit=None)
+            self.assertEqual(sorted(r["added"]), ["alpha", "beta"])
+            self.assertTrue((ws / "skills" / "alpha" / ".trusted").is_file())
+            state = json.loads((ws / sm.SEED_STATE_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(set(state["skills"]), {"alpha", "beta"})
+            # 用户修改 alpha；beta 没改
+            (ws / "skills" / "alpha" / "SKILL.md").write_text("my edit", encoding="utf-8")
+            mkskill("alpha", "skill a v2")
+            mkskill("beta", "skill b v2")
+            r2 = sm.sync_seed(ws, audit=None)
+            self.assertEqual(r2["added"], [])
+            self.assertEqual(r2["updated"], ["beta"])
+            self.assertIn("my edit", (ws / "skills" / "alpha" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("skill b v2", (ws / "skills" / "beta" / "SKILL.md").read_text(encoding="utf-8"))
+            # 用户删掉 beta 后，随包再变也不复活
+            shutil.rmtree(ws / "skills" / "beta")
+            mkskill("beta", "skill b v3")
+            r3 = sm.sync_seed(ws, audit=None)
+            self.assertFalse((ws / "skills" / "beta").exists())
+            self.assertEqual(r3["added"], [])
+            # 新版新增 gamma 自动装入；用户取消信任后更新内容仍保持不信任
+            mkskill("gamma", "g1")
+            r4 = sm.sync_seed(ws, audit=None)
+            self.assertEqual(r4["added"], ["gamma"])
+            self.assertTrue((ws / "skills" / "gamma" / ".trusted").is_file())
+            (ws / "skills" / "gamma" / ".trusted").unlink()
+            mkskill("gamma", "g2")
+            r5 = sm.sync_seed(ws, audit=None)
+            self.assertEqual(r5["updated"], ["gamma"])
+            self.assertFalse((ws / "skills" / "gamma" / ".trusted").exists())
+            self.assertIn("g2", (ws / "skills" / "gamma" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_seed_sync_legacy_records_identical_only(self):
+        import skill_manager as sm
+        ws = self.ws / "ws_legacy"
+        seed = self.ws / "seed_legacy"
+        for nm, body in (("same", "v1"), ("diff", "v1")):
+            d = seed / nm
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(body, encoding="utf-8")
+        for nm, body in (("same", "v1"), ("diff", "user-custom")):
+            d = ws / "skills" / nm
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(body, encoding="utf-8")
+            (d / ".trusted").write_text("trusted\n", encoding="utf-8")
+        with mock.patch.object(sm, "SEED", seed):
+            r = sm.sync_seed(ws, audit=None)
+        self.assertEqual(r["recorded"], ["same"])
+        self.assertNotIn("diff", r["recorded"])
+        self.assertIn("user-custom", (ws / "skills" / "diff" / "SKILL.md").read_text(encoding="utf-8"))
+        state = json.loads((ws / sm.SEED_STATE_NAME).read_text(encoding="utf-8"))
+        self.assertIn("same", state["skills"])
+        self.assertNotIn("diff", state["skills"])
+
+    def test_seed_state_file_is_forbidden_and_private(self):
+        import stat
+        import skill_manager as sm
+        ws = self.ws / "ws_prot"
+        ws.mkdir()
+        r = sm.sync_seed(ws, audit=None)
+        self.assertTrue(r["ok"])
+        state = ws / sm.SEED_STATE_NAME
+        self.assertTrue(state.is_file())
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        self.assertIn(state.resolve(), hc._forbidden_roots(ws))
+
+    # ---------- TTS 后端状态语义 ----------
+    def test_tts_status_extra_ready_and_ondemand(self):
+        import backends as bk
+        import tts as T
+        base = {"name": "tts", "mode": "ondemand", "engine": "auto"}
+        with mock.patch.object(T, "resolve_backend", return_value=("say", ["say"])):
+            out = bk._tts_status_extra({"TTS_ENGINE": "auto"}, dict(base))
+        self.assertTrue(out["ready"])
+        self.assertEqual(out.get("resolved"), "say")
+        self.assertTrue(out["ondemand"])
+        self.assertFalse(out["starts_required"])
+        with mock.patch.object(T, "probe_engine", return_value=(False, "tts.probe.reason.no_say")):
+            out = bk._tts_status_extra({"TTS_ENGINE": "say"}, dict(base))
+        self.assertFalse(out["ready"])
+        self.assertEqual(out["not_ready_reason"], "tts.probe.reason.no_say")
+        out = bk._tts_status_extra({"TTS_ENGINE": "off"}, dict(base))
+        self.assertFalse(out["ready"])
+        proc = {"name": "tts", "mode": "process", "engine": "openai"}
+        with mock.patch.object(T, "probe_engine", return_value=(True, "")):
+            out = bk._tts_status_extra({"TTS_ENGINE": "openai"}, dict(proc))
+        self.assertTrue(out["ready"])
+        self.assertFalse(out["ondemand"])
+        self.assertTrue(out["starts_required"])
+
+    def test_backend_control_ondemand_tts_hint(self):
+        tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws), allow_backend=True)
+        get = lambda n: next(t for t in tools if getattr(t, "name", "") == n)
+        with mock.patch("harness_core.config_store.read_values",
+                        return_value={"TTS_ENGINE": "auto"}):
+            res = get("backend_control").invoke({"action": "start", "name": "tts"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "ondemand_engine")
+        self.assertIn("HARNESS_ALLOW_SPEECH", res["hint"])
+        doc = getattr(get("backend_status"), "description", "") or ""
+        self.assertIn("mode=ondemand", doc)
+        self.assertIn("ready", doc)
+
+    def test_build_app_prunes_other_platform_tkdnd_dirs(self):
+        import build_app as ba
+        onedir = self.ws / "onedir"
+        tk = onedir / "_internal" / "tkinterdnd2" / "tkdnd"
+        for d in ("osx-arm64", "osx-arm64-tcl9", "osx-x64", "linux-x64", "win-x64"):
+            (tk / d).mkdir(parents=True)
+            (tk / d / "x.bin").write_bytes(b"x")
+        removed = ba.prune_unused_bundle_files(onedir, platform_name="darwin", arch="arm64")
+        left = sorted(p.name for p in tk.iterdir() if p.is_dir())
+        self.assertEqual(left, ["osx-arm64", "osx-arm64-tcl9"])
+        self.assertEqual(sorted(removed), ["linux-x64", "osx-x64", "win-x64"])
+        self.assertEqual(ba.prune_unused_bundle_files(self.ws / "none",
+                                                       platform_name="darwin"), [])
+
     def test_backend_sorted_places_acestep(self):
         try:
             import harness_gui as hg

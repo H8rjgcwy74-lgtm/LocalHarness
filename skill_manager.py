@@ -11,11 +11,15 @@ skill_manager.py — GUI 用的技能管理（导入 / 删除 / 可信切换 / �
 from __future__ import annotations
 import error_log
 
+import datetime
+import hashlib
+import json
 import re
 import shutil
-import datetime
 from pathlib import Path
 from typing import Any
+
+from atomic_write import atomic_write
 
 from skills_catalog import discover_skills, parse_frontmatter
 
@@ -148,28 +152,70 @@ def set_trusted(ws: Path, name: str, trusted: bool, audit: Any = None) -> dict:
     return {"ok": True, "name": name, "trusted": bool(trusted)}
 
 
+SEED_STATE_NAME = ".seed_skills_state.json"
+
+
+def fingerprint_skill(d: Path) -> str:
+    """skill 目录内容指纹（不含 .trusted，信任开关不算内容修改）。"""
+    h = hashlib.sha256()
+    for f in sorted(Path(d).rglob("*")):
+        if f.is_file() and f.name != ".trusted":
+            h.update(str(f.relative_to(d)).encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _state_path(ws: Path) -> Path:
+    return Path(ws) / SEED_STATE_NAME
+
+
+def _load_state(ws: Path) -> dict:
+    try:
+        p = _state_path(ws)
+        if not p.is_file():
+            return {"version": 1, "skills": {}}
+        obj = json.loads(p.read_text(encoding="utf-8") or "{}")
+        if not isinstance(obj, dict) or not isinstance(obj.get("skills"), dict):
+            return {"version": 1, "skills": {}}
+        return {"version": 1, "skills": dict(obj["skills"])}
+    except Exception as e:
+        error_log.swallow("skill_manager._load_state", e)
+        return {"version": 1, "skills": {}}
+
+
+def _save_state(ws: Path, state: dict) -> None:
+    try:
+        atomic_write(_state_path(ws),
+                     json.dumps(state, ensure_ascii=False, indent=2), mode=0o600)
+    except Exception as e:
+        error_log.swallow("skill_manager._save_state", e)
+
+
+def record_seed_installed(ws: Path) -> None:
+    """全量安装（install_skills.py）后，把随包内置 skill 的当前内容记为基线。"""
+    state = _load_state(ws)
+    for md in sorted(SEED.rglob("SKILL.md")):
+        src = md.parent
+        try:
+            state["skills"][_safe_name(src.name)] = {"sha": fingerprint_skill(src)}
+        except Exception as e:
+            error_log.swallow("skill_manager.record_seed_installed", e)
+    _save_state(ws, state)
+
+
 def reinstall_seed(ws: Path, audit: Any = None) -> dict:
     """恢复/更新作者补强 skill（带 .trusted）。不碰其他 skill。"""
-    import hashlib
-    skills_dir = ws / "skills"
+    skills_dir = Path(ws) / "skills"
     if not skills_dir.exists():
         skills_dir.mkdir(parents=True)
     names: list[str] = []
     changed: list[str] = []
-
-    def fingerprint(d: Path) -> str:
-        h = hashlib.sha256()
-        for f in sorted(d.rglob("*")):
-            if f.is_file():
-                h.update(str(f.relative_to(d)).encode())
-                h.update(f.read_bytes())
-        return h.hexdigest()
-
+    state = _load_state(ws)
     for md in sorted(SEED.rglob("SKILL.md")):
         src = md.parent
         name = _safe_name(src.name)
         dst = skills_dir / name
-        before = fingerprint(dst) if dst.is_dir() else ""
+        before = fingerprint_skill(dst) if dst.is_dir() else ""
         try:
             if dst.exists():
                 shutil.rmtree(dst)
@@ -178,9 +224,103 @@ def reinstall_seed(ws: Path, audit: Any = None) -> dict:
         except Exception:
             continue
         names.append(name)
-        if fingerprint(dst) != before:
+        state["skills"][name] = {"sha": fingerprint_skill(src)}
+        if fingerprint_skill(dst) != before:
             changed.append(name)
+    _save_state(ws, state)
     _log(audit, "skill.reinstall_seed", {
         "count": len(names), "restored": names, "changed": changed,
     })
     return {"ok": True, "count": len(names), "names": names, "changed": changed}
+
+
+def sync_seed(ws: Path, audit: Any = None) -> dict:
+    """启动时同步内置 skill（不覆盖用户改动，不复活用户删掉的）。
+
+    - 新版新增且从未安装过（状态文件无记录、磁盘也没有）→ 自动装入并写 .trusted；
+    - 已安装且内容与基线一致（用户没改过）、随包版本内容变了 → 更新内容并更新基线，
+      保留原信任状态（用户取消过信任的仍不写 .trusted）；
+    - 用户改过内容，或基线里有记录但磁盘上被删掉 → 不碰；
+    - 历史遗留（没有基线记录）：内容与随包版本完全一致才补记基线，否则视作用户改过。
+    """
+    skills_dir = Path(ws) / "skills"
+    try:
+        if not skills_dir.exists():
+            skills_dir.mkdir(parents=True)
+    except Exception as e:
+        error_log.swallow("skill_manager.sync_seed.mkdir", e)
+        return {"ok": False, "total": 0, "added": [], "updated": [],
+                "recorded": [], "skipped": 0}
+    state = _load_state(ws)
+    recs = state["skills"]
+    added: list[str] = []
+    updated: list[str] = []
+    recorded: list[str] = []
+    skipped = 0
+    total = 0
+    dirty = False
+    for md in sorted(SEED.rglob("SKILL.md")):
+        src = md.parent
+        name = _safe_name(src.name)
+        dst = skills_dir / name
+        try:
+            bundle_fp = fingerprint_skill(src)
+        except Exception:
+            continue
+        total += 1
+        rec = recs.get(name)
+        base_sha = str(rec.get("sha") or "") if isinstance(rec, dict) else ""
+        if not dst.is_dir():
+            if rec is not None:
+                skipped += 1          # 用户主动删过 → 尊重
+                continue
+            try:
+                shutil.copytree(src, dst)
+                (dst / ".trusted").write_text("trusted\n", encoding="utf-8")
+            except Exception as e:
+                error_log.swallow("skill_manager.sync_seed.add", e)
+                skipped += 1
+                continue
+            recs[name] = {"sha": bundle_fp}
+            added.append(name)
+            dirty = True
+            continue
+        try:
+            cur_fp = fingerprint_skill(dst)
+        except Exception:
+            skipped += 1
+            continue
+        if not base_sha:
+            if cur_fp == bundle_fp:
+                recs[name] = {"sha": bundle_fp}
+                recorded.append(name)
+                dirty = True
+            else:
+                skipped += 1          # 遗留工作区且与随包不一致 → 可能被改过，不动
+            continue
+        if cur_fp != base_sha:
+            skipped += 1              # 用户改过 → 不覆盖
+            continue
+        if cur_fp == bundle_fp:
+            continue
+        had_trusted = (dst / ".trusted").is_file()
+        try:
+            shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+            if had_trusted:
+                (dst / ".trusted").write_text("trusted\n", encoding="utf-8")
+        except Exception as e:
+            error_log.swallow("skill_manager.sync_seed.update", e)
+            skipped += 1
+            continue
+        recs[name] = {"sha": bundle_fp}
+        updated.append(name)
+        dirty = True
+    if dirty:
+        _save_state(ws, state)
+    res = {"ok": True, "total": total, "added": added, "updated": updated,
+           "recorded": recorded, "skipped": skipped, "names": sorted(recs)}
+    _log(audit, "skill.sync_seed", {"total": total, "added": added,
+                                    "updated": updated, "recorded": len(recorded),
+                                    "skipped": skipped})
+    return res

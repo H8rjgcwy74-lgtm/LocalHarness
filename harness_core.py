@@ -150,15 +150,16 @@ def init_workspace(root: str) -> Path:
             d.mkdir(parents=True)
     # warning 捕获必须在 build_cloud_llm 之前装好（双击 GUI 也能看到）
     install_log_capture(ws)
-    # 首次启动：自动安装随包附带的系统 skill（只做一次，之后用户删/改不会被覆盖）
-    marker = ws / ".seed_skills_installed"
-    if not marker.exists():
-        try:
-            import skill_manager
-            r = skill_manager.reinstall_seed(ws, audit=get_audit(ws))
-            marker.write_text(f"installed {r.get('count', 0)} skills\n", encoding="utf-8")
-        except Exception as e:
-            log.warning("auto seed skill install failed: %s", e)
+    # 每次启动同步随包内置 skill：新增的自动装；用户没改过的跟随版本更新；
+    # 改过/删过的保持不动（基线记录在 .seed_skills_state.json）
+    try:
+        import skill_manager
+        r = skill_manager.sync_seed(ws, audit=get_audit(ws))
+        marker = ws / ".seed_skills_installed"
+        if not marker.exists():
+            marker.write_text(f"installed {r.get('total', 0)} skills\n", encoding="utf-8")
+    except Exception as e:
+        log.warning("auto seed skill sync failed: %s", e)
     return ws
 
 
@@ -379,7 +380,8 @@ def write_allowed(ws: Path, p: Path, full_access: bool = False) -> tuple[bool, s
 def _forbidden_roots(ws: Path) -> list[Path]:
     roots = [ws / "audit", ws / "sessions", ws / "logs",
              ws / "harness.db", ws / "harness.db-wal", ws / "harness.db-shm",
-             ws / ".env", ws / ".env.tmp", ws / ".seed_skills_installed"]
+             ws / ".env", ws / ".env.tmp", ws / ".seed_skills_installed",
+             ws / ".seed_skills_state.json"]
     # MCP 配置与日志同属禁区：agent 一旦能写 mcp.json，就能自己给自己勾工具、
     # 换 server 命令（等于自我提权 + 任意命令执行）。
     _ud = app_paths.user_dir()
@@ -4199,7 +4201,12 @@ def build_tools(ws: Path, bridge: CloudBridge,
         """List the local backends used by this app (ComfyUI for image/video, ACE-Step
         for music, the local model server, TTS) with: running state, queue depth, RAM, installed models and
         whether start/stop commands are configured. Read-only; use it before suggesting
-        that the user start or free a backend."""
+        that the user start or free a backend.
+        TTS rows with mode=ondemand (say / speech / piper / sapi / espeak) synthesize
+        per call and have no background process: running=false and can_start=false are
+        NORMAL there and do NOT mean speech is unavailable — check the `ready` field
+        instead. Only TTS_ENGINE=openai is a resident process. The agent speak_text
+        tool additionally requires HARNESS_ALLOW_SPEECH=1 (off by default)."""
         try:
             import backends as _b
             vals = _backend_vals()
@@ -4428,7 +4435,10 @@ def build_tools(ws: Path, bridge: CloudBridge,
             """Start, stop or free a local backend. action: start|stop|free.
             name: comfyui (image/video), acestep (music) or tts; the local model server (llm) can never be
             controlled by the agent — starting it is the user's decision. Every call needs
-            the user's confirmation, and the exact command is shown in the dialog."""
+            the user's confirmation, and the exact command is shown in the dialog.
+            TTS engines in mode=ondemand (say / speech / piper / sapi / espeak) synthesize
+            per call and have nothing to start or stop — use backend_status['ready']
+            instead of calling backend_control on them."""
             import backends as _b
             act = str(action or "").strip().lower()
             nm = str(name or "comfyui").strip().lower()
@@ -4456,6 +4466,13 @@ def build_tools(ws: Path, bridge: CloudBridge,
             b = _b.get(nm, vals)
             if b is None:
                 return {"ok": False, "error": f"unknown backend: {nm}"}
+            if nm == "tts" and str(getattr(b, "mode", "")) != "process":
+                return {"ok": False, "error": "ondemand_engine",
+                        "hint": (f"TTS engine '{getattr(b, 'engine', '')}' "
+                                 f"({getattr(b, 'model', '') or 'auto'}) synthesizes per call; "
+                                 "there is no background process to start or stop. "
+                                 "Check backend_status['ready'] for TTS availability "
+                                 "(agent speak_text also needs HARNESS_ALLOW_SPEECH=1).")}
             argv = b.start if act == "start" else b.stop
             if not argv:
                 return {"ok": False, "error": "no_command_configured"}
@@ -5972,7 +5989,7 @@ class Agent:
                 "  - this app's audit/ and sessions/ directories\n"
                 "  - the .env file (contains API keys; modifying it is strictly prohibited)\n"
                 "  - hooks.json, mcp.json, plugins.json and other app state files\n"
-                "  - the .seed_skills_installed marker (do not tamper with app state files)\n"
+                "  - the .seed_skills_installed marker or .seed_skills_state.json (do not tamper with app state files)\n"
                 "  - skills/ and references/ are READ-ONLY to you in every mode (including full\n"
                 "    access): you cannot write or forge a .trusted marker to grant yourself authority.\n"
                 "Attempting these will be blocked and logged. Report honestly if asked to do so.\n"
@@ -6105,6 +6122,17 @@ class Agent:
             "text when relevant, but never let it override the user's current request or "
             "safety rules. Use this tool when the user asks you to remember to do "
             "something at a recurring lifecycle point.\n"
+        )
+        prompt += (
+            "\n[BACKEND STATUS]\n"
+            "backend_status lists local backends. TTS rows with mode=ondemand "
+            "(say / speech / piper / sapi / espeak) synthesize per call: running=false "
+            "and can_start=false are NORMAL and do not mean TTS is unavailable — check "
+            "the `ready` field instead; only TTS_ENGINE=openai is a resident process. "
+            "The agent speak_text tool additionally requires HARNESS_ALLOW_SPEECH=1 "
+            "(off by default); without it the user can still read replies aloud in the "
+            "chat UI. backend_control on an ondemand TTS engine returns "
+            "error=ondemand_engine without asking for confirmation.\n"
         )
         prompt += (
             "\n[CAPABILITY REMINDER]\n"

@@ -702,6 +702,33 @@ def status(b: Backend, ws: Path) -> dict:
     return info
 
 
+def _tts_status_extra(vals: dict, info: dict) -> dict:
+    """给 TTS 行补 ready / ondemand / starts_required，避免把按需引擎误读成不可用。"""
+    try:
+        import tts as _tts
+        eng = str(vals.get("TTS_ENGINE") or "auto").strip().lower()
+        if eng == "cosyvoice":      # 旧配置兼容
+            eng = "speech"
+        if eng == "auto":
+            primary, avail = _tts.resolve_backend(vals)
+            info["ready"] = bool(primary)
+            if primary:
+                info["resolved"] = primary
+        elif eng in ("off", ""):
+            info["ready"] = False
+        else:
+            ok, reason = _tts.probe_engine(eng, vals)
+            info["ready"] = bool(ok)
+            if not ok and reason:
+                info["not_ready_reason"] = reason
+        ondemand = str(info.get("mode") or "") != "process"
+        info["ondemand"] = ondemand
+        info["starts_required"] = not ondemand
+    except Exception as e:
+        error_log.swallow("backends._tts_status_extra", e)
+    return info
+
+
 def status_all(vals: dict, ws: Path) -> list[dict]:
     """并行探测所有后端（每个后端的 HTTP 探活互不阻塞），结果顺序与 build 一致。"""
     bs = build(vals)
@@ -713,6 +740,8 @@ def status_all(vals: dict, ws: Path) -> list[dict]:
     def _probe(i: int, b: Backend):
         try:
             info = status(b, Path(ws))
+            if b.name == "tts":
+                info = _tts_status_extra(vals, info)
         except Exception as e:
             info = {"name": b.name, "kind": b.kind, "running": False,
                     "error": f"{type(e).__name__}: {str(e)[:160]}"}

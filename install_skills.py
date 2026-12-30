@@ -48,6 +48,11 @@ def install(ws: Path) -> None:
         shutil.copytree(src, dst)
         (dst / ".trusted").write_text("trusted\n", encoding="utf-8")
         print(f"  installed: {name}")
+    try:
+        import skill_manager
+        skill_manager.record_seed_installed(ws)
+    except Exception as e:
+        print(f"  warning: baseline state not recorded: {e}")
     print(f"\n{len(dirs)} author skill(s) installed to {skills_dir}")
 
 

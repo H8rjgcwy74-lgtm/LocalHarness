@@ -256,6 +256,31 @@ def write_build_info(onedir: Path) -> Path:
     return target
 
 
+def prune_unused_bundle_files(onedir: Path, platform_name: str | None = None,
+                              arch: str | None = None) -> list[str]:
+    """删掉 tkinterdnd2 里非本机平台的 tkdnd 目录。
+
+    该包把每个平台的二进制都打进包；在 macOS 上保留 osx-x64 会让系统提示
+    「包含与后续 macOS 不兼容的 Intel 组件」（哪怕 arm64 实际加载的是
+    osx-arm64）。macOS arm64 只保留 osx-arm64 与 osx-arm64-tcl9。
+    """
+    tkdnd = Path(onedir) / "_internal" / "tkinterdnd2" / "tkdnd"
+    if not tkdnd.is_dir():
+        return []
+    removed: list[str] = []
+    plat = platform_name if platform_name is not None else sys.platform
+    if plat == "darwin":
+        import platform as _platform
+        a = (arch if arch is not None else _platform.machine()).lower()
+        keep = "osx-arm64" if a in ("arm64", "aarch64") else "osx-x64"
+        allowed = {keep, keep + "-tcl9"}
+        for d in sorted(tkdnd.iterdir()):
+            if d.is_dir() and d.name not in allowed:
+                shutil.rmtree(d, ignore_errors=True)
+                removed.append(d.name)
+    return removed
+
+
 def assemble_app(onedir: Path, app: Path):
     """
     把 onedir 放进 Contents/Resources，Contents/MacOS 放薄转发脚本。
@@ -357,6 +382,10 @@ def main():
     if not onedir.exists():
         print(f"❌ 未生成 onedir: {onedir}")
         return 1
+
+    pruned = prune_unused_bundle_files(onedir)
+    if pruned:
+        print(f"已清理非本机平台的 tkdnd 目录: {', '.join(pruned)}")
 
     info_path = write_build_info(onedir)
     print(f"已写入构建元数据: {info_path}")

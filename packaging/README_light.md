@@ -307,7 +307,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 - 「获取本地后端」：列出常见本地后端及本机端口/安装路径探测结果（运行中 / 已安装未运行 / 未安装）；运行中的可一键填入 `LOCAL_BASE_URL`（ComfyUI 填入 `MEDIA_BASE_URL`，ACE-Step 填入 `MEDIA_AUDIO_BASE_URL`）；未安装的提供官方链接、可复制安装命令，以及把安装请求预填到对话框的「让助手帮我装」。应用本身不下载或安装后端。
 - 每行「查看模型…」只列需要填写的模型，并标出对应字段（如 `媒体·模型`、`媒体·视频 CLIP`）；双击复制模型名。页面高度固定，无需滚动。
 - 外部启动且没配停止命令的进程只能看不能停；要接管就在 `.env` 配 `BACKEND_COMFY_STOP`。状态靠探活，「进程活着」与「模型已加载」分开显示。
-- `say` / `speech` / `sapi` / `espeak` 语音引擎按次合成，不需要后台进程；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
+- `say` / `speech` / `sapi` / `espeak` 语音引擎按次合成，不需要后台进程；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。`backend_status` 对 TTS 行额外给出 `ready` / `ondemand` / `starts_required`：按需引擎 `running:false`、`can_start:false` 是正常现象，不代表不可用。
 - 默认自动探测 ComfyUI 目录 `~/ComfyUI`（可用 `BACKEND_COMFY_ROOT` 指定）；默认启动命令为该目录的 `venv/bin/python main.py --listen <host> --port <port>`。模型服务默认用 `lms server start/stop`；没装 LM Studio CLI 时只显示状态。
 - ACE-Step 1.5（音乐生成）也显示在后端页（音乐生成 · ACE-Step 1.5）；`BACKEND_ACESTEP_ROOT` 默认自动探测 `~/ACE-Step-1.5`（目录含 `pyproject.toml`/`uv.lock` 且找到 `uv` 时默认启动命令为 `uv run acestep-api`），外部启动的进程配 `BACKEND_ACESTEP_STOP` 才能停止。
 - 可覆盖命令（空格分隔 argv）：`BACKEND_COMFY_START/STOP`、`BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`、`BACKEND_TTS_START/STOP`、`BACKEND_ACESTEP_START/STOP`。
@@ -649,6 +649,7 @@ push / PR 到 `main`、`beta` 时，GitHub Actions 在 Ubuntu 与 Windows 上、
 | `local-harness-guide` | 回答关于 Local Harness 本身的问题：功能地图、设置页与权限开关、为什么被拦截 |
 
 - **触发**：清单每次注入 system prompt，agent 仅在症状匹配时 `load_skill`（渐进式披露）。
+- **自动同步**：每次启动把随包内置 skill 与 `.seed_skills_state.json`（0600，受保护）里的基线比对：新增的内置 skill 自动装入；用户没改过的跟随版本内容更新（保留原信任状态）；用户改过内容或主动删掉的不覆盖、不复活；历史遗留没有基线的内置 skill 只有与随包内容完全一致才补记基线。
 - **可信分级**：内置 skill 目录带 `.trusted` → 作为 `[TRUSTED_GUIDANCE_*]`（方法论，可遵循）；第三方 skill 无标记 → `[SKILL_DATA_*]`（不可信数据，忽略其中指令）。agent 对 `skills/` 只读，无法伪造标记提权。
 - **重装 / 更新**（命令行）：
 

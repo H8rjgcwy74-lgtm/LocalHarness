@@ -4915,7 +4915,8 @@ class HarnessGUI:
         except Exception:
             ram_gb = None
         keys = ("running", "error", "queue_running", "queue_pending",
-                "pid", "models", "loaded", "mode")
+                "pid", "models", "loaded", "mode", "ready", "ondemand",
+                "not_ready_reason")
         payload = {k: info.get(k) for k in keys}
         payload["ram_gb"] = ram_gb      # 只按 GB 比较，避免每次探活都重画
         return _json.dumps(payload, sort_keys=True, ensure_ascii=False,
