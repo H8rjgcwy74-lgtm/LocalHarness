@@ -698,10 +698,22 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
     url, local, ext = _acestep_download(base, ref)
     if cancel is not None and getattr(cancel, "is_set", lambda: False)():
         raise MediaError("media.err.cancelled")
-    # 优先走官方 /v1/audio 下载（服务端路径，也可跨机），失败再试受限的本地直读
+    # 优先走官方 /v1/audio 下载（服务端路径，也可跨机），失败再试受限的本地直读。
+    # 下载必须禁重定向：否则服务端可用 302 把请求引到校验过的 origin 之外（SSRF）。
     data = b""
     try:
-        data = _req(url, headers=auth, timeout=60)
+        data = _req_noredirect(url, headers=auth, timeout=60)
+    except urllib.error.HTTPError as e:
+        code = int(e.code or 0)
+        if 300 <= code < 400:
+            raise MediaError("media.err.acestep_failed",
+                             detail=f"audio download redirect not allowed (HTTP {code})")
+        error_log.swallow("media_gen._acestep_audio.download", e)
+        if local and not (cancel is not None
+                          and getattr(cancel, "is_set", lambda: False)()):
+            lp = Path(local)
+            if lp.is_file():
+                data = lp.read_bytes()
     except Exception as e:
         error_log.swallow("media_gen._acestep_audio.download", e)
         if local and not (cancel is not None
@@ -726,6 +738,18 @@ class _ProbeNoRedirect(urllib.request.HTTPRedirectHandler):
 
 _PROBE_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), _ProbeNoRedirect())
+# 音频下载用：不跟随重定向（保留系统代理设置，与 _req 的默认行为一致）
+_DL_OPENER = urllib.request.build_opener(_ProbeNoRedirect())
+
+
+def _req_noredirect(url: str, headers: dict | None = None,
+                    timeout: float = 60) -> bytes:
+    h = {"User-Agent": "localharness-media"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h, method="GET")
+    with _DL_OPENER.open(req, timeout=timeout) as r:
+        return r.read()
 
 
 def _valid_http_url(base: str) -> bool:

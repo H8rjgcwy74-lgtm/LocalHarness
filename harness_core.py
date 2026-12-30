@@ -4400,7 +4400,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     error_log.swallow("harness_core.speak_text.resolve", e)
                 if not resolved:
                     return {"ok": False, "error": "no available speech backend"}
-            elif engine in ("speech", "openai", "piper", "say"):
+            elif engine in ("speech", "openai", "piper", "say", "sapi", "espeak"):
                 # 显式引擎：不做 auto 探测，确认详情/返回值直接反映配置引擎
                 resolved, avail = engine, [engine]
             else:
@@ -7200,7 +7200,7 @@ class Agent:
                 error_log.swallow("harness_core._speak_agent.resolve", e)
             if not resolved:
                 return {"ok": False, "error": "no available speech backend"}
-        elif engine in ("speech", "openai", "piper", "say"):
+        elif engine in ("speech", "openai", "piper", "say", "sapi", "espeak"):
             resolved = engine
         else:
             return {"ok": False, "error": f"speech disabled or unknown engine: {engine}"}

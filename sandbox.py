@@ -122,6 +122,7 @@ def protected_paths(ws: Path, env_path: str | Path | None = None) -> dict[str, l
         ud / "mcp.json", ud / "mcp.json.tmp", ud / "mcp_logs",
         ud / "plugins.json", ud / "plugins.json.tmp", ud / "plugin_logs",
         ws / "hooks.json", ws / "hooks.json.tmp", ws / "hooks.json.lock",
+        ws / ".seed_skills_installed", ws / ".seed_skills_state.json",
         ws / "audit", ws / "sessions", ws / "logs",
         db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"),
     ]
