@@ -856,8 +856,8 @@ TEXT: dict[str, dict[str, str]] = {
     "perm.keywords_hint": {"zh": "逗号分隔，大小写不敏感。命令含任一关键词时在执行前直接拒绝、不弹确认。留空则恢复默认 .env,sk-。",
                            "en": "Comma-separated, case-insensitive. Commands containing any keyword are rejected before execution, without a confirmation prompt. Leave empty to restore the default .env,sk-."},
     "perm.deny_dirs": {"zh": "禁止访问的文件夹", "en": "Blocked folders"},
-    "perm.deny_dirs_hint": {"zh": "这些文件夹对 agent 不可访问（文件工具、shell、Python 都会拒绝）；不包含子文件夹时只拦该文件夹及直属文件。保存设置后生效。",
-                            "en": "The agent cannot access these folders (file tools, shell and Python are denied); without subfolders only the folder and its direct files are blocked. Changes apply after saving."},
+    "perm.deny_dirs_hint": {"zh": "这些文件夹对 agent 不可访问（文件工具、shell、Python 都会拒绝，不受执行沙箱模式影响）；不包含子文件夹时只拦该文件夹及直属文件。保存设置后生效。",
+                            "en": "The agent cannot access these folders (file tools, shell and Python are denied regardless of the exec sandbox mode); without subfolders only the folder and its direct files are blocked. Changes apply after saving."},
     "perm.sandbox_status": {"zh": "当前执行沙箱：{mode}", "en": "Active exec sandbox: {mode}"},
     "perm.sandbox_mode": {"zh": "执行沙箱模式", "en": "Exec sandbox mode"},
     "perm.sandbox_hint": {"zh": "strict 仅允许工作区与许可文件夹；narrow 只拒绝受保护路径；off 关闭。Windows 使用 AppContainer/受限令牌。",
@@ -888,8 +888,8 @@ TEXT: dict[str, dict[str, str]] = {
     "perm.sandbox_extra_dirs_hint": {"zh": "允许执行类工具与 strict 模式下的 MCP/DSH 访问工作区外的文件夹（Windows 始终生效）。只读项不可写；保存后对下次启动/执行生效。不能包含 .env、审计/会话/日志或程序源码；请勿授权凭据目录（如 ~/.ssh、~/.aws）。",
                                      "en": "Lets exec tools and strict-mode MCP/DSH access folders outside the workspace (always active on Windows). Read-only entries cannot be written; applies to the next start/command after saving. Must not contain .env, audit/session/log data or program source; never grant credential stores such as ~/.ssh or ~/.aws."},
     "sandbox_extra.title": {"zh": "沙箱额外授权文件夹", "en": "Extra folders allowed in the sandbox"},
-    "sandbox_extra.deny_note": {"zh": "注意：narrow 模式下保存的禁止访问文件夹（{n} 项）在 strict 模式下仍然生效（文件工具与已授权目录内的对应子路径会被拒绝）。需要修改请切回 narrow 模式。",
-                                "en": "Note: folders saved as blocked in narrow mode ({n}) remain enforced in strict mode (file tools and matching subpaths inside allowed folders are still denied). Switch back to narrow to edit them."},
+    "sandbox_extra.deny_note": {"zh": "注意：已设置的禁止访问文件夹（{n} 项）始终生效，且优先于这里的授权；可在权限页「禁止访问的文件夹」直接管理。",
+                                "en": "Note: blocked folders ({n}) are always enforced at any sandbox mode and take precedence over these grants; manage them directly under Blocked folders."},
     "sandbox_extra.add": {"zh": "添加文件夹…", "en": "Add folder…"},
     "sandbox_extra.remove": {"zh": "移除", "en": "Remove"},
     "sandbox_extra.read_only": {"zh": "只读（禁止写入）", "en": "Read-only (no writes)"},
@@ -1148,6 +1148,24 @@ TEXT: dict[str, dict[str, str]] = {
     "field.timeout": {"zh": "本地模型 Timeout（秒）", "en": "Local model timeout (s)"},
     "field.cloud_timeout": {"zh": "云模型 Timeout（秒，1–3600）", "en": "Cloud model timeout (s, 1–3600)"},
     "field.max_tokens": {"zh": "Max tokens", "en": "Max tokens"},
+    "local.max_tokens_hint": {
+        "zh": "留空（或 0）= 不发送 max_tokens，由服务端按当前上下文余量决定；填写正数才限制单次输出（思考用量也计入）。",
+        "en": "Blank (or 0) = omit max_tokens; the server decides from the remaining context. Set a positive number to cap one response (reasoning tokens count too)."},
+    "local.max_tokens_ctx": {
+        "zh": "检测到当前模型上下文：{n} token（{model}）。留空时由服务端按剩余上下文决定。",
+        "en": "Detected model context: {n} tokens ({model}). When blank, the server uses the remaining context."},
+    "local.max_tokens_following": {
+        "zh": "Max tokens 留空：不发送该参数，跟随服务端实际上限。",
+        "en": "Max tokens left blank: parameter omitted; the server limit applies."},
+    "local.max_tokens_rejected_hint": {
+        "zh": "本地模型拒绝了请求，可能与 Max tokens 设置有关。请到「设置 → 模型」把 Max tokens 留空（跟随服务端上限）或调小。",
+        "en": "The local model rejected the request, possibly due to Max tokens. Leave it blank (follow the server limit) or lower it in Settings → Model."},
+    "toast.max_tokens_invalid": {
+        "zh": "Max tokens 需为正整数，或留空跟随服务端上限",
+        "en": "Max tokens must be a positive integer, or blank to follow the server limit"},
+    "toast.max_tokens_over_ctx": {
+        "zh": "已保存，但 Max tokens {n} 超过检测到的上下文 {ctx}，服务端可能忽略或截断；建议留空或调小。",
+        "en": "Saved, but Max tokens {n} exceeds the detected context {ctx}; the server may ignore or truncate it. Consider blank or a smaller value."},
     "field.temperature": {"zh": "Temperature", "en": "Temperature"},
     "field.base_url": {"zh": "Base URL", "en": "Base URL"},
     "field.model": {"zh": "Model", "en": "Model"},

@@ -4954,8 +4954,22 @@ class LocalConfig:
     base_url: str = "http://127.0.0.1:1235/v1"
     api_key: str = "local"
     temperature: float = 0.3
-    max_tokens: int = 8192
+    max_tokens: int | None = None
     timeout: int = 240
+
+
+def local_llm_kwargs(cfg: LocalConfig) -> dict[str, Any]:
+    """组装本地模型 kwargs；max_tokens 留空/None 时不传，由服务端按实际上下文决定。"""
+    kw: dict[str, Any] = {
+        "model": cfg.model,
+        "api_key": cfg.api_key,
+        "base_url": cfg.base_url,
+        "temperature": cfg.temperature,
+        "timeout": cfg.timeout,
+    }
+    if cfg.max_tokens is not None and int(cfg.max_tokens) > 0:
+        kw["max_tokens"] = int(cfg.max_tokens)
+    return kw
 
 
 def context_settings(values: dict[str, str] | None = None) -> dict[str, Any]:
@@ -5988,11 +6002,7 @@ class Agent:
         old_llm = getattr(self, "llm", None)
         if old_llm is not None:
             vision_bridge.reset_capability(old_llm)
-        self.llm = LocalChatOpenAI(
-            model=self.cfg.model, api_key=self.cfg.api_key, base_url=self.cfg.base_url,
-            temperature=self.cfg.temperature, timeout=self.cfg.timeout,
-            max_tokens=self.cfg.max_tokens,
-        )
+        self.llm = LocalChatOpenAI(**local_llm_kwargs(self.cfg))
         try:
             self.llm._retry_notify = self._on_model_retry
         except Exception as e:
@@ -8344,7 +8354,14 @@ class Agent:
                            data={"before": before})
             raise
         except Exception as e:
-            msg = f"[harness error] {type(e).__name__}: {str(e)[:200]}"
+            raw_err = str(e)
+            msg = f"[harness error] {type(e).__name__}: {raw_err[:200]}"
+            low = raw_err.lower()
+            if (self.cfg.max_tokens and any(k in low for k in (
+                    "max_tokens", "max tokens", "context length", "context_length",
+                    "maximum context", "context window", "n_ctx"))):
+                msg += "\n" + i18n.t("local.max_tokens_rejected_hint",
+                                     n=self.cfg.max_tokens)
             err_msg = AIMessage(content=msg)
             if rt is not None:
                 with rt.lock:

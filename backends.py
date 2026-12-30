@@ -940,6 +940,87 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
             "models": models}
 
 
+def probe_local_context(base: str, model: str = "", api_key: str = "",
+                        timeout: float = 1.5) -> dict:
+    """从 LM Studio 专有 REST（GET {root}/api/v0/models）读取模型上下文上限。
+
+    只读、不走代理、不跟随重定向。不是 LM Studio 或端点不存在时返回 ok=False
+    （调用方据此保持 Max tokens 留空，不猜测）。成功返回：
+    {"ok": True, "base": base, "model": id, "context": int,
+     "loaded": int, "max": int}，context 优先取已加载实例的 loaded_context_length。
+    """
+    b = _norm_v1(base)
+    if not b:
+        return {"ok": False, "detail": "empty"}
+    try:
+        u = urllib.parse.urlsplit(b)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return {"ok": False, "detail": "invalid url"}
+        root = f"{u.scheme}://{u.netloc}"
+    except Exception:
+        return {"ok": False, "detail": "invalid url"}
+    key = str(api_key or "").strip()
+    req = urllib.request.Request(root + "/api/v0/models", method="GET")
+    req.add_header("User-Agent", "local-harness-backends")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    code = 0
+    body = b""
+    try:
+        with _PROBE_OPENER.open(req, timeout=timeout) as r:
+            code = int(getattr(r, "status", 200) or 200)
+            body = r.read(65536)
+    except urllib.error.HTTPError as e:
+        code = int(e.code or 0)
+    except Exception as e:
+        return {"ok": False, "detail": f"{type(e).__name__}: {str(e)[:120]}"}
+    if not (200 <= code < 300):
+        return {"ok": False, "detail": f"HTTP {code}" if code else "no response"}
+    try:
+        obj = json.loads(body.decode("utf-8", "replace") or "{}")
+    except Exception as e:
+        error_log.swallow("backends.probe_local_context.parse", e)
+        return {"ok": False, "detail": "invalid json"}
+    rows = [m for m in (obj.get("data") if isinstance(obj, dict) else None) or []
+            if isinstance(m, dict)]
+    if not rows:
+        return {"ok": False, "detail": "no models"}
+
+    def _int(v) -> int:
+        try:
+            return max(0, int(v))
+        except (TypeError, ValueError):
+            return 0
+
+    want = str(model or "").strip()
+    pick = None
+    if want:
+        for m in rows:
+            if str(m.get("id") or m.get("model_key") or "") == want:
+                pick = m
+                break
+        if pick is None:
+            return {"ok": False, "detail": "model not found"}
+    else:
+        loaded = [m for m in rows if str(m.get("state") or "").lower() == "loaded"]
+        pick = loaded[0] if loaded else (rows[0] if len(rows) == 1 else None)
+        if pick is None:
+            return {"ok": False, "detail": "ambiguous model"}
+    mx = _int(pick.get("max_context_length") or pick.get("context_length"))
+    loaded = _int(pick.get("loaded_context_length"))
+    ctx = loaded if loaded > 0 else mx
+    if ctx <= 0:
+        return {"ok": False, "detail": "no context length"}
+    return {
+        "ok": True,
+        "base": str(base or ""),
+        "model": str(pick.get("id") or pick.get("model_key") or want),
+        "context": ctx,
+        "loaded": loaded,
+        "max": mx,
+    }
+
+
 def _lms_models() -> list[str]:
     def _run() -> tuple[str, ...]:
         lms = _lms_bin()

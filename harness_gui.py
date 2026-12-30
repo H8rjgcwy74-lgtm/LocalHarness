@@ -2085,16 +2085,11 @@ class HarnessGUI:
             error_log.swallow("harness_gui._refresh_sandbox_status", e)
 
     def _update_sandbox_rows(self):
-        """Unix：strict 显示“允许访问文件夹”、隐藏“禁止访问文件夹”；narrow/off 相反。"""
+        """Unix：沙箱模式只控制「允许访问文件夹」的显隐；禁止访问文件夹始终显示。"""
         if os.name == "nt":
             return
         mode_var = self.setting_vars.get("HARNESS_EXEC_SANDBOX")
         strict = str(mode_var.get()).strip().lower() == "strict" if mode_var is not None else False
-        for w in getattr(self, "_deny_dir_widgets", []) or []:
-            try:
-                w.grid_remove() if strict else w.grid()
-            except Exception as e:
-                error_log.swallow("harness_gui._update_sandbox_rows", e)
         for w in getattr(self, "_extra_dir_widgets", []) or []:
             try:
                 w.grid() if strict else w.grid_remove()
@@ -3562,6 +3557,11 @@ class HarnessGUI:
         fldL(t("field.api_key"), "LOCAL_API_KEY", secret=True)
         fldL(t("field.temperature"), "LOCAL_TEMPERATURE")
         fldL(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
+        self._local_ctx_info = None
+        self._max_tokens_hint = tk.Label(
+            left, text=t("local.max_tokens_hint"), bg=CARD, fg=MUTED,
+            font=(UI_FONT, 9), wraplength=900, justify="left")
+        fullL(self._max_tokens_hint, pady="hint_y")
 
         # ---- 右上：云模型 ----
         secR(t("section.cloud"))
@@ -5386,14 +5386,39 @@ class HarnessGUI:
             r[0] += 1
 
         _section(t("section.advanced"))
-        # 权限开关：前两个一行，新建技能单独一行（文案较长）
+        # 权限开关：全访问一行同时放「禁止访问的文件夹」；bash 单独换行。
+        # 禁止访问文件夹独立于执行沙箱模式，始终显示并生效。
+        if "HARNESS_DENY_DIRS" not in self.setting_vars:
+            self.setting_vars["HARNESS_DENY_DIRS"] = tk.StringVar(
+                value=config_store.DEFAULTS["HARNESS_DENY_DIRS"])
+        if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
+            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
+                value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
         perm_row = tk.Frame(card, bg=CARD)
         _row(perm_row)
-        for key, label in (("HARNESS_FULL_ACCESS", t("perm.full_access")),
-                           ("HARNESS_ALLOW_EXEC", t("perm.allow_exec"))):
-            ttk.Checkbutton(perm_row, style="Settings.TCheckbutton", text=label,
-                            variable=_var(key), onvalue="1", offvalue="0").pack(
-                side="left", padx=(0, 18))
+        ttk.Checkbutton(perm_row, style="Settings.TCheckbutton",
+                        text=t("perm.full_access"),
+                        variable=_var("HARNESS_FULL_ACCESS"),
+                        onvalue="1", offvalue="0").pack(side="left")
+        deny_inline = tk.Frame(perm_row, bg=CARD)
+        deny_inline.pack(side="left", padx=(24, 0))
+        ttk.Label(deny_inline, text=t("perm.deny_dirs"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        self._btn(deny_inline, t("deny.manage"), self._open_deny_dirs,
+                  parent_bg=CARD, radius=8, padx=10, pady=3).pack(
+                      side="left", padx=(8, 0))
+        deny_hint = tk.Label(card, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
+                             font=(UI_FONT, 9), wraplength=860, justify="left",
+                             anchor="w")
+        _hint(deny_hint)
+        self._deny_dir_widgets = [deny_inline, deny_hint]
+
+        exec_row = tk.Frame(card, bg=CARD)
+        _row(exec_row)
+        ttk.Checkbutton(exec_row, style="Settings.TCheckbutton",
+                        text=t("perm.allow_exec"),
+                        variable=_var("HARNESS_ALLOW_EXEC"),
+                        onvalue="1", offvalue="0").pack(side="left")
         for key, label in (("HARNESS_ALLOW_SKILL_WRITE", t("perm.allow_skill_write")),
                            ("HARNESS_ALLOW_WEB_FETCH", t("perm.allow_web_fetch"))):
             row = tk.Frame(card, bg=CARD)
@@ -5430,7 +5455,6 @@ class HarnessGUI:
                        anchor="w"))
 
         # 执行沙箱模式（Unix 可选；Windows AppContainer 始终允许列表）
-        self._deny_dir_widgets = []
         self._extra_dir_widgets = []
         self._sandbox_mode_radios = []
         if os.name != "nt":
@@ -5462,36 +5486,7 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui._build_permissions_page.sandbox", e)
 
-        # 拦截关键词
-        kw_row = tk.Frame(card, bg=CARD)
-        _row(kw_row)
-        ttk.Label(kw_row, text=t("perm.keywords"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        kw_ent = ttk.Entry(kw_row, textvariable=_var("HARNESS_BLOCK_KEYWORDS"),
-                           width=40, style="Settings.TEntry")
-        kw_ent.pack(side="left", padx=(10, 0))
-        kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
-        self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
-        _hint(tk.Label(card, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
-                       font=(UI_FONT, 9), wraplength=860, justify="left", anchor="w"))
-
-        if "HARNESS_DENY_DIRS" not in self.setting_vars:
-            self.setting_vars["HARNESS_DENY_DIRS"] = tk.StringVar(
-                value=config_store.DEFAULTS["HARNESS_DENY_DIRS"])
-        if "HARNESS_SANDBOX_EXTRA_DIRS" not in self.setting_vars:
-            self.setting_vars["HARNESS_SANDBOX_EXTRA_DIRS"] = tk.StringVar(
-                value=config_store.DEFAULTS["HARNESS_SANDBOX_EXTRA_DIRS"])
-        deny_row = tk.Frame(card, bg=CARD)
-        _row(deny_row)
-        ttk.Label(deny_row, text=t("perm.deny_dirs"),
-                  style="Settings.Field.TLabel").pack(side="left")
-        self._btn(deny_row, t("deny.manage"), self._open_deny_dirs, parent_bg=CARD,
-                  radius=8, padx=10, pady=4).pack(side="left", padx=(10, 0))
-        deny_hint = tk.Label(card, text=t("perm.deny_dirs_hint"), bg=CARD, fg=MUTED,
-                             font=(UI_FONT, 9), wraplength=860, justify="left",
-                             anchor="w")
-        _hint(deny_hint)
-        self._deny_dir_widgets = [deny_row, deny_hint]
+        # 沙箱额外授权文件夹：由执行沙箱模式控制显隐（strict 显示；narrow/off 隐藏）
         extra_row = tk.Frame(card, bg=CARD)
         _row(extra_row)
         ttk.Label(extra_row, text=t("perm.sandbox_extra_dirs"),
@@ -5504,6 +5499,19 @@ class HarnessGUI:
         _hint(extra_hint)
         self._extra_dir_widgets = [extra_row, extra_hint]
         self._update_sandbox_rows()
+
+        # 拦截关键词
+        kw_row = tk.Frame(card, bg=CARD)
+        _row(kw_row)
+        ttk.Label(kw_row, text=t("perm.keywords"),
+                  style="Settings.Field.TLabel").pack(side="left")
+        kw_ent = ttk.Entry(kw_row, textvariable=_var("HARNESS_BLOCK_KEYWORDS"),
+                           width=40, style="Settings.TEntry")
+        kw_ent.pack(side="left", padx=(10, 0))
+        kw_ent.bind("<FocusOut>", self._setting_entry_focus_out, add="+")
+        self.setting_entries["HARNESS_BLOCK_KEYWORDS"] = kw_ent
+        _hint(tk.Label(card, text=t("perm.keywords_hint"), bg=CARD, fg=MUTED,
+                       font=(UI_FONT, 9), wraplength=860, justify="left", anchor="w"))
         _hint(tk.Label(card, text=t("perm.warning"), bg=CARD, fg=WARN_FG,
                        font=(UI_FONT, 9), wraplength=860, justify="left", anchor="w"),
               pady=(3, 12))
@@ -9995,6 +10003,10 @@ class HarnessGUI:
             error_log.swallow("harness_gui._load_settings", e)
         # 首选后端按钮文字跟着已加载值走（_load_settings 只更新 StringVar）
         try:
+            self._update_max_tokens_hint()
+        except Exception as e:
+            error_log.swallow("harness_gui._load_settings.max_tokens_hint", e)
+        try:
             _btn = getattr(self, "_tts_pref_btn", None)
             if _btn is not None:
                 _codes = self._tts_prefer_codes
@@ -10056,6 +10068,17 @@ class HarnessGUI:
         if not new["LOCAL_BASE_URL"] or not new["LOCAL_MODEL"]:
             self._toast(t("toast.config_empty"), error=True)
             return
+        raw_mt = str(new.get("LOCAL_MAX_TOKENS", "") or "").strip()
+        if raw_mt:
+            try:
+                _mt_n = int(raw_mt)
+            except (TypeError, ValueError):
+                self._toast(t("toast.max_tokens_invalid"), error=True)
+                return
+            if _mt_n < 0:
+                self._toast(t("toast.max_tokens_invalid"), error=True)
+                return
+            new["LOCAL_MAX_TOKENS"] = "" if _mt_n == 0 else str(_mt_n)
         new["HARNESS_CLOUD_QUERY_LIMIT"] = str(
             config_store.cloud_query_limit(new))
         new["CLOUD_TIMEOUT"] = str(config_store.cloud_timeout(new))
@@ -10096,7 +10119,28 @@ class HarnessGUI:
             self._update_sandbox_rows()
         except Exception as e:
             error_log.swallow("harness_gui._save_settings.sandbox_status", e)
-        self._toast(t("toast.config_ok", p=path))
+        toast_text = t("toast.config_ok", p=path)
+        toast_err = False
+        mt_n = config_store.local_max_tokens(new)
+        if mt_n is None:
+            toast_text += "\n" + t("local.max_tokens_following")
+        else:
+            ctx_info = getattr(self, "_local_ctx_info", None)
+            if isinstance(ctx_info, dict) and ctx_info.get("ok"):
+                same = (
+                    str(ctx_info.get("base") or "").strip().rstrip("/")
+                    == str(new.get("LOCAL_BASE_URL") or "").strip().rstrip("/")
+                    and str(ctx_info.get("model") or "").strip()
+                    == str(new.get("LOCAL_MODEL") or "").strip())
+                try:
+                    ctx_n = int(ctx_info.get("context") or 0)
+                except (TypeError, ValueError):
+                    ctx_n = 0
+                if same and ctx_n > 0 and mt_n > ctx_n:
+                    toast_text += "\n" + t("toast.max_tokens_over_ctx",
+                                           n=mt_n, ctx=ctx_n)
+                    toast_err = True
+        self._toast(toast_text, error=toast_err, ms=7000 if "\n" in toast_text else 5000)
 
     def _save_permissions_settings(self):
         """安全 → 权限：只保存权限/沙箱/关键词/文件夹限制相关键。"""
@@ -10988,6 +11032,26 @@ class HarnessGUI:
         """后端休眠 / 唤醒回调（后台线程）：投队列，主线程刷新面板。"""
         self.q.put(("backend", info or {}))
 
+    def _update_max_tokens_hint(self, info=None):
+        """刷新 Max tokens 下方说明；有服务端上下文数据时一并展示。"""
+        lbl = getattr(self, "_max_tokens_hint", None)
+        if lbl is None:
+            return
+        text = t("local.max_tokens_hint")
+        ci = info if isinstance(info, dict) else getattr(self, "_local_ctx_info", None)
+        if isinstance(ci, dict) and ci.get("ok"):
+            try:
+                n = int(ci.get("context") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                text = t("local.max_tokens_ctx", n=n,
+                         model=str(ci.get("model") or "-")) + "\n" + text
+        try:
+            lbl.configure(text=text)
+        except Exception as e:
+            error_log.swallow("harness_gui._update_max_tokens_hint", e)
+
     def _media_probe_async(self, which: str):
         """设置页「检测」按钮：主线程读取当前输入，后台探测，结果走队列。
 
@@ -11004,7 +11068,8 @@ class HarnessGUI:
         form = {}
         try:
             for k, v in self.setting_vars.items():
-                if k in _keys.values() or k in _key_keys.values():
+                if (k in _keys.values() or k in _key_keys.values()
+                        or (which == "local" and k == "LOCAL_MODEL")):
                     form[k] = str(v.get()).strip() if hasattr(v, "get") else ""
             base = form.get(key, "")
             if not base:
@@ -11039,6 +11104,16 @@ class HarnessGUI:
                         base, api_key,
                         need_models=(which == "local"),
                         chat_only=(which in ("local", "cloud")))
+                    if which == "local" and isinstance(res, dict) and res.get("ok"):
+                        try:
+                            _ci = _backends.probe_local_context(
+                                base, str(form.get("LOCAL_MODEL") or ""), api_key)
+                            if isinstance(_ci, dict) and _ci.get("ok"):
+                                res = dict(res)
+                                res["context"] = _ci
+                        except Exception as e:
+                            error_log.swallow(
+                                "harness_gui._media_probe_async.local_context", e)
                 else:
                     res = media_gen.probe_media(base)
             except Exception as e:
@@ -11640,10 +11715,21 @@ class HarnessGUI:
                                 else:
                                     _txt = t("media.probe.ok.openai")
                                 _lbl.configure(text=_txt, fg=CYAN_DARK)
+                                if _which == "local":
+                                    _ci = _res.get("context")
+                                    if isinstance(_ci, dict) and _ci.get("ok"):
+                                        self._local_ctx_info = _ci
+                                        self._update_max_tokens_hint(_ci)
+                                    else:
+                                        self._local_ctx_info = None
+                                        self._update_max_tokens_hint()
                             else:
                                 _lbl.configure(text=t("media.probe.fail",
                                                       detail=str(_res.get("detail") or "")[:120]),
                                                fg=WARN_FG)
+                                if _which == "local":
+                                    self._local_ctx_info = None
+                                    self._update_max_tokens_hint()
                     except Exception as e:
                         error_log.swallow("harness_gui._poll.media_probe", e)
                 elif kind == "combo_values":

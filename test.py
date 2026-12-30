@@ -5452,6 +5452,99 @@ class ConfigHelperTests(unittest.TestCase):
         self.assertIn("CLOSE_TO_BACKGROUND", cs.DEFAULTS)
         self.assertIn("HARNESS_CHILD_TIMEOUT", cs.DEFAULTS)
 
+    def test_local_max_tokens_blank_follows_server_and_legacy_migration(self):
+        import config_store as cs
+        self.assertEqual(cs.DEFAULTS["LOCAL_MAX_TOKENS"], "")
+        self.assertEqual(cs.DEFAULTS["CONFIG_SCHEMA_VERSION"], "2")
+        for raw in ("", "  ", "0", "-5", "abc"):
+            self.assertIsNone(cs.local_max_tokens({"LOCAL_MAX_TOKENS": raw}), raw)
+        self.assertEqual(cs.local_max_tokens({"LOCAL_MAX_TOKENS": "2048"}), 2048)
+        self.assertIsNone(cs.local_config({"LOCAL_MAX_TOKENS": ""}).max_tokens)
+        self.assertEqual(
+            cs.local_config({"LOCAL_MAX_TOKENS": "2048"}).max_tokens, 2048)
+        old_env = {k: os.environ.get(k) for k in cs.DEFAULTS}
+        try:
+            with tempfile.TemporaryDirectory(prefix="lh_mt_") as td:
+                path = pathlib.Path(td) / ".env"
+                path.write_text("LOCAL_MAX_TOKENS=8192\n", encoding="utf-8")
+                vals = cs.read_values(str(path))
+                self.assertEqual(vals.get("LOCAL_MAX_TOKENS"), "")
+                self.assertIsNone(cs.local_max_tokens(vals))
+                cs.save_values(vals, str(path))
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("CONFIG_SCHEMA_VERSION=2", text)
+                self.assertIn("LOCAL_MAX_TOKENS=\n", text)
+                # 已保存新格式后，显式填 8192 不再被当作旧默认迁移
+                vals2 = cs.read_values(str(path))
+                vals2["LOCAL_MAX_TOKENS"] = "8192"
+                cs.save_values(vals2, str(path))
+                self.assertEqual(
+                    cs.read_values(str(path)).get("LOCAL_MAX_TOKENS"), "8192")
+                # 旧版本里用户自己填的非默认值保持不动
+                path.write_text("LOCAL_MAX_TOKENS=4096\n", encoding="utf-8")
+                self.assertEqual(
+                    cs.read_values(str(path)).get("LOCAL_MAX_TOKENS"), "4096")
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_local_llm_kwargs_omits_blank_max_tokens(self):
+        kw = hc.local_llm_kwargs(hc.LocalConfig())
+        self.assertNotIn("max_tokens", kw)
+        self.assertNotIn("max_tokens",
+                         hc.local_llm_kwargs(hc.LocalConfig(max_tokens=0)))
+        self.assertEqual(
+            hc.local_llm_kwargs(hc.LocalConfig(max_tokens=123))["max_tokens"], 123)
+
+    def test_probe_local_context_reads_lmstudio_api(self):
+        import io
+        import urllib.error
+        import backends as bk
+
+        class _Resp:
+            status = 200
+            def __init__(self, body=b""):
+                self._b = body
+            def read(self, n=-1):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        raw = (b'{"data":[{"id":"m1","max_context_length":131072,'
+               b'"loaded_context_length":65536,"state":"loaded"},'
+               b'{"id":"m2","max_context_length":32768}]}')
+        reqs = []
+        def fake_open(req, timeout=None):
+            reqs.append(req)
+            return _Resp(raw)
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=fake_open):
+            r = bk.probe_local_context("http://127.0.0.1:1235/v1", "m1", "local")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["context"], 65536)
+        self.assertEqual(r["loaded"], 65536)
+        self.assertEqual(r["max"], 131072)
+        self.assertEqual(r["model"], "m1")
+        self.assertTrue(reqs[0].full_url.endswith("/api/v0/models"))
+        self.assertEqual(reqs[0].get_header("Authorization"), "Bearer local")
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(raw)):
+            r2 = bk.probe_local_context("http://127.0.0.1:1235", "m2", "")
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["context"], 32768)
+        self.assertEqual(r2["loaded"], 0)
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(raw)):
+            r3 = bk.probe_local_context("http://127.0.0.1:1235/v1", "missing")
+        self.assertFalse(r3["ok"])
+        err = urllib.error.HTTPError("http://x", 404, "Not Found", {}, io.BytesIO(b""))
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=err):
+            r4 = bk.probe_local_context("http://127.0.0.1:8000/v1", "m1")
+        self.assertFalse(r4["ok"])
+        self.assertFalse(bk.probe_local_context("", "m1")["ok"])
+
 
 class BootstrapUvTests(unittest.TestCase):
     def test_uv_asset_mapping_is_pinned(self):
@@ -9557,6 +9650,7 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertIsNotNone(mv)
             deny_w = gui._deny_dir_widgets[0]
             extra_w = gui._extra_dir_widgets[0]
+            # 禁止访问文件夹始终显示；沙箱模式只控制允许访问文件夹的显隐
             mv.set("narrow")
             gui._update_sandbox_rows()
             root.update()
@@ -9565,7 +9659,7 @@ class GuiSmokeTests(unittest.TestCase):
             mv.set("strict")
             gui._update_sandbox_rows()
             root.update()
-            self.assertFalse(deny_w.winfo_ismapped())
+            self.assertTrue(deny_w.winfo_ismapped())
             self.assertTrue(extra_w.winfo_ismapped())
             mv.set("off")
             gui._update_sandbox_rows()
