@@ -12844,6 +12844,46 @@ class MediaVoiceSmartTests(Base):
         self.assertFalse(bk.probe_openai("", "", need_models=True)["ok"])
         self.assertFalse(bk.probe_openai("not-a-url", "", need_models=True)["ok"])
 
+    def test_probe_openai_chat_only_filters_and_prefers_lms(self):
+        import backends as bk
+
+        class _Resp:
+            status = 200
+            def __init__(self, body=b""):
+                self._b = body
+            def read(self, n=-1):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        raw = (b'{"data":[{"id":"phonon-40m-multilingual"},{"id":"text-embedding-x"},'
+               b'{"id":"qwen3.5-9b-mlx"},{"id":"whisper-large"},{"id":"tts-1"},'
+               b'{"id":"rerank-v1"},{"id":"minicpm5-15b-a2.5b-mlx"}]}')
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(raw)), \
+                mock.patch.object(bk, "_lms_models", return_value=[]):
+            r = bk.probe_openai("http://127.0.0.1:1235/v1", "", need_models=True,
+                                chat_only=True)
+        self.assertEqual(sorted(r["models"]), ["minicpm5-15b-a2.5b-mlx", "qwen3.5-9b-mlx"])
+        # LM Studio 默认端口且 lms CLI 可用时优先用 lms 的对话模型列表
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(raw)), \
+                mock.patch.object(bk, "_lms_models", return_value=["lms-a", "lms-b"]):
+            r = bk.probe_openai("http://127.0.0.1:1235/v1", "", need_models=True,
+                                chat_only=True)
+        self.assertEqual(r["models"], ["lms-a", "lms-b"])
+        # 非 LM Studio 端口不走 lms，只按名字过滤
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(raw)), \
+                mock.patch.object(bk, "_lms_models", return_value=["lms-a"]):
+            r = bk.probe_openai("http://127.0.0.1:8000/v1", "", need_models=True,
+                                chat_only=True)
+        self.assertEqual(sorted(r["models"]), ["minicpm5-15b-a2.5b-mlx", "qwen3.5-9b-mlx"])
+        # TTS 等场景（chat_only=False）保留原样，不做过滤
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(
+                b'{"data":[{"id":"tts-1"}]}')):
+            r = bk.probe_openai("http://127.0.0.1:8880/v1", "", need_models=False)
+        self.assertEqual(r["models"], ["tts-1"])
+
     def test_comfy_dir_names_for_clip_and_vae(self):
         import backends as bk
         root = self.ws / "ComfyUI"

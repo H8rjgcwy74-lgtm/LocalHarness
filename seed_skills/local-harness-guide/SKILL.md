@@ -35,7 +35,7 @@ author: System Origin
 ## UI map
 - Sidebar tabs: Chat (对话) / Skills (技能) / Settings (设置) / Security (安全) / Tasks (任务).
 - Settings (设置): Model (模型: local + cloud model, each Base URL has a Check button and the model
-  field suggests the server's model list) / Context (上下文: auto-compaction,
+  field suggests the server's chat model list) / Context (上下文: auto-compaction,
   history lookup) / Media (媒体: ComfyUI or OpenAI-compatible media, ACE-Step music,
   timeouts for generation) / Timeouts (超时) / Voice (语音: TTS engine and backend) /
   Backends (后端: LM Studio / Ollama / llama.cpp / vLLM / ComfyUI / ACE-Step console, "get a local backend").

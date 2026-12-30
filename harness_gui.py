@@ -10323,7 +10323,8 @@ class HarnessGUI:
                 elif which in ("local", "cloud", "tts"):
                     res = _backends.probe_openai(
                         base, api_key,
-                        need_models=(which == "local"))
+                        need_models=(which == "local"),
+                        chat_only=(which in ("local", "cloud")))
                 else:
                     res = media_gen.probe_media(base)
             except Exception as e:
@@ -10355,12 +10356,13 @@ class HarnessGUI:
                 elif key == "LOCAL_MODEL":
                     res = _backends.probe_openai(
                         vals.get("LOCAL_BASE_URL") or "",
-                        vals.get("LOCAL_API_KEY") or "", need_models=True)
+                        vals.get("LOCAL_API_KEY") or "", need_models=True, chat_only=True)
                     names = list(res.get("models") or [])
                 elif key == "DATA_MODEL":
                     res = _backends.probe_openai(
                         vals.get("DATA_BASE_URL") or "",
-                        vals.get("DASHSCOPE_API_KEY") or "", need_models=False)
+                        vals.get("DASHSCOPE_API_KEY") or "", need_models=False,
+                        chat_only=True)
                     names = list(res.get("models") or [])
                 elif key == "TTS_MODEL":
                     res = _backends.probe_openai(

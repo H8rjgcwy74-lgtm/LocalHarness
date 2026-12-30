@@ -121,7 +121,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 - **本地模型**：`LOCAL_BASE_URL` / `LOCAL_MODEL` / `LOCAL_API_KEY` / `LOCAL_TEMPERATURE` / `LOCAL_MAX_TOKENS` / `LOCAL_TIMEOUT`。默认 `minicpm5-15b-a2.5b-mlx` @ `127.0.0.1:1235/v1`。
 - **云模型**：`DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` / `CLOUD_TIMEOUT`，仅用于 `ask_cloud`；三项未填齐则自动禁用。`HARNESS_CLOUD_QUERY_LIMIT` 控制查询上限（默认 20）。
-- **检测与下拉候选**：「设置 → 模型」的本地 / 云 Base URL、「设置 → 媒体」的图片 / 视频 / ACE-Step 地址、「设置 → 语音」的 OpenAI 兼容 TTS 地址旁都有「检测」按钮（只读探测，不走代理、不跟随重定向）；本地模型名、云模型、ComfyUI 图片 / 视频 / CLIP / VAE 文件、视频官方模型名、TTS 模型、Piper 模型都是可编辑下拉候选（来自服务端模型列表或本机扫描，仍可直接手填）。
+- **检测与下拉候选**：「设置 → 模型」的本地 / 云 Base URL、「设置 → 媒体」的图片 / 视频 / ACE-Step 地址、「设置 → 语音」的 OpenAI 兼容 TTS 地址旁都有「检测」按钮（只读探测，不走代理、不跟随重定向）；本地模型名、云模型、ComfyUI 图片 / 视频 / CLIP / VAE 文件、视频官方模型名、TTS 模型、Piper 模型都是可编辑下拉候选（来自服务端模型列表或本机扫描，仍可直接手填；本地 / 云对话模型候选会过滤嵌入、重排、语音等非对话模型，LM Studio 默认端口优先用其对话模型列表）。
 - **界面语言**：`HARNESS_LANG=zh|en`，也可在侧栏切换。
 - 媒体、语音、任务超时、上下文、权限与沙箱的完整字段见「技术参考 → 配置参考」。
 

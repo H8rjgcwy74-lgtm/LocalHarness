@@ -817,14 +817,30 @@ def _norm_v1(base: str) -> str:
     return u if path.endswith("/v1") else u + "/v1"
 
 
+_NON_CHAT_MODEL_HINTS = ("embed", "rerank", "whisper", "phonon", "tts")
+
+
+def _filter_chat_models(ids: list[str]) -> list[str]:
+    """从 /v1/models 结果里剔除明显的非对话模型（嵌入/重排/语音等附带模型）。"""
+    out: list[str] = []
+    for mid in ids:
+        low = str(mid or "").lower()
+        if not low or any(h in low for h in _NON_CHAT_MODEL_HINTS):
+            continue
+        out.append(str(mid))
+    return out
+
+
 def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
-                 timeout: float = 1.5) -> dict:
+                 chat_only: bool = False, timeout: float = 1.5) -> dict:
     """只读探测 OpenAI 兼容服务（GET {base}/v1/models；不走代理、不跟随重定向）。
 
     返回 {"ok": bool, "detail": str, "models": [id...]}。
     - 200：ok；能解析出 data 列表时返回模型 id 列表。
     - 401/403：未带 key 视为可达（需要鉴权）；带了 key 仍被拒视为失败。
     - 其它 HTTP 错误：need_models=True 时算失败（地址可能不对），否则算服务在监听。
+    - chat_only=True：剔除嵌入/重排/语音等非对话模型；本机 LM Studio 默认端口
+      优先用 `lms ls` 的对话模型列表（与 LM Studio 资源库一致）。
     """
     b = _norm_v1(base)
     if not b:
@@ -866,6 +882,22 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
                         models.append(str(mid))
     except Exception as e:
         error_log.swallow("backends.probe_openai.parse", e)
+    if chat_only and 200 <= code < 300:
+        try:
+            u2 = urllib.parse.urlsplit(b)
+            port = u2.port or (443 if u2.scheme == "https" else 80)
+            if ((u2.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+                    and port in (1234, 1235)):
+                lms_models = _lms_models()
+                if lms_models:
+                    models = [str(x) for x in lms_models]
+                else:
+                    models = _filter_chat_models(models)
+            else:
+                models = _filter_chat_models(models)
+        except Exception as e:
+            error_log.swallow("backends.probe_openai.chat_only", e)
+            models = _filter_chat_models(models)
     if 200 <= code < 300:
         return {"ok": True, "detail": ("models" if models else "http"),
                 "models": models}
