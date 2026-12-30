@@ -359,7 +359,23 @@ _NON_RETRYABLE_HINTS = (
 )
 
 
+_NON_RETRYABLE_STATUS = {400, 401, 403, 404, 405, 406, 409, 422}
+
+
 def _is_retryable_stream_error(e: BaseException) -> bool:
+    status = None
+    for attr in ("status_code", "http_status", "code"):
+        v = getattr(e, attr, None)
+        if isinstance(v, int) and 100 <= v < 600:
+            status = v
+            break
+    if status is None:
+        resp = getattr(e, "response", None)
+        v = getattr(resp, "status_code", None) if resp is not None else None
+        if isinstance(v, int) and 100 <= v < 600:
+            status = v
+    if status is not None:
+        return status not in _NON_RETRYABLE_STATUS
     name = type(e).__name__.lower()
     if any(x in name for x in _NON_RETRYABLE_HINTS):
         return False
@@ -410,8 +426,8 @@ class ChatOpenAI(_BaseChatOpenAI):
                         acc.hold += text
                         continue
                     if not text:
+                        # 空的 role/usage 帧照常透传，但不算“已输出”，后续报错仍可重试
                         yield _patch_chunk(chunk)
-                        yielded = True
                         continue
                     safe = acc.feed(text)
                     if safe:
@@ -474,8 +490,8 @@ class ChatOpenAI(_BaseChatOpenAI):
                         acc.hold += text
                         continue
                     if not text:
+                        # 空的 role/usage 帧照常透传，但不算“已输出”，后续报错仍可重试
                         yield _patch_chunk(chunk)
-                        yielded = True
                         continue
                     safe = acc.feed(text)
                     if safe:
@@ -514,3 +530,6 @@ class ChatOpenAI(_BaseChatOpenAI):
                     except Exception as e2:
                         error_log.swallow("minicpm_compat.ChatOpenAI._astream", e2)
                 raise
+
+
+__all__ = ["ChatOpenAI", "parse_minicpm_tool_calls"]

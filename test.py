@@ -13171,6 +13171,59 @@ class MediaVoiceSmartTests(Base):
             self.assertEqual(notes, [])
         self.assertEqual(notes, [])
 
+    def test_minicpm_all_and_empty_chunk_still_retries(self):
+        import minicpm_compat as mc
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+        self.assertEqual(mc.__all__, ["ChatOpenAI", "parse_minicpm_tool_calls"])
+
+        def _chunk(text):
+            return ChatGenerationChunk(message=AIMessageChunk(content=text))
+
+        calls = {"n": 0}
+
+        def empty_then_raise(self, messages, stop=None, run_manager=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                def gen():
+                    yield _chunk("")          # role/usage-only frame
+                    raise RuntimeError("Internal Server Error")
+                return gen()
+            def gen2():
+                yield _chunk("recovered")
+            return gen2()
+
+        m = self._mk_minicpm()
+        notes = []
+        m._retry_notify = lambda info: notes.append(info)
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", empty_then_raise), \
+                mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.0), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            out = list(m._stream([]))
+        self.assertIn("recovered", "".join(getattr(c.message, "content", "") for c in out))
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(len(notes), 1)
+
+    def test_minicpm_retry_classification_by_status_code(self):
+        import minicpm_compat as mc
+
+        class APIError(Exception):
+            def __init__(self, msg, status_code=None):
+                super().__init__(msg)
+                self.status_code = status_code
+        self.assertFalse(mc._is_retryable_stream_error(APIError("bad", 400)))
+        self.assertFalse(mc._is_retryable_stream_error(APIError("unauth", 401)))
+        self.assertFalse(mc._is_retryable_stream_error(APIError("forbidden", 403)))
+        self.assertFalse(mc._is_retryable_stream_error(APIError("missing", 404)))
+        self.assertFalse(mc._is_retryable_stream_error(APIError("unproc", 422)))
+        self.assertTrue(mc._is_retryable_stream_error(APIError("server", 500)))
+        self.assertTrue(mc._is_retryable_stream_error(APIError("rate", 429)))
+        self.assertTrue(mc._is_retryable_stream_error(RuntimeError("boom")))
+
+        class AuthenticationError(Exception):
+            pass
+        self.assertFalse(mc._is_retryable_stream_error(AuthenticationError("no status")))
+
     def test_agent_on_model_retry_audits_and_notifies(self):
         agent = object.__new__(hc.Agent)
         agent.audit = mock.Mock()
