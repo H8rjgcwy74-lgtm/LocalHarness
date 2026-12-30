@@ -3088,11 +3088,15 @@ class HarnessGUI:
                 _model = str(_vals.get("MEDIA_MODEL") or "")
                 _cur = str(self.media_kind.get() or "image")
                 if not media_gen.media_kind_available(_cur, _model):
-                    # 当前类型已不可用（如模型从 Chroma 换成普通 checkpoint）→ 回到图片
+                    # 当前类型已不可用（如模型从 Chroma 换成普通 checkpoint）→ 回到图片并持久化
                     _cur = "image"
                     self.media_kind.set("image")
                     mk_btn.set_text(_mk_labels[0] + "  ▾")
                     self._on_media_kind_change()
+                    try:
+                        ui_prefs.save(self.ws, {"media_kind": "image"})
+                    except Exception as e:
+                        error_log.swallow("harness_gui._popup_mk.prefs", e)
                 for _j, _code in enumerate(_mk_codes):
                     if media_gen.media_kind_available(_code, _model):
                         mk_menu.entryconfigure(_j, state="normal", label=_mk_labels[_j])

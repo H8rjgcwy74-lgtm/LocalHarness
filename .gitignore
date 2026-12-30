@@ -47,6 +47,9 @@ launcher_error.log
 # 更新器/打包生成的本机版本元数据（不入库；发布 zip 可另行附带）
 build_info.json
 
+# 界面偏好（ui_prefs.py 写在 .env 同级；本机状态不入库）
+ui_prefs.json
+
 # PyInstaller 打包缓存与产物（本机生成，不入库）
 .pyi_cache/
 build/

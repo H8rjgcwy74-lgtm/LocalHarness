@@ -335,7 +335,8 @@ def _probe_acestep(vals: dict) -> tuple[bool, str]:
 
 
 def _installed_acestep(vals: dict) -> str:
-    home = Path.home()
+    """只认 ACE-Step 运行器目录（含 pyproject.toml / acestep / acestep-api），
+    与 backends._acestep_root 同一口径；只下载权重的目录不算已安装。"""
     cands: list = []
     root = str(vals.get("BACKEND_ACESTEP_ROOT") or "").strip()
     if root:
@@ -348,13 +349,6 @@ def _installed_acestep(vals: dict) -> str:
             if p.is_dir() and ((p / "pyproject.toml").is_file()
                                or (p / "acestep").is_dir()
                                or (p / "acestep-api").exists()):
-                return str(p)
-        except Exception:
-            continue
-    for w in ("~/ai-models/ACE-Step1.5", "~/ai-models/ACE-Step-1.5"):
-        try:
-            p = Path(os.path.expanduser(w))
-            if p.is_dir():
                 return str(p)
         except Exception:
             continue

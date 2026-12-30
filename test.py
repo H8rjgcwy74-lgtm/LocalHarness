@@ -12547,6 +12547,8 @@ class BuiltInGuideSkillTests(unittest.TestCase):
         for must in ("HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_MEDIA", "HARNESS_ALLOW_SPEECH",
                      "HARNESS_APPROVAL_MODE", "HARNESS_EXEC_SANDBOX", "local-harness-guide"):
             self.assertIn(must, body)
+        self.assertNotIn("suggests the ComfyUI checkpoints found locally", body)
+        self.assertIn("checkpoints / diffusion models / CLIP / VAE files", body)
 
     def test_guide_env_keys_exist_in_config(self):
         import re
@@ -12855,6 +12857,29 @@ class MediaVoiceSmartTests(Base):
         self.assertEqual(bk.comfy_dir_names(vals, ("text_encoders",)), ["t5.safetensors"])
         self.assertEqual(bk.comfy_dir_names(vals, ("vae",)), ["vae.safetensors"])
         self.assertEqual(bk.comfy_dir_names(vals, ("loras",)), [])
+
+    def test_acestep_installed_requires_runner_dir_not_weights_only(self):
+        import backend_guide as bg
+        weights = self.ws / "weights-only"
+        weights.mkdir()
+        (weights / "llm.safetensors").write_bytes(b"x")
+        runner = self.ws / "ACE-Step-1.5"
+        runner.mkdir()
+        (runner / "pyproject.toml").write_text("", encoding="utf-8")
+
+        def _expand(s):
+            s = str(s)
+            if s.startswith(str(self.ws)):
+                return s
+            return str(self.ws / "__no_home__")
+        with mock.patch.object(bg.os.path, "expanduser", side_effect=_expand):
+            self.assertEqual(bg._installed_acestep({"BACKEND_ACESTEP_ROOT": str(weights)}), "")
+            self.assertEqual(bg._installed_acestep({"BACKEND_ACESTEP_ROOT": str(runner)}),
+                             str(runner))
+
+    def test_gitignore_covers_ui_prefs(self):
+        gi = (pathlib.Path(__file__).resolve().parent / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("ui_prefs.json", gi)
 
     def test_backend_sorted_places_acestep(self):
         try:

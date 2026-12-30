@@ -100,8 +100,8 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
   default `http://127.0.0.1:8001`, model `acestep-v15-turbo`); configured in Settings → Media
   (ACE-Step API URL / model / duration / `MEDIA_AUDIO_TIMEOUT`, default 1200 s). Settings →
   Media has a "Check" (检测) button next to the image, video and ACE-Step URLs, and the model
-  fields suggest scanned ComfyUI files and the official video models
-  suggests the ComfyUI checkpoints found locally. It needs a running ACE-Step REST service; a
+  fields suggest scanned ComfyUI checkpoints / diffusion models / CLIP / VAE files and the
+  official video model names. It needs a running ACE-Step REST service; a
   remote base receives the prompt. Results return to this conversation's inbox and render as
   media chips.
 - **Voice**: Settings → Voice chooses `TTS_ENGINE` (`auto` probes `openai` / `speech` /
