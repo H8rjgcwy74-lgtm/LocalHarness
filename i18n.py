@@ -1339,6 +1339,7 @@ TEXT: dict[str, dict[str, str]] = {
     "toast.upload_fail": {"zh": "上传失败：{e}", "en": "Upload failed: {e}"},
     "toast.saved": {"zh": "已另存", "en": "Saved"},
     "toast.math_copied": {"zh": "已复制公式 LaTeX", "en": "Formula LaTeX copied"},
+    "toast.table_copied": {"zh": "已复制表格 Markdown", "en": "Table Markdown copied"},
     "toast.save_fail": {"zh": "另存失败：{e}", "en": "Save failed: {e}"},
     "toast.no_artifacts": {"zh": "workspace/ 里还没有产物文件",
                            "en": "No artifact files in workspace/ yet"},

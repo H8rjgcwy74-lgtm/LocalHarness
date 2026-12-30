@@ -13562,5 +13562,351 @@ class MediaVoiceSmartTests(Base):
             self.assertTrue(i18n.TEXT[k].get("en"), k)
 
 
+class RichRenderTests(unittest.TestCase):
+    """rich_render：文本折行 + 缩略图 PPM + Markdown 表格（纯工具，无 Tk 控件）。"""
+
+    def test_wrap_cell_cjk_ascii_and_newlines(self):
+        import rich_render as rr
+        measure = lambda s: len(s) * 10
+        self.assertEqual(rr.wrap_cell("一二三四五六七八", measure, 40),
+                         ["一二三四", "五六七八"])
+        lines = rr.wrap_cell("hello world abc", measure, 70)
+        self.assertTrue(all(measure(x) <= 70 for x in lines))
+        self.assertEqual("".join(lines).replace(" ", ""), "helloworldabc")
+        url = "https://example.com/" + "x" * 30
+        u = rr.wrap_cell(url, measure, 60)
+        self.assertGreater(len(u), 1)
+        self.assertTrue(all(measure(x) <= 60 for x in u))
+        self.assertEqual("".join(u), url)
+        self.assertEqual(rr.wrap_cell("第一行\n第二行", measure, 200),
+                         ["第一行", "第二行"])
+
+    def test_markdown_table_escapes(self):
+        import rich_render as rr
+        md = rr.markdown_table([["a|b", "c"], ["1", "2" * 1]])
+        self.assertIn("| a\\|b | c |", md)
+        self.assertIn("| --- | --- |", md)
+        self.assertIn("| 1 | 2 |", md)
+
+    def test_thumbnail_ppm_resize_alpha_and_missing(self):
+        import io
+        import rich_render as rr
+        from PIL import Image
+        td = pathlib.Path(tempfile.mkdtemp(prefix="lh_thumb_ppm_"))
+        try:
+            p = td / "alpha.png"
+            Image.new("RGBA", (800, 600), (255, 0, 0, 128)).save(p)
+            ppm = rr.thumbnail_ppm(p, box=(360, 240), bg=(255, 255, 255))
+            self.assertIsNotNone(ppm)
+            im = Image.open(io.BytesIO(ppm))
+            self.assertEqual(im.size, (320, 240))
+            r, g, b = im.getpixel((10, 10))
+            self.assertGreater(r, 240)
+            self.assertGreater(g, 100)   # 半透明红合成到白底
+            self.assertIsNone(rr.thumbnail_ppm(td / "nope.png"))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_table_copy_i18n_key(self):
+        import i18n
+        self.assertIn("toast.table_copied", i18n.TEXT)
+        self.assertTrue(i18n.TEXT["toast.table_copied"]["zh"])
+        self.assertTrue(i18n.TEXT["toast.table_copied"]["en"])
+
+
+class ChatRenderPerfTests(unittest.TestCase):
+    """对话区渲染：原生文本表格、流式增量定稿不重建、缩略图后台解码、表格复制清洗。"""
+
+    def _make_gui(self):
+        import tkinter as tk
+        import harness_gui as hg
+        root = tk.Tk()
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_perf_"))
+        agent = hc.Agent(ws, hc.LocalConfig())
+        gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+        gui._ui_no_session = False
+        root.update()
+        return root, gui, ws
+
+    def _teardown(self, root, ws):
+        try:
+            root.destroy()
+        except Exception as e:
+            error_log.swallow("test.ChatRenderPerfTests._teardown.root", e)
+        shutil.rmtree(ws, ignore_errors=True)
+
+    def _pump(self, root, cond, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            root.update()
+            if cond():
+                return True
+            time.sleep(0.02)
+        root.update()
+        return bool(cond())
+
+    def test_table_native_grid_text(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            import harness_gui as hg
+            rows = [["列A", "列B"], ["1", "2"]]
+            gui._append_chat_msg("agent", "| 列A | 列B |\n|---|---|\n| 1 | 2 |")
+            root.update()
+            # 不再有内嵌子窗口（Canvas/Label Frame），避免 Tk macOS 滚动错位
+            self.assertEqual(len(gui.chat.window_names()), 0)
+            # 原生文本 + 内联 1px 网格线图片
+            txt = gui.chat.get("1.0", "end")
+            for cell in ("列A", "列B", "1", "2"):
+                self.assertIn(cell, txt)
+            self.assertIn("\t", txt)
+            self.assertGreaterEqual(len(gui.chat.image_names()), 5)
+            tbl = [str(x) for x in gui.chat.tag_names() if str(x).startswith("tbl_")]
+            hdr = [str(x) for x in gui.chat.tag_names() if str(x).startswith("tblh_")]
+            self.assertEqual(len(tbl), 1)
+            self.assertEqual(len(hdr), 1)
+            self.assertEqual(len(gui.chat.tag_cget(tbl[0], "tabs")), 4)
+            self.assertEqual(str(gui.chat.tag_cget(hdr[0], "background")).lower(),
+                             hg.TAB_BG.lower())
+            self.assertTrue(gui.chat.tk.call(gui.chat._w, "tag", "bind",
+                                             tbl[0], "<Button-3>"))
+            # 表内文字可原生选中
+            idx = gui.chat.search("列A", "1.0")
+            self.assertTrue(idx)
+            gui.chat.tag_add("sel", idx, f"{idx}+2c")
+            self.assertEqual(gui.chat.get("sel.first", "sel.last"), "列A")
+            gui.chat.tag_remove("sel", "1.0", "end")
+            # 右键复制 Markdown 入口
+            gui._copy_table_md(rows)
+            root.update()
+            self.assertEqual(root.clipboard_get(),
+                             "| 列A | 列B |\n| --- | --- |\n| 1 | 2 |")
+            # 历史懒加载：占位符 → 点击展开为同款原生表格（插入到原位，不打乱后文）
+            gui.chat.configure(state="normal")
+            gui.chat.delete("1.0", "end")
+            gui.chat.configure(state="disabled")
+            root.update()
+            gui._append_chat_msg("agent", "表前\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n\n表后")
+            # 该消息是 eager 渲染；历史里走 lazy：直接用 lazy 再测一次
+            gui.chat.configure(state="normal")
+            gui.chat.delete("1.0", "end")
+            gui.chat.configure(state="disabled")
+            gui._append_chat_msg("agent", "表前\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n\n表后",
+                                 lazy_media=True)
+            root.update()
+            tags = [tg for tg in gui.chat.tag_names()
+                    if str(tg).startswith("tableph_")]
+            self.assertEqual(len(tags), 1)
+            gui._expand_lazy_table(tags[0], rows)
+            root.update()
+            txt2 = gui.chat.get("1.0", "end")
+            self.assertIn("表前", txt2)
+            self.assertIn("表后", txt2)
+            self.assertIn("列A", txt2)
+            self.assertIn("列B", txt2)
+            self.assertNotIn("点击展开", txt2)
+            self.assertEqual(len(gui.chat.window_names()), 0)
+            self.assertLess(txt2.index("表前"), txt2.index("列A"))
+            self.assertLess(txt2.index("列A"), txt2.index("表后"))
+            self.assertGreaterEqual(len(gui.chat.image_names()), 5)
+            # 懒展开原位插入时不能继承插入点的 bubble_agent（lmargin/rmargin 会让表错位）
+            cell_idx = gui.chat.search("列A", "1.0")
+            self.assertTrue(cell_idx)
+            self.assertNotIn("bubble_agent", gui.chat.tag_names(cell_idx))
+            ln = int(str(gui.chat.index(cell_idx)).split(".")[0])
+            hb = gui.chat.bbox(f"{ln-1}.0")
+            vb = gui.chat.bbox(f"{ln}.0")
+            self.assertTrue(hb and vb)
+            self.assertEqual(int(hb[0]), int(vb[0]))   # 顶部横线与表左边框同一 x
+        finally:
+            self._teardown(root, ws)
+
+    def test_table_clean_copy_selection(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            gui._append_chat_msg(
+                "agent",
+                "表前段落。\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n| 三 | 四 |\n\n表后段落。")
+            root.update()
+            spans = gui._table_spans()
+            self.assertEqual(len(spans), 1)
+            # 拖选整表后 Cmd/Ctrl+C（<<Copy>>）：网格线图/横线行/多余 Tab 被清理
+            gui.chat.tag_add("sel", *spans[0])
+            root.clipboard_clear()
+            root.clipboard_append("SENTINEL")
+            gui.chat.event_generate("<<Copy>>")
+            root.update()
+            self.assertEqual(root.clipboard_get(), "列A\t列B\n1\t2\n三\t四")
+            # 只选单个单元格文字：原样复制
+            idx = gui.chat.search("列A", "1.0")
+            gui.chat.tag_remove("sel", "1.0", "end")
+            gui.chat.tag_add("sel", idx, f"{idx}+2c")
+            gui.chat.event_generate("<<Copy>>")
+            root.update()
+            self.assertEqual(root.clipboard_get(), "列A")
+            # 选区不含表格：不拦截（交回 Tk 默认复制）
+            idx2 = gui.chat.search("表前段落", "1.0")
+            gui.chat.tag_remove("sel", "1.0", "end")
+            gui.chat.tag_add("sel", idx2, f"{idx2}+2c")
+            self.assertIsNone(gui._on_chat_copy())
+        finally:
+            self._teardown(root, ws)
+
+    def test_table_width_cap_and_empty_cell_copy(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            # 多列表格总宽有上限（≤820 且对齐 8px，防超宽被横向裁剪）
+            rows = [[f"c{i}" for i in range(20)] for _ in range(2)]
+            plan = gui._table_native_plan(rows)
+            self.assertIsNotNone(plan)
+            self.assertLessEqual(plan["W"], 820)
+            self.assertEqual(plan["W"] % 8, 0)
+            # 空单元格 / 全空行在拖选复制（TSV）中保留，不塌缩
+            gui._append_chat_msg(
+                "agent", "| A |  | C |\n|---|---|---|\n| 1 |  |  |")
+            root.update()
+            spans = gui._table_spans()
+            self.assertEqual(len(spans), 1)
+            gui.chat.tag_add("sel", *spans[0])
+            gui.chat.event_generate("<<Copy>>")
+            root.update()
+            self.assertEqual(root.clipboard_get(), "A\t\tC\n1\t\t")
+        finally:
+            self._teardown(root, ws)
+
+    def test_stream_incremental_finalize_without_rebuild(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            sid = gui._viewed_sid()
+            gui._apply_view_event(sid, "stream", "第一段**加粗**")
+            root.update()
+            self.assertIn("**加粗**", gui.chat.get("1.0", "end"))
+            gui._apply_view_event(sid, "stream", "文字\n\n")
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertNotIn("**加粗**", txt)          # 段落完结即定稿
+            self.assertTrue(gui.chat.tag_ranges("md_bold"))
+            gui._apply_view_event(
+                sid, "stream", "| H1 | H2 |\n|---|---|\n| x | y |\n\n")
+            root.update()
+            self.assertEqual(len(gui.chat.window_names()), 0)  # 原生表格无子窗口
+            self.assertIn("H1", gui.chat.get("1.0", "end"))
+            n_img = len(gui.chat.image_names())
+            self.assertGreaterEqual(n_img, 5)
+            gui._apply_view_event(sid, "stream", "尾段**收尾**")
+            root.update()
+            self.assertIn("尾段**收尾**", gui.chat.get("1.0", "end"))
+            ans = ("第一段**加粗**文字\n\n| H1 | H2 |\n|---|---|\n| x | y |\n\n"
+                   "尾段**收尾**")
+            insert_calls = []
+            orig_insert_md = gui._insert_md
+            def _spy(seg, *a, **kw):
+                insert_calls.append(seg)
+                return orig_insert_md(seg, *a, **kw)
+            with mock.patch.object(gui, "_insert_md", side_effect=_spy):
+                gui._apply_view_event(sid, "answer", ans)
+                root.update()
+            # 只定稿最后一个尾块，绝不整条重建
+            self.assertEqual(len(insert_calls), 1)
+            self.assertIn("尾段**收尾**", insert_calls[0])
+            txt = gui.chat.get("1.0", "end")
+            self.assertEqual(txt.count("第一段"), 1)
+            self.assertEqual(txt.count("● agent"), 1)   # 仅本回复一行角色行
+            self.assertNotIn("**收尾**", txt)
+            self.assertEqual(len(gui.chat.window_names()), 0)
+            self.assertEqual(len(gui.chat.image_names()), n_img)  # 表格未重建
+            self.assertTrue(any(str(t).startswith("ttslink_")
+                                for t in gui.chat.tag_names()))
+            # done 事件不会删掉已定稿的答复
+            gui._apply_view_event(sid, "done", sid)
+            root.update()
+            self.assertIn("尾段", gui.chat.get("1.0", "end"))
+        finally:
+            self._teardown(root, ws)
+
+    def test_stream_tools_and_fallback_mismatch(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            sid = gui._viewed_sid()
+            gui._apply_view_event(sid, "stream", "我先查一下。\n\n")
+            gui._apply_view_event(sid, "tool_call",
+                                  ("list_dir", {"path": "."}, "cid1"))
+            gui._apply_view_event(sid, "tool_result",
+                                  ("list_dir", "ok", "cid1"))
+            gui._apply_view_event(sid, "stream", "结果 **如下**")
+            ans = "结果 **如下**"
+            gui._apply_view_event(sid, "answer", ans)
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertNotIn("我先查一下", txt)        # 工具前的临时气泡被移除
+            self.assertEqual(txt.count("结果"), 1)
+            self.assertTrue(gui.chat.tag_ranges("md_bold"))
+            self.assertEqual(gui._stream_tags, [])
+            self.assertEqual(gui._stream_states, [])
+            # 流式文字与最终答复不一致 → 回退到整条重绘
+            gui._reset_stream_state()
+            gui._apply_view_event(sid, "stream", "旧片段")
+            gui._apply_view_event(sid, "answer", "新答复 **重点**")
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertNotIn("旧片段", txt)
+            self.assertIn("新答复", txt)
+            self.assertNotIn("**重点**", txt)
+        finally:
+            self._teardown(root, ws)
+
+    def test_image_preview_async_thumbnail(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            from PIL import Image
+            import i18n
+            imgp = ws / "demo.png"
+            Image.new("RGBA", (1000, 700), (30, 120, 200, 180)).save(imgp)
+            n0 = len(gui.chat.image_names())
+            gui._append_chat_msg("agent", f"图 {imgp}")
+            root.update()
+            # 缩略图在后台解码（占位胶囊 → 图片），主线程不做 PIL 解码
+            tags = [tg for tg in gui.chat.tag_names()
+                    if str(tg).startswith("img_")]
+            self.assertTrue(tags)
+            ok = self._pump(root, lambda: bool(gui._thumb_cache) and len(
+                gui.chat.image_names()) == n0 + 1)
+            self.assertTrue(ok, "async thumbnail not applied")
+            self.assertTrue(gui.chat.tag_ranges(tags[0]))   # 图片字符保留点击 tag
+            chip = i18n.t("media.image_chip", name="demo.png")
+            self.assertNotIn(chip, gui.chat.get("1.0", "end"))
+        finally:
+            self._teardown(root, ws)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

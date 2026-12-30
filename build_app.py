@@ -66,7 +66,7 @@ HIDDEN_IMPORTS = [
     "config_store", "file_bridge", "vision_bridge", "frame_sampler",
     "i18n", "skill_manager", "app_paths", "harness_core", "harness_gui",
     "session_portability",
-    "md_render", "math_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
+    "md_render", "rich_render", "math_render", "theme", "tkinterdnd2", "task_runner", "memory_store",
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
     "backends", "backend_guide", "single_instance", "dsh_plugin_manager",
     "poison_guard", "hooks", "app_meta", "app_cleanup", "updater",

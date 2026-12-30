@@ -45,6 +45,7 @@ import media_gen
 import ui_prefs
 import file_bridge
 import md_render
+import rich_render
 
 # 拖放文件支持（import 时 tkinterdnd2 自动给 BaseWidget 打上所需方法）
 try:
@@ -716,12 +717,20 @@ class HarnessGUI:
         self._math_poll_job = None
         self._math_pending_keys: set = set()
         self._math_waiters: dict = {}
+        self._thumb_jobs: queue.Queue = queue.Queue()
+        self._thumb_results: queue.Queue = queue.Queue()
+        self._thumb_worker_thread: threading.Thread | None = None
+        self._thumb_poll_job = None
+        self._thumb_inflight: dict[str, list] = {}
+        self._thumb_gen = 0
         self.busy = False
         self._wake_pending = False
         self._wake_alarm_pending = False
         self._stream_tag: str | None = None
         self._stream_tags: list[str] = []
         self._stream_pending = ""
+        self._stream_cur: dict | None = None   # 当前流式气泡的增量渲染状态
+        self._stream_states: list[dict] = []   # 本轮所有流式气泡状态（定稿/清理用）
         self._tool_seq = 0
         self._tool_blocks: dict[str, dict] = {}
         self._tool_result_pending: dict[str, str] = {}
@@ -833,7 +842,7 @@ class HarnessGUI:
         self._quitting = True
         attrs = ("_poll_job", "_alarms_job", "_notice_job", "_font_prompt_job",
                  "_resize_job", "_chat_render_job", "_math_poll_job",
-                 "_nav_hide_job")
+                 "_thumb_poll_job", "_nav_hide_job")
         for attr in attrs:
             job = getattr(self, attr, None)
             if job is None:
@@ -843,6 +852,12 @@ class HarnessGUI:
             except Exception as e:
                 error_log.swallow("harness_gui._cancel_after_jobs", e)
             setattr(self, attr, None)
+        try:
+            tw = getattr(self, "_thumb_worker_thread", None)
+            if tw is not None and tw.is_alive():
+                self._thumb_jobs.put(None)   # 通知缩略图后台线程退出
+        except Exception as e:
+            error_log.swallow("harness_gui._cancel_after_jobs.thumb", e)
         jobs = getattr(self, "_toast_jobs", None)
         if isinstance(jobs, dict):
             for job in list(jobs.values()):
@@ -2842,8 +2857,12 @@ class HarnessGUI:
                     w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
                 except Exception as e:
                     error_log.swallow("harness_gui.HarnessGUI._build_chat_tab", e)
+        # 中文界面按字符折行：Tk 的 word 折行只把空白当断点，长串中文会被当成一个
+        # 超长“单词”整体挪到下一行（前一行留大片空白，末尾标点/英文被甩到下一行）。
+        # 英文界面保留 word 折行，避免把英文单词从中间断开。
+        _chat_wrap = "char" if i18n.current() == "zh" else "word"
         self.chat = scrolledtext.ScrolledText(
-            self.chat_wrap, wrap="word", font=(UI_FONT, 12), bg=CARD, fg=TEXT,
+            self.chat_wrap, wrap=_chat_wrap, font=(UI_FONT, 12), bg=CARD, fg=TEXT,
             insertbackground=HEADING_FG, relief="flat", borderwidth=0, padx=18, pady=14,
             highlightthickness=0)   # 去掉点击后出现的焦点白框
         self.chat.pack(fill="both", expand=True)
@@ -2852,6 +2871,8 @@ class HarnessGUI:
                             inactiveselectbackground=SELECT_BG)
         # 点对话区时若焦点在输入框，自动取消其焦点（局部绑定，不干扰其它按钮）
         self.chat.bind("<Button-1>", self._on_chat_click, add="+")
+        # 表格拖选复制清洗（Cmd/Ctrl+C 走 <<Copy>> 虚拟事件，先于类绑定）
+        self.chat.bind("<<Copy>>", self._on_chat_copy, add="+")
         # 直接接住对话区滚轮并 break，避免和全局路由重复滚动
         for _w in (self.chat, getattr(self.chat, "frame", None)):
             if _w is not None:
@@ -7111,6 +7132,10 @@ class HarnessGUI:
         self._math_img_refs = {}
         self._math_waiters = {}
         self._math_seq = 0
+        # 旧对话的缩略图占位回调作废（进行中的后台任务结果仍会进缓存）
+        self._thumb_gen = getattr(self, "_thumb_gen", 0) + 1
+        self._thumb_inflight = {}
+        self._table_img_cache = {}
 
     def _show_welcome_home(self):
         """启动时没有打开会话：只显示欢迎页，不渲染任何历史。"""
@@ -7216,6 +7241,8 @@ class HarnessGUI:
         self._stream_tags = []
         self._stream_tag = None
         self._stream_pending = ""
+        self._stream_cur = None
+        self._stream_states = []
 
     def _return_to_live_view(self, toast: bool = False):
         """兼容保留：不再有只读查看模式。"""
@@ -7458,6 +7485,358 @@ class HarnessGUI:
         else:
             self._toast(t("file.not_found", path=url), error=True)
 
+    def _table_spans(self):
+        """把所有表格（数据行 + 1px 横线行）合并成文本区间 [(start, end), ...]。"""
+        spans = []
+        try:
+            for tg in self.chat.tag_names():
+                sx = str(tg)
+                if not (sx.startswith("tbl_") or sx.startswith("tblhl_")):
+                    continue
+                rng = self.chat.tag_ranges(sx)
+                for i in range(0, len(rng) - 1, 2):
+                    spans.append((str(rng[i]), str(rng[i + 1])))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_spans", e)
+            return []
+        if not spans:
+            return []
+
+        def _pos(idx: str):
+            try:
+                a, b = str(idx).split(".")
+                return int(a), int(b)
+            except Exception:
+                return (0, 0)
+
+        spans.sort(key=lambda ab: _pos(ab[0]))
+        merged = []
+        for a, b in spans:
+            if not merged:
+                merged.append([a, b])
+                continue
+            pa, pb = merged[-1]
+            try:
+                adj = bool(self.chat.compare(a, "<=", pb))
+            except Exception:
+                adj = False
+            if adj:
+                try:
+                    if self.chat.compare(b, ">", pb):
+                        merged[-1][1] = b
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._table_spans", e)
+            else:
+                merged.append([a, b])
+        return [(a, b) for a, b in merged]
+
+    @staticmethod
+    def _clean_table_fragment(raw: str) -> str:
+        """清洗表格片段：去掉网格图留下的成对结构 Tab，保留空单元格与单元格内空行。"""
+        out_lines = []
+        for ln in str(raw).split("\n"):
+            if "\t" in ln:
+                lead_m = re.match(r"\t*", ln)
+                lead = len(lead_m.group(0)) if lead_m else 0
+                trail_m = re.search(r"\t*$", ln)
+                trail = len(trail_m.group(0)) if trail_m else 0
+                if lead == len(ln):
+                    # 整行都是 Tab：ncols 列全空 → 输出 ncols-1 个分隔 Tab
+                    tabs = len(ln)
+                    out_lines.append("\t" * max(0, tabs // 2 - 1))
+                    continue
+                core = ln[lead:(len(ln) - trail if trail else len(ln))]
+                lead_empty = max(0, (lead - 1) // 2)
+                trail_empty = max(0, (trail - 1) // 2)
+                core = re.sub(r"\t{2,}",
+                              lambda m: "\t" * max(1, len(m.group(0)) // 2),
+                              core)
+                out_lines.append("\t" * lead_empty + core + "\t" * trail_empty)
+            else:
+                if ln.strip() == "":
+                    continue          # 横线行（图被 Tk 自动省略）产生的空行
+                out_lines.append(ln)
+        return "\n".join(out_lines)
+
+    def _on_chat_copy(self, event=None):
+        """对话区复制：选区碰表格时清洗掉网格图留下的多余 Tab/空行，其余原样复制。"""
+        try:
+            rng = self.chat.tag_ranges("sel")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_chat_copy", e)
+            return None
+        if not rng:
+            return None
+        s, e = str(rng[0]), str(rng[-1])
+        spans = self._table_spans()
+        if not spans:
+            return None
+        overlapped = []
+        for a, b in spans:
+            try:
+                if self.chat.compare(s, "<", b) and self.chat.compare(e, ">", a):
+                    overlapped.append((a, b))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._on_chat_copy", e)
+        if not overlapped:
+            return None
+        try:
+            parts = []
+            pos = s
+            for a, b in overlapped:
+                xs = s if self.chat.compare(s, ">", a) else a
+                xe = e if self.chat.compare(e, "<", b) else b
+                if self.chat.compare(pos, "<", xs):
+                    parts.append(self.chat.get(pos, xs))
+                raw = self.chat.get(xs, xe)
+                cleaned = self._clean_table_fragment(raw)
+                if cleaned:
+                    parts.append(cleaned)
+                    if self.chat.compare(xe, "<", e):
+                        try:
+                            nxt = self.chat.get(xe, f"{xe}+1c")
+                        except Exception:
+                            nxt = ""
+                        if nxt and nxt != "\n":
+                            parts.append("\n")
+                pos = xe
+            if self.chat.compare(pos, "<", e):
+                parts.append(self.chat.get(pos, e))
+            text = "".join(parts)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            return "break"
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._on_chat_copy", e)
+            return None
+
+    def _table_rule_ppm(self, w: int, h: int) -> bytes:
+        """生成 1px 网格线用的纯色 PPM 数据（颜色 LINE）。"""
+        w, h = max(1, int(w)), max(1, int(h))
+        rgb = rich_render.hex_rgb(globals().get("LINE", "#E2EAF3"))
+        return b"P6\n%d %d\n255\n" % (w, h) + bytes(rgb) * (w * h)
+
+    def _table_canvas_font(self, bold: bool = False):
+        try:
+            from tkinter import font as tkfont
+            cache = getattr(self, "_table_font_cache", None)
+            if cache is None:
+                cache = self._table_font_cache = {}
+            key = (UI_FONT, 10, bool(bold))
+            f = cache.get(key)
+            if f is None:
+                f = tkfont.Font(root=self.root, family=UI_FONT, size=10,
+                                weight=("bold" if bold else "normal"))
+                cache[key] = f
+            return f
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_canvas_font", e)
+            return None
+
+    def _table_native_plan(self, rows: list[list[str]]):
+        """原生文本表格的像素布局：列宽/折行/制表位（在主 Text 内直接渲染）。"""
+        font_r = self._table_canvas_font(False)
+        font_b = self._table_canvas_font(True) or font_r
+        if font_r is None or font_b is None:
+            return None
+        pad_x = 10
+        ncols = max(len(r) for r in rows)
+        if ncols <= 0:
+            return None
+        norm: list[list[str]] = []
+        for r in rows:
+            cells = [_table_cell_text(c if c is not None else "") for c in r]
+            cells += [""] * (ncols - len(cells))
+            norm.append(cells)
+        sep = 1
+        # 总宽上限：不超过 820，也不超过当前对话区可用宽度（防止超宽后被横向裁剪）
+        avail = 820
+        try:
+            vw = int(self.chat.winfo_width())
+            if vw > 1:
+                avail = max(240, min(820, vw - 60))
+        except Exception:
+            avail = 820
+        per_col = max(1, (avail - sep * (ncols + 1)) // max(1, ncols))
+        if per_col < 2 * pad_x + 16:
+            pad_x = max(2, (per_col - 12) // 2)
+        cell_budget = max(12, per_col - 2 * pad_x)
+        wrap_w = max(12, min(max(80, int(820 / max(1, ncols)) - 24), cell_budget))
+        try:
+            line_h = max(int(font_r.metrics("linespace")),
+                         int(font_b.metrics("linespace")), 12)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_native_plan.metrics", e)
+            line_h = 18
+        cell_lines: list[list[list[str]]] = []
+        col_w = [0] * ncols
+        for r_i, row in enumerate(norm):
+            f = font_b if r_i == 0 else font_r
+            rl: list[list[str]] = []
+            for c in range(ncols):
+                lines = rich_render.wrap_cell(row[c], f.measure, wrap_w)
+                rl.append(lines)
+                for ln in lines:
+                    try:
+                        col_w[c] = max(col_w[c], int(f.measure(ln)))
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._table_native_plan.measure", e)
+            cell_lines.append(rl)
+        col_w = [w + 2 * pad_x for w in col_w]
+        row_ml = [max(len(cl) for cl in rl) for rl in cell_lines]
+        # 表格总宽对齐到 8px 倍数（最后一列补 Δ），横向网格线图片可按宽度复用、缓存有界
+        base_w = sum(col_w) + sep * (ncols + 1)
+        rem = base_w % 8
+        if rem:
+            col_w[-1] += 8 - rem
+        W = sum(col_w) + sep * (ncols + 1)
+        stops: list[int] = []
+        x = sep
+        for c in range(ncols):
+            stops.append(x + pad_x)
+            x += col_w[c]
+            stops.append(x)          # 单元格右边界（放竖向网格线）
+            x += sep
+        return {"W": W, "nrows": len(rows), "ncols": ncols,
+                "cell_lines": cell_lines, "row_ml": row_ml, "stops": stops,
+                "line_h": line_h, "v_h": line_h + 10}
+
+    def _table_insert_native(self, rows, plan, at=None):
+        """把表格作为原生文本行 + 内联 1px 网格线图片插入主对话 Text。
+
+        不创建任何子窗口：文字可原生选中/复制、矢量锐利，滚动与正文完全同步。
+        行高由行内竖线图片撑起（文字垂直居中，上下各留 5px），新行分隔线是
+        1px 高的纯色图片行（tag 用 1pt 字体把行高压成 1px），横竖线严丝合缝。
+        """
+        chat = self.chat
+        self._table_seq = getattr(self, "_table_seq", 0) + 1
+        n = self._table_seq
+        tbl = f"tbl_{n}"        # 制表位 + 10pt 字体（整行含换行）
+        hdrf = f"tblhf_{n}"     # 表头粗体（整行含换行）
+        hdrb = f"tblh_{n}"      # 表头底色/字色（仅内容，不含换行）
+        body = f"tblb_{n}"      # 正文颜色
+        hline = f"tblhl_{n}"    # 1px 分隔线（1pt 字体压行高）
+        try:
+            chat.tag_configure(tbl, tabs=tuple(plan["stops"]),
+                               font=(UI_FONT, 10))
+            chat.tag_configure(hdrf, font=(UI_FONT, 10, "bold"))
+            chat.tag_configure(hdrb, background=TAB_BG, foreground=HEADING_FG)
+            chat.tag_configure(body, foreground=TEXT)
+            chat.tag_configure(hline, font=(UI_FONT, 1))
+            chat.tag_bind(tbl, "<Button-3>",
+                          lambda e, rs=rows: (self._copy_table_md(rs), "break")[1])
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_insert_native.tags", e)
+        # 按尺寸复用网格线 PhotoImage（横线宽度已对齐 8px 倍数，缓存项有限）
+        cache = getattr(self, "_table_img_cache", None)
+        if cache is None:
+            cache = self._table_img_cache = {}
+        line_color = str(globals().get("LINE", ""))
+        vkey = ("v", int(plan["v_h"]), line_color)
+        hkey = ("h", int(plan["W"]), line_color)
+        vimg = cache.get(vkey)
+        himg = cache.get(hkey)
+        try:
+            if vimg is None:
+                vimg = tk.PhotoImage(data=self._table_rule_ppm(1, plan["v_h"]))
+                cache[vkey] = vimg
+            if himg is None:
+                himg = tk.PhotoImage(data=self._table_rule_ppm(plan["W"], 1))
+                cache[hkey] = himg
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_insert_native.img", e)
+            return
+        pos = "end"
+        if at is not None:
+            try:
+                chat.mark_set("tbl_ins", at)
+                chat.mark_gravity("tbl_ins", "right")
+                pos = "tbl_ins"
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._table_insert_native.mark", e)
+                pos = "end"
+        # Tk 在未指定标签插入时会继承插入点前一个字符的标签（如 bubble_agent 的
+        # lmargin=16/rmargin=48）；历史懒展开时会让整张表向右错位、制表位对不上。
+        # 记录插入点周边已有标签，插完每行后从表格行上摘掉。
+        own_tags = {tbl, hdrf, hdrb, body, hline}
+        inherit: set[str] = set()
+        try:
+            cands = []
+            if pos == "end":
+                e1 = chat.index("end-1c")
+                cands = [e1, chat.index(f"{e1}-1c")]
+            else:
+                cands = [chat.index(pos), chat.index(f"{pos}-1c")]
+            for c_i in cands:
+                for tgx in chat.tag_names(c_i):
+                    sx = str(tgx)
+                    if sx not in own_tags:
+                        inherit.add(sx)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._table_insert_native.inherit", e)
+
+        def _strip_inherited(a, b):
+            for tgx in inherit:
+                try:
+                    chat.tag_remove(tgx, a, b)
+                except Exception as e:
+                    error_log.swallow("harness_gui.HarnessGUI._table_insert_native.strip", e)
+
+        def _idx_at_pos():
+            return chat.index("end-1c") if pos == "end" else chat.index(pos)
+
+        def add_hline():
+            st_i = _idx_at_pos()
+            chat.image_create(pos, image=himg)
+            ec_i = _idx_at_pos()          # 图片之后（不含换行）
+            chat.insert(pos, "\n")
+            end_i = chat.index(f"{ec_i}+1c")   # 含换行，用 1pt 字体把行高压成 1px
+            chat.tag_add(hline, st_i, end_i)
+            _strip_inherited(st_i, end_i)
+
+        def add_row(r_i: int):
+            ml = plan["row_ml"][r_i]
+            for li in range(ml):
+                st_i = _idx_at_pos()
+                chat.image_create(pos, image=vimg)
+                for c in range(plan["ncols"]):
+                    chat.insert(pos, "\t")
+                    cl = plan["cell_lines"][r_i][c]
+                    txt = cl[li] if li < len(cl) else ""
+                    if txt:
+                        chat.insert(pos, txt)
+                    chat.insert(pos, "\t")
+                    chat.image_create(pos, image=vimg)
+                ec_i = _idx_at_pos()      # 内容之后（不含换行）
+                chat.insert(pos, "\n")
+                end_i = chat.index(f"{ec_i}+1c")   # 含换行：字体/制表位作用于整行
+                chat.tag_add(tbl, st_i, end_i)
+                if r_i == 0:
+                    chat.tag_add(hdrf, st_i, end_i)
+                    chat.tag_add(hdrb, st_i, ec_i)   # 底色只覆盖内容，止于表宽
+                else:
+                    chat.tag_add(body, st_i, ec_i)
+                _strip_inherited(st_i, end_i)
+
+        add_hline()
+        for r_i in range(plan["nrows"]):
+            add_row(r_i)
+            add_hline()
+        if at is not None:
+            try:
+                chat.mark_unset("tbl_ins")
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._table_insert_native.unset", e)
+
+    def _copy_table_md(self, rows: list[list[str]]):
+        """右键复制表格：还原为 Markdown 文本进剪贴板。"""
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(rich_render.markdown_table(rows))
+            self._toast(t("toast.table_copied"))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._copy_table_md", e)
+
     def _expand_lazy_table(self, tag: str, rows: list[list[str]]):
         ranges = self.chat.tag_ranges(tag)
         if not ranges:
@@ -7469,7 +7848,11 @@ class HarnessGUI:
         self.chat.configure(state="disabled")
 
     def _insert_table(self, rows: list[list[str]], lazy: bool = False, at=None):
-        """把 GFM 表格渲染成嵌入 Text 的网格；历史里先放占位符，点击再创建。"""
+        """把 GFM 表格渲染成网格样式；历史里先放占位符，点击再展开。
+
+        采用「主 Text 原生文本 + 内联 1px 网格线图片」：无子窗口，滚动与正文同步，
+        文字原生可选可复制，右键复制 Markdown。
+        """
         if not rows:
             return
         ncols = max(len(r) for r in rows)
@@ -7489,8 +7872,15 @@ class HarnessGUI:
             self.chat.tag_bind(tag, "<Leave>",
                                lambda e: self.chat.configure(cursor=""))
             return
+        plan = self._table_native_plan(rows)
+        if plan is not None:
+            self._table_insert_native(rows, plan, at=at)
+            return
+        # 兜底（字体测量不可用时）：旧的每格一个 Label 的网格
         wrap = max(80, int(820 / max(1, ncols)) - 24)
         frame = tk.Frame(self.chat, bg=LINE, bd=0, highlightthickness=0)
+        frame.bind("<Button-3>",
+                   lambda e, rs=rows: (self._copy_table_md(rs), "break")[1])
         for r, row in enumerate(rows):
             header = r == 0
             for c in range(ncols):
@@ -7504,6 +7894,8 @@ class HarnessGUI:
                     wraplength=wrap)
                 lbl.grid(row=r, column=c, sticky="nsew",
                          padx=(1 if c else 0), pady=(1 if r else 0))
+                lbl.bind("<Button-3>",
+                         lambda e, rs=rows: (self._copy_table_md(rs), "break")[1])
         if at is None:
             self.chat.window_create("end", window=frame, padx=16, pady=4)
             self.chat.insert("end", "\n")
@@ -7965,26 +8357,138 @@ class HarnessGUI:
             oldest = next(iter(cache))
             cache.pop(oldest, None)
 
-    def _thumb(self, path: Path):
-        """生成图片缩略图 PhotoImage（缓存，保持引用）。
-        用内存 BytesIO 生成，不再写 lh_thumb_* 临时目录（旧版残留由清理功能收拾）。"""
+    def _ensure_thumb_worker(self):
+        """启动后台缩略图线程：PIL 解码/缩放 + PPM 编码都在后台做，不卡界面。"""
+        t = getattr(self, "_thumb_worker_thread", None)
+        if t is not None and t.is_alive():
+            return
+        def _worker():
+            while True:
+                try:
+                    item = self._thumb_jobs.get()
+                except Exception:
+                    return
+                if item is None:
+                    return
+                key, path_str, bg = item
+                try:
+                    ppm = rich_render.thumbnail_ppm(path_str, (360, 240), bg)
+                except Exception as e:
+                    error_log.swallow("harness_gui.thumb_worker.render", e)
+                    ppm = None
+                try:
+                    self._thumb_results.put((key, ppm))
+                except Exception as e:
+                    error_log.swallow("harness_gui.thumb_worker.result", e)
+        t = threading.Thread(target=_worker, name="thumb-render", daemon=True)
+        self._thumb_worker_thread = t
+        t.start()
+
+    def _schedule_thumb_poll(self):
+        if getattr(self, "_thumb_poll_job", None) is not None:
+            return
+        try:
+            self._thumb_poll_job = self.root.after(40, self._poll_thumb_results)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._schedule_thumb_poll", e)
+
+    def _poll_thumb_results(self):
+        self._thumb_poll_job = None
+        try:
+            while True:
+                try:
+                    key, ppm = self._thumb_results.get_nowait()
+                except queue.Empty:
+                    break
+                photo = None
+                if ppm:
+                    try:
+                        photo = tk.PhotoImage(data=ppm)   # PPM 无压缩，解析极快
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll_thumb_results.photo", e)
+                        photo = None
+                if photo is not None:
+                    self._cache_put(self._thumb_cache, key, photo)
+                for cb in self._thumb_inflight.pop(key, []) or []:
+                    try:
+                        cb(photo)
+                    except Exception as e:
+                        error_log.swallow("harness_gui.HarnessGUI._poll_thumb_results.cb", e)
+        finally:
+            try:
+                more = bool(self._thumb_inflight)
+                if not more:
+                    more = not self._thumb_results.empty()
+                if more:
+                    self._schedule_thumb_poll()
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._poll_thumb_results", e)
+
+    def _thumb_async(self, path: Path, cb):
+        """异步取缩略图 PhotoImage：命中缓存立刻回调，否则后台生成后主线程回调。"""
         try:
             key = f"{path}|{path.stat().st_mtime_ns}"
-            if key in self._thumb_cache:
-                return self._thumb_cache[key]
-            from PIL import Image
-            import io
-            with Image.open(path) as im:
-                im.thumbnail((360, 240), Image.LANCZOS)
-                if im.mode not in ("RGB", "RGBA"):
-                    im = im.convert("RGB")
-                buf = io.BytesIO()
-                im.save(buf, format="PNG")
-            photo = tk.PhotoImage(data=buf.getvalue())
-            self._cache_put(self._thumb_cache, key, photo)
-            return photo
         except Exception:
-            return None
+            cb(None)
+            return
+        cached = self._thumb_cache.get(key)
+        if cached is not None:
+            cb(cached)
+            return
+        waiters = self._thumb_inflight.get(key)
+        if waiters is not None:
+            waiters.append(cb)
+            return
+        self._thumb_inflight[key] = [cb]
+        self._ensure_thumb_worker()
+        bg = rich_render.hex_rgb(globals().get("CHAT_BG", "#FFFFFF"))
+        try:
+            self._thumb_jobs.put((key, str(path), bg))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._thumb_async.put", e)
+            self._thumb_inflight.pop(key, None)
+            cb(None)
+            return
+        self._schedule_thumb_poll()
+
+    def _thumb_ready(self, tag: str, p: Path, photo):
+        """缩略图就绪：把占位文字就地换成图片；失败给可读提示。"""
+        try:
+            ranges = self.chat.tag_ranges(tag)
+        except Exception:
+            return
+        if not ranges:
+            return
+        prev = "disabled"
+        try:
+            prev = self.chat.cget("state")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._thumb_ready.state", e)
+        try:
+            at = ranges[0]
+            self.chat.configure(state="normal")
+            self.chat.delete(ranges[0], ranges[-1])
+            if photo is None:
+                self.chat.insert(at, t("media.preview_fail", name=p.name), ("system",))
+            else:
+                self.chat.image_create(at, image=photo, padx=14, pady=4)
+                self.chat.tag_add(tag, at, f"{at}+1c")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._thumb_ready", e)
+        finally:
+            try:
+                self.chat.configure(state=prev)
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._thumb_ready.state", e)
+
+    def _load_thumb(self, tag: str, p: Path):
+        """占位文字（tag）留在原位，后台生成缩略图后替换成图片。"""
+        gen = getattr(self, "_thumb_gen", 0)
+        def _cb(photo, tg=tag, path=p, g=gen):
+            if g != getattr(self, "_thumb_gen", 0):
+                return          # 对话区已重建，占位符属于旧消息
+            self._thumb_ready(tg, path, photo)
+        self._thumb_async(p, _cb)
 
     # ---------------- 右侧消息导航 ----------------
     def _nav_register(self, text: str):
@@ -8181,18 +8685,14 @@ class HarnessGUI:
             pass
 
     def _expand_lazy_image(self, tag: str, p: Path):
+        """点击历史占位胶囊：就地换成缩略图（后台解码，完成后再替换）。"""
         ranges = self.chat.tag_ranges(tag)
         if not ranges:
             return
-        at = ranges[0]
-        photo = self._thumb(p)
-        self.chat.configure(state="normal")
-        self.chat.delete(ranges[0], ranges[-1])
-        if photo is None:
-            self.chat.insert(at, t("media.preview_fail", name=p.name), "system")
-        else:
-            self.chat.image_create(at, image=photo, padx=14, pady=4)
-        self.chat.configure(state="disabled")
+        # 展开后点击行为改为打开原图（覆盖占位胶囊的「展开」绑定）
+        self.chat.tag_bind(tag, "<Button-1>",
+                           lambda e, path=p: _open_path(path))
+        self._load_thumb(tag, p)
 
     def _render_image_previews(self, text: str, lazy: bool = False):
         """在对话里内联显示媒体；历史里先放占位符，点击才解码缩略图。"""
@@ -8230,17 +8730,24 @@ class HarnessGUI:
                 self.chat.tag_configure(tag, foreground=CHIP_FG,
                                         background=CHIP_BG,
                                         font=(UI_FONT, 10, "bold"))
-            else:
-                photo = self._thumb(p)
-                if photo is None:
-                    continue
-                self.chat.image_create("end", image=photo, padx=14, pady=4)
-            self.chat.tag_add(tag, "end-2c", "end-1c")
+                self.chat.tag_add(tag, "end-2c", "end-1c")
+                self.chat.tag_bind(tag, "<Button-1>",
+                                   lambda e, path=p: _open_path(path))
+                self.chat.tag_bind(tag, "<Button-3>",
+                                   lambda e, path=p: self._save_media(path))
+                continue
+            # 图片：先用占位标签，后台解码成缩略图后再替换（不阻塞主线程）
+            label = t(chip_key, name=p.name)
+            self.chat.insert("end", "  " + label + "  ", tag)
+            self.chat.tag_configure(tag, foreground=CHIP_FG,
+                                    background=CHIP_BG,
+                                    font=(UI_FONT, 10, "bold"))
             self.chat.tag_bind(tag, "<Button-1>",
                                lambda e, path=p: _open_path(path))
             # 右键直接另存这个媒体到本机，不必去「产物另存为」里翻找
             self.chat.tag_bind(tag, "<Button-3>",
                                lambda e, path=p: self._save_media(path))
+            self._load_thumb(tag, p)
 
     def _append_chat_msg(self, role, text, ts="", lazy_media=False):
         self._ensure_chat_visible()
@@ -8291,55 +8798,208 @@ class HarnessGUI:
         self._insert_md(str(text), bubble, base_font, lazy_media=lazy_media)
         self.chat.insert("end", "\n", ())
         if is_agent:
-            # 每条助手回复后面挂一个「朗读」链接；点击即本地合成并播放
-            self._chat_seq = getattr(self, "_chat_seq", 0) + 1
-            tag = f"ttslink_{self._chat_seq}"
-            self.chat.insert("end", "  " + t("tts.link") + "\n", (tag,))
-            self.chat.tag_configure(tag, foreground=CYAN_DARK,
-                                    font=(UI_FONT, 9, "bold"))
-            self.chat.tag_bind(tag, "<Button-1>",
-                               lambda e, s=str(text): self._speak_async(s))
-        # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
-        self._render_image_previews(str(text), lazy=lazy_media)
+            self._append_agent_tail(str(text), lazy=lazy_media)
+        else:
+            # 复用的媒体预览逻辑（图片缩略图 / 视频标签）
+            self._render_image_previews(str(text), lazy=lazy_media)
         self._chat_see_end()
         self.chat.configure(state="disabled")
 
+    def _append_agent_tail(self, text: str, lazy: bool = False):
+        """助手消息尾部：朗读链接 + 媒体预览（整条重绘与流式原地定稿共用）。
+        调用时 chat 需处于 normal 状态，返回后仍是 normal。"""
+        # 每条助手回复后面挂一个「朗读」链接；点击即本地合成并播放
+        self._chat_seq = getattr(self, "_chat_seq", 0) + 1
+        tag = f"ttslink_{self._chat_seq}"
+        self.chat.insert("end", "  " + t("tts.link") + "\n", (tag,))
+        self.chat.tag_configure(tag, foreground=CYAN_DARK,
+                                font=(UI_FONT, 9, "bold"))
+        self.chat.tag_bind(tag, "<Button-1>",
+                           lambda e, s=str(text): self._speak_async(s))
+        self._render_image_previews(str(text), lazy=lazy)
+
+    # ---------------- 流式增量渲染 ----------------
+    @staticmethod
+    def _md_block_boundary(raw: str, start: int) -> int:
+        """返回 raw[start:] 中「已完结 markdown 块」的结束位置（不含未完结尾块）。
+
+        完结条件：代码块围栏闭合，或（围栏外）遇到空行。未闭合的表格/段落留在
+        尾块里保持纯文本，等下一块开始或整条结束时再一次性渲染。
+        """
+        pos = start
+        last = start
+        in_code = False
+        fence = ""
+        while True:
+            nl = raw.find("\n", pos)
+            if nl < 0:
+                break
+            s = raw[pos:nl].strip()
+            if not in_code:
+                if s.startswith("```") or s.startswith("~~~"):
+                    in_code = True
+                    fence = s[:3]
+                elif not s:
+                    last = nl + 1
+            else:
+                if (s.startswith("```") or s.startswith("~~~")) and s[:3] == fence:
+                    in_code = False
+                    last = nl + 1
+            pos = nl + 1
+        return last
+
+    def _stream_new_bubble(self):
+        self._stream_seq = getattr(self, "_stream_seq", 0) + 1
+        n = self._stream_seq
+        tag = f"streambub_{n}"
+        self._stream_tags.append(tag)
+        self._stream_tag = tag
+        self._stream_cur = {
+            "tag": tag, "raw": "", "done": 0, "finalized": False,
+            "tail_tag": f"streamtail_{n}", "seq": n,
+        }
+        self._stream_states.append(self._stream_cur)
+        self.chat.configure(state="normal")
+        try:
+            self.chat.insert("end", "● " + t("agent") + "\n",
+                             (tag, "meta_agent", "bubble_agent", "msg_gap"))
+        finally:
+            self.chat.configure(state="disabled")
+
+    def _stream_clear_tail(self, st: dict):
+        rng = self.chat.tag_ranges(st["tail_tag"])
+        if rng:
+            self.chat.delete(rng[0], rng[-1])
+
+    def _stream_insert_tail(self, st: dict, tail: str):
+        if not tail:
+            return
+        self.chat.insert("end", tail, (st["tag"], "bubble_agent", "agent",
+                                       st["tail_tag"]))
+
+    def _stream_render_md(self, st: dict, seg: str):
+        """渲染一个 markdown 块，并把范围挂上气泡 tag（便于整条精确删除）。"""
+        if not seg:
+            return
+        before = self.chat.index("end-1c")
+        self._insert_md(seg, "bubble_agent", "agent")
+        after = self.chat.index("end-1c")
+        if before != after:
+            self.chat.tag_add(st["tag"], before, after)
+
+    def _stream_commit_blocks(self, st: dict) -> bool:
+        """把已完结的块从纯文本尾块转成正式 markdown（每块只渲染一次）。"""
+        b = self._md_block_boundary(st["raw"], st["done"])
+        if b <= st["done"]:
+            return False
+        self.chat.configure(state="normal")
+        try:
+            self._stream_clear_tail(st)
+            self._stream_render_md(st, st["raw"][st["done"]:b])
+            st["done"] = b
+            self._stream_insert_tail(st, st["raw"][b:])
+        finally:
+            self.chat.configure(state="disabled")
+        return True
+
+    def _stream_finalize_bubble(self, st: dict):
+        """把尾块也定稿渲染成 markdown（工具块前 / 答复结束时调用）。"""
+        if st.get("finalized"):
+            return
+        self.chat.configure(state="normal")
+        try:
+            self._stream_clear_tail(st)
+            seg = st["raw"][st["done"]:]
+            st["done"] = len(st["raw"])
+            self._stream_render_md(st, seg.strip())
+            st["finalized"] = True
+        finally:
+            self.chat.configure(state="disabled")
+
+    def _stream_finish(self):
+        """收尾当前流式气泡（保留已渲染内容），下一段文字另起新气泡。"""
+        self._flush_stream_pending()
+        st = self._stream_cur
+        if st is not None:
+            self._stream_finalize_bubble(st)
+        self._stream_cur = None
+        self._stream_tag = None
+
     def _append_stream_text(self, text: str):
+        """流式正文：已完结的块即时定稿为 markdown，未完结尾块保持纯文本。"""
         if not text:
             return
         self._ensure_chat_visible()
-        if not self._stream_tag:
-            self._stream_seq = getattr(self, "_stream_seq", 0) + 1
-            tag = f"streambub_{self._stream_seq}"
-            self._stream_tags.append(tag)
-            self._stream_tag = tag
+        if not self._stream_tag or self._stream_cur is None:
+            self._stream_new_bubble()
+        st = self._stream_cur
+        st["raw"] += text
+        committed = self._stream_commit_blocks(st)
+        if not committed:
             self.chat.configure(state="normal")
-            self.chat.insert("end", "● " + t("agent") + "\n",
-                             (tag, "meta_agent", "bubble_agent", "msg_gap"))
-        self.chat.configure(state="normal")
-        self.chat.insert("end", text, (self._stream_tag, "bubble_agent", "agent"))
+            try:
+                self._stream_insert_tail(st, text)
+            finally:
+                self.chat.configure(state="disabled")
         self._chat_see_end()
-        self.chat.configure(state="disabled")
 
     def _flush_stream_pending(self):
-        pending = strip_timeline_prefix(self._stream_pending).lstrip()
+        pending = strip_timeline_prefix(self._stream_pending)
         self._stream_pending = ""
-        if pending.strip():
+        st = self._stream_cur
+        if st is None or not st["raw"]:
+            pending = pending.lstrip()
+        if pending and (pending.strip() or st is not None):
             self._append_stream_text(pending)
 
     def _stream_append(self, text: str):
-        """流式正文：先纯文本占位；时间线前缀/空白不生成空气泡。"""
+        """流式正文入口：先扣住可能被拆开的时间线前缀/开头空白。"""
         if not text:
             return
         self._stream_pending += text
-        pending = strip_timeline_prefix(self._stream_pending).lstrip()
+        pending = strip_timeline_prefix(self._stream_pending)
         # 可能是被拆开的 "[2026-...]assistant:" 前缀：先扣住，别急着显示。
         if pending.startswith("[") and len(pending) < 36:
             self._stream_pending = pending
             return
         self._stream_pending = ""
-        if pending.strip():
+        st = self._stream_cur
+        if st is None or not st["raw"]:
+            pending = pending.lstrip()
+        if (pending.strip() or (st is not None and pending)):
             self._append_stream_text(pending)
+
+    def _stream_answer(self, ans: str):
+        """收到最终答复：流式气泡与答复一致时原地定稿（不重建），否则回退重绘。"""
+        self._stream_finish()
+        states = list(getattr(self, "_stream_states", []) or [])
+        last = states[-1] if states else None
+        old_tags = list(self._stream_tags)
+        if (last is not None and ans.strip()
+                and last["raw"].strip() == ans.strip()):
+            # 快速路径：删除本轮工具调用前的临时流式气泡，保留最后一条原地定稿
+            self.chat.configure(state="normal")
+            try:
+                for tag in old_tags:
+                    if tag == last["tag"]:
+                        continue
+                    rng = self.chat.tag_ranges(tag)
+                    if rng:
+                        self.chat.delete(rng[0], rng[-1])
+                self.chat.insert("end", "\n", ())
+                self._tool_group = None
+                self._append_agent_tail(ans)
+                self._chat_see_end()
+            finally:
+                self.chat.configure(state="disabled")
+            self._stream_tags = []
+            self._stream_tag = None
+            self._stream_cur = None
+            self._stream_states = []
+            self._stream_pending = ""
+            return
+        self._clear_stream_bubbles()
+        self._append_chat_msg("agent", ans)
 
     def _ensure_tool_group(self):
         """一轮对话只建一个工具调用组：默认折叠，展开后才是单个工具块。"""
@@ -8510,7 +9170,7 @@ class HarnessGUI:
                 self._refresh_tool_header(key)
                 self.chat.configure(state="disabled")
             return key
-        self._flush_stream_pending()
+        self._stream_finish()
         self._ensure_tool_group()
         group = self._tool_group
         self._tool_seq += 1
@@ -8589,7 +9249,7 @@ class HarnessGUI:
 
     def _append_notice_block(self, title: str, detail: str) -> str:
         """插入独立可折叠提示块（默认折叠）：标题一行，详情展开后才显示。"""
-        self._flush_stream_pending()
+        self._stream_finish()
         self._ensure_chat_visible()
         self._stream_tag = None
         self._notice_seq = getattr(self, "_notice_seq", 0) + 1
@@ -8670,6 +9330,8 @@ class HarnessGUI:
         """删除流式临时气泡；工具块保留。"""
         if not self._stream_tags:
             self._stream_tag = None
+            self._stream_cur = None
+            self._stream_states = []
             return
         self.chat.configure(state="normal")
         for tag in list(self._stream_tags):
@@ -8682,6 +9344,8 @@ class HarnessGUI:
         self._stream_tags = []
         self._stream_tag = None
         self._stream_pending = ""
+        self._stream_cur = None
+        self._stream_states = []
         self.chat.configure(state="disabled")
 
     # ---------------- 文件桥 ----------------
@@ -10084,8 +10748,7 @@ class HarnessGUI:
             elif kind == "you":
                 self._append_chat_msg(t("you"), str(data or ""))
             elif kind == "answer":
-                self._clear_stream_bubbles()
-                self._append_chat_msg("agent", str(data or ""))
+                self._stream_answer(str(data or ""))
                 try:
                     vals = config_store.read_values(self.env_path)
                     if (str(vals.get("TTS_AUTO_READ") or "0") == "1"
