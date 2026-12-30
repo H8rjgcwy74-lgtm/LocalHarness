@@ -773,8 +773,9 @@ def models(b: Backend) -> list[str]:
     return list(_cached(key, _scan, ttl=5.0))
 
 
-def comfy_model_names(vals: dict, limit: int = 60) -> list[str]:
-    """ComfyUI 可作图片模型的文件名（checkpoints / diffusion_models 下的文件）。"""
+def comfy_dir_names(vals: dict, dirs: tuple[str, ...], limit: int = 60) -> list[str]:
+    """ComfyUI 指定 models 子目录（checkpoints / diffusion_models / text_encoders / vae）
+    下可作候选的文件名。"""
     try:
         b = get("comfyui", vals)
         if b is None:
@@ -782,13 +783,100 @@ def comfy_model_names(vals: dict, limit: int = 60) -> list[str]:
         names: list[str] = []
         for p in models(b):
             pp = Path(p)
-            if pp.is_file() and pp.parent.name in ("checkpoints", "diffusion_models"):
+            if pp.is_file() and pp.parent.name in dirs:
                 if pp.name not in names:
                     names.append(pp.name)
         return names[:limit] if limit else names
     except Exception as e:
-        error_log.swallow("backends.comfy_model_names", e)
+        error_log.swallow("backends.comfy_dir_names", e)
         return []
+
+
+def comfy_model_names(vals: dict, limit: int = 60) -> list[str]:
+    """ComfyUI 可作图片模型的文件名（checkpoints / diffusion_models 下的文件）。"""
+    return comfy_dir_names(vals, ("checkpoints", "diffusion_models"), limit)
+
+
+class _ProbeNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_PROBE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _ProbeNoRedirect())
+
+
+def _norm_v1(base: str) -> str:
+    u = str(base or "").strip().rstrip("/")
+    if not u:
+        return ""
+    try:
+        path = urllib.parse.urlsplit(u).path.rstrip("/")
+    except Exception:
+        path = ""
+    return u if path.endswith("/v1") else u + "/v1"
+
+
+def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
+                 timeout: float = 1.5) -> dict:
+    """只读探测 OpenAI 兼容服务（GET {base}/v1/models；不走代理、不跟随重定向）。
+
+    返回 {"ok": bool, "detail": str, "models": [id...]}。
+    - 200：ok；能解析出 data 列表时返回模型 id 列表。
+    - 401/403：未带 key 视为可达（需要鉴权）；带了 key 仍被拒视为失败。
+    - 其它 HTTP 错误：need_models=True 时算失败（地址可能不对），否则算服务在监听。
+    """
+    b = _norm_v1(base)
+    if not b:
+        return {"ok": False, "detail": "empty", "models": []}
+    try:
+        u = urllib.parse.urlsplit(b)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return {"ok": False, "detail": "invalid url", "models": []}
+    except Exception:
+        return {"ok": False, "detail": "invalid url", "models": []}
+    key = str(api_key or "").strip()
+    req = urllib.request.Request(b + "/models", method="GET")
+    req.add_header("User-Agent", "local-harness-backends")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    code = 0
+    body = b""
+    try:
+        with _PROBE_OPENER.open(req, timeout=timeout) as r:
+            code = int(getattr(r, "status", 200) or 200)
+            body = r.read(65536)
+    except urllib.error.HTTPError as e:
+        code = int(e.code or 0)
+        try:
+            body = e.read(65536)
+        except Exception:
+            body = b""
+    except Exception as e:
+        return {"ok": False,
+                "detail": f"{type(e).__name__}: {str(e)[:120]}", "models": []}
+    models: list[str] = []
+    try:
+        obj = json.loads(body.decode("utf-8", "replace") or "{}")
+        if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+            for m in obj["data"]:
+                if isinstance(m, dict):
+                    mid = m.get("id") or m.get("name") or ""
+                    if mid:
+                        models.append(str(mid))
+    except Exception as e:
+        error_log.swallow("backends.probe_openai.parse", e)
+    if 200 <= code < 300:
+        return {"ok": True, "detail": ("models" if models else "http"),
+                "models": models}
+    if code in (401, 403):
+        if key:
+            return {"ok": False, "detail": f"HTTP {code}", "models": models}
+        return {"ok": True, "detail": "auth", "models": models}
+    if not need_models and code:
+        return {"ok": True, "detail": f"HTTP {code}", "models": models}
+    return {"ok": False, "detail": (f"HTTP {code}" if code else "no response"),
+            "models": models}
 
 
 def _lms_models() -> list[str]:

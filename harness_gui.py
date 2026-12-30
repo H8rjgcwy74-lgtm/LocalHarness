@@ -3513,31 +3513,11 @@ class HarnessGUI:
             _w.bind("<MouseWheel>", _tts_wheel)
         secV, fldV, fullV, rV = make_builder(tts_card)
 
-        # ---- 左列：本地模型 ----
-        secL(t("section.local"))
-        fldL(t("field.base_url"), "LOCAL_BASE_URL")
-        fldL(t("field.model"), "LOCAL_MODEL")
-        fldL(t("field.api_key"), "LOCAL_API_KEY", secret=True)
-        fldL(t("field.temperature"), "LOCAL_TEMPERATURE")
-        fldL(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
+        self._media_probe_labels = {}
 
-        # ---- 右上：云模型 ----
-        secR(t("section.cloud"))
-        fldR(t("field.base_url"), "DATA_BASE_URL")
-        fldR(t("field.model"), "DATA_MODEL")
-        fldR(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
-        fldR(t("field.cloud_query_limit"), "HARNESS_CLOUD_QUERY_LIMIT")
-        fullR(tk.Label(right, text=t("cloud.limit_hint"), bg=CARD, fg=MUTED,
-                       font=(UI_FONT, 9), wraplength=900, justify="left"),
-              pady="hint_y")
-
-        # ---- 媒体生成（直接生成 / 原生工具）----
-        secM(t("section.media"))
-        _probe_labels = {}
-        self._media_probe_labels = _probe_labels
-
-        def _probe_row(which: str):
-            row = tk.Frame(media_card, bg=CARD)
+        def _probe_row(parent, which: str, full_fn):
+            """一行「检测」按钮 + 状态标签（设置 → 模型/媒体/语音共用）。"""
+            row = tk.Frame(parent, bg=CARD)
             btn = self._btn(row, t("media.probe.btn"),
                             lambda w=which: self._media_probe_async(w),
                             parent_bg=CARD, radius=8, padx=10, pady=4,
@@ -3546,24 +3526,47 @@ class HarnessGUI:
             lbl = tk.Label(row, text=t("media.probe.hint"), bg=CARD, fg=MUTED,
                            font=(UI_FONT, 9), justify="left", anchor="w")
             lbl.pack(side="left", padx=(8, 0))
-            _probe_labels[which] = lbl
-            fullM(row, pady="hint_y")
+            self._media_probe_labels[which] = lbl
+            full_fn(row, pady="hint_y")
 
+        # ---- 左列：本地模型 ----
+        secL(t("section.local"))
+        fldL(t("field.base_url"), "LOCAL_BASE_URL")
+        _probe_row(left, "local", fullL)
+        fldL(t("field.model"), "LOCAL_MODEL", combo=True)
+        fldL(t("field.api_key"), "LOCAL_API_KEY", secret=True)
+        fldL(t("field.temperature"), "LOCAL_TEMPERATURE")
+        fldL(t("field.max_tokens"), "LOCAL_MAX_TOKENS")
+
+        # ---- 右上：云模型 ----
+        secR(t("section.cloud"))
+        fldR(t("field.base_url"), "DATA_BASE_URL")
+        _probe_row(right, "cloud", fullR)
+        fldR(t("field.model"), "DATA_MODEL", combo=True)
+        fldR(t("field.api_key"), "DASHSCOPE_API_KEY", secret=True)
+        fldR(t("field.cloud_query_limit"), "HARNESS_CLOUD_QUERY_LIMIT")
+        fullR(tk.Label(right, text=t("cloud.limit_hint"), bg=CARD, fg=MUTED,
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
+              pady="hint_y")
+
+        # ---- 媒体生成（直接生成 / 原生工具）----
+        secM(t("section.media"))
         fldM(t("field.media_base"), "MEDIA_BASE_URL")
-        _probe_row("media")
+        _probe_row(media_card, "media", fullM)
         fldM(t("field.media_model"), "MEDIA_MODEL", combo=True)
         fldM(t("field.media_key"), "MEDIA_API_KEY", secret=True)
         # 视频工作流：URL 可独立填，模型名全部按 ComfyUI 文件名
         secM(t("section.media_video"))
         fldM(t("field.media_video_base"), "MEDIA_VIDEO_BASE_URL")
-        fldM(t("field.media_video_model"), "MEDIA_VIDEO_MODEL")
-        fldM(t("field.media_i2v_model"), "MEDIA_I2V_MODEL")
-        fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP")
-        fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE")
+        _probe_row(media_card, "video", fullM)
+        fldM(t("field.media_video_model"), "MEDIA_VIDEO_MODEL", combo=True)
+        fldM(t("field.media_i2v_model"), "MEDIA_I2V_MODEL", combo=True)
+        fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP", combo=True)
+        fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE", combo=True)
         # 音乐生成（ACE-Step 1.5 REST API）
         secM(t("section.media_audio"))
         fldM(t("field.media_audio_base"), "MEDIA_AUDIO_BASE_URL")
-        _probe_row("audio")
+        _probe_row(media_card, "audio", fullM)
         fldM(t("field.media_audio_model"), "MEDIA_AUDIO_MODEL")
         fldM(t("field.media_audio_duration"), "MEDIA_AUDIO_DURATION")
         fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
@@ -3703,7 +3706,7 @@ class HarnessGUI:
         for _k in ("TTS_CLI", "TTS_BUNDLE_DIR", "TTS_TOKENIZER", "TTS_SPEECH_ARGS",
                    "TTS_AUTO_ORDER", "TTS_PIPER_CLI", "TTS_PIPER_MODEL", "TTS_PIPER_ARGS"):
             self.setting_vars[_k] = tk.StringVar(value=config_store.DEFAULTS[_k])
-        fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL")
+        fldVS(t("field.tts_speech_model"), "TTS_SPEECH_MODEL", combo=True)
         fullVS(tk.Label(speech_frame, text=t("tts.model_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -3720,7 +3723,8 @@ class HarnessGUI:
         secVO, fldVO, fullVO, rVO = make_builder(openai_frame)
         secVO(t("section.tts_openai"))
         fldVO(t("field.tts_base"), "TTS_BASE_URL")
-        fldVO(t("field.tts_model"), "TTS_MODEL")
+        _probe_row(openai_frame, "tts", fullVO)
+        fldVO(t("field.tts_model"), "TTS_MODEL", combo=True)
         fldVO(t("field.tts_voice"), "TTS_VOICE")
         fullVO(tk.Label(openai_frame, text=t("tts.openai_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
@@ -3810,7 +3814,7 @@ class HarnessGUI:
         piper_frame = tk.Frame(prov_holder, bg=CARD)
         secVP, fldVP, fullVP, rVP = make_builder(piper_frame)
         secVP(t("section.tts_piper"))
-        fldVP(t("field.tts_piper_model"), "TTS_PIPER_MODEL")
+        fldVP(t("field.tts_piper_model"), "TTS_PIPER_MODEL", combo=True)
         fullVP(tk.Label(piper_frame, text=t("tts.piper_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -10267,16 +10271,34 @@ class HarnessGUI:
         self.q.put(("backend", info or {}))
 
     def _media_probe_async(self, which: str):
-        """设置 → 媒体「检测」按钮：主线程读取当前输入，后台探测，结果走队列。"""
-        key = "MEDIA_AUDIO_BASE_URL" if which == "audio" else "MEDIA_BASE_URL"
+        """设置页「检测」按钮：主线程读取当前输入，后台探测，结果走队列。
+
+        which: media / video / audio / local / cloud / tts
+        """
+        _keys = {
+            "media": "MEDIA_BASE_URL", "video": "MEDIA_VIDEO_BASE_URL",
+            "audio": "MEDIA_AUDIO_BASE_URL", "local": "LOCAL_BASE_URL",
+            "cloud": "DATA_BASE_URL", "tts": "TTS_BASE_URL",
+        }
+        _key_keys = {"local": "LOCAL_API_KEY", "cloud": "DASHSCOPE_API_KEY",
+                     "tts": "TTS_API_KEY"}
+        key = _keys.get(which, "MEDIA_BASE_URL")
+        form = {}
         try:
-            var = self.setting_vars.get(key)
-            base = str(var.get()).strip() if var is not None else ""
+            for k, v in self.setting_vars.items():
+                if k in _keys.values() or k in _key_keys.values():
+                    form[k] = str(v.get()).strip() if hasattr(v, "get") else ""
+            base = form.get(key, "")
             if not base:
                 try:
-                    base = str(config_store.read_values(self.env_path).get(key) or "").strip()
-                except Exception:
-                    base = ""
+                    saved = config_store.read_values(self.env_path)
+                    base = str(saved.get(key) or "").strip()
+                    if not form.get(_key_keys.get(which, ""), "") and which in _key_keys:
+                        form[_key_keys[which]] = str(saved.get(_key_keys[which]) or "").strip()
+                except Exception as e:
+                    error_log.swallow("harness_gui._media_probe_async.saved", e)
+            if which == "video" and not base:
+                base = form.get("MEDIA_BASE_URL") or ""
             if which == "audio" and not base:
                 base = media_gen.ACESTEP_DEFAULT_BASE
         except Exception as e:
@@ -10288,11 +10310,16 @@ class HarnessGUI:
                 lbl.configure(text=t("media.probe.running"), fg=MUTED)
             except Exception as e:
                 error_log.swallow("harness_gui._media_probe_async.ui", e)
+        api_key = form.get(_key_keys.get(which, ""), "") if which in _key_keys else ""
 
         def _bg():
             try:
                 if which == "audio":
                     res = media_gen.probe_acestep(base)
+                elif which in ("local", "cloud", "tts"):
+                    res = _backends.probe_openai(
+                        base, api_key,
+                        need_models=(which == "local"))
                 else:
                     res = media_gen.probe_media(base)
             except Exception as e:
@@ -10305,20 +10332,52 @@ class HarnessGUI:
         threading.Thread(target=_bg, daemon=True).start()
 
     def _refresh_combo_async(self, key: str):
-        """可编辑下拉的候选异步刷新：ComfyUI 模型名 / macOS say 嗓音。"""
+        """可编辑下拉的候选异步刷新（ComfyUI 模型/嗓音/服务端模型列表/官方视频模型名）。"""
         def _bg():
             try:
+                vals = {}
+                try:
+                    vals = config_store.read_values(self.env_path)
+                except Exception as e:
+                    error_log.swallow("harness_gui._refresh_combo_async.read", e)
                 if key == "MEDIA_MODEL":
-                    try:
-                        vals = config_store.read_values(self.env_path)
-                    except Exception:
-                        vals = {}
                     names = _backends.comfy_model_names(vals)
+                elif key == "MEDIA_VIDEO_MODEL" or key == "MEDIA_I2V_MODEL":
+                    names = list(media_gen._VIDEO_MODEL_FILES.keys())
+                elif key == "MEDIA_VIDEO_CLIP":
+                    names = _backends.comfy_dir_names(vals, ("text_encoders",))
+                elif key == "MEDIA_VIDEO_VAE":
+                    names = _backends.comfy_dir_names(vals, ("vae",))
+                elif key == "LOCAL_MODEL":
+                    res = _backends.probe_openai(
+                        vals.get("LOCAL_BASE_URL") or "",
+                        vals.get("LOCAL_API_KEY") or "", need_models=True)
+                    names = list(res.get("models") or [])
+                elif key == "DATA_MODEL":
+                    res = _backends.probe_openai(
+                        vals.get("DATA_BASE_URL") or "",
+                        vals.get("DASHSCOPE_API_KEY") or "", need_models=False)
+                    names = list(res.get("models") or [])
+                elif key == "TTS_MODEL":
+                    res = _backends.probe_openai(
+                        vals.get("TTS_BASE_URL") or "",
+                        vals.get("TTS_API_KEY") or "", need_models=False)
+                    names = list(res.get("models") or [])
+                elif key == "TTS_SPEECH_MODEL":
+                    eng = str(vals.get("TTS_SPEECH_ENGINE") or "").strip().lower()
+                    names = [str(m.get("name") or "") for m in _backends.speech_models(vals)
+                             if m.get("name") and (not eng or
+                                                   str(m.get("engine") or "").lower() == eng
+                                                   or not m.get("engine"))]
+                elif key == "TTS_PIPER_MODEL":
+                    names = [str(m.get("path") or "") for m in _backends.speech_models(vals)
+                             if m.get("fmt") == "onnx" and m.get("path")]
                 elif key == "TTS_SAY_VOICE":
                     names = [str(v.get("name")) for v in _backends.say_voices()
                              if v.get("name")]
                 else:
                     names = []
+                names = [x for x in names if x]
                 self.q.put(("combo_values", (key, list(names or []))))
             except Exception as e:
                 error_log.swallow("harness_gui._refresh_combo_async", e)
@@ -10835,6 +10894,20 @@ class HarnessGUI:
                             if _res.get("ok"):
                                 if _which == "audio":
                                     _txt = t("media.probe.ok.acestep")
+                                elif _which in ("local", "cloud", "tts"):
+                                    _models = list(_res.get("models") or [])
+                                    _detail = str(_res.get("detail") or "")
+                                    if _models:
+                                        _txt = t("model.probe.ok.models", n=len(_models))
+                                        _tk = {"local": "LOCAL_MODEL", "cloud": "DATA_MODEL",
+                                               "tts": "TTS_MODEL"}.get(_which)
+                                        _w = self.setting_entries.get(_tk or "")
+                                        if _w is not None and hasattr(_w, "configure"):
+                                            _w.configure(values=_models)
+                                    elif _detail == "auth":
+                                        _txt = t("model.probe.ok.auth")
+                                    else:
+                                        _txt = t("model.probe.ok.http")
                                 elif _res.get("kind") == "comfyui":
                                     _ver = str(_res.get("detail") or "")
                                     _txt = t("media.probe.ok.comfyui")

@@ -34,7 +34,8 @@ author: System Origin
 
 ## UI map
 - Sidebar tabs: Chat (对话) / Skills (技能) / Settings (设置) / Security (安全) / Tasks (任务).
-- Settings (设置): Model (模型: local + cloud model) / Context (上下文: auto-compaction,
+- Settings (设置): Model (模型: local + cloud model, each Base URL has a Check button and the model
+  field suggests the server's model list) / Context (上下文: auto-compaction,
   history lookup) / Media (媒体: ComfyUI or OpenAI-compatible media, ACE-Step music,
   timeouts for generation) / Timeouts (超时) / Voice (语音: TTS engine and backend) /
   Backends (后端: LM Studio / Ollama / llama.cpp / vLLM / ComfyUI / ACE-Step console, "get a local backend").
@@ -98,7 +99,8 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
   (`/release_task` → `/query_result` → `/v1/audio`, WAV, always the `acestep` protocol,
   default `http://127.0.0.1:8001`, model `acestep-v15-turbo`); configured in Settings → Media
   (ACE-Step API URL / model / duration / `MEDIA_AUDIO_TIMEOUT`, default 1200 s). Settings →
-  Media has a "Check" (检测) button next to the media and ACE-Step URLs, and the model field
+  Media has a "Check" (检测) button next to the image, video and ACE-Step URLs, and the model
+  fields suggest scanned ComfyUI files and the official video models
   suggests the ComfyUI checkpoints found locally. It needs a running ACE-Step REST service; a
   remote base receives the prompt. Results return to this conversation's inbox and render as
   media chips.

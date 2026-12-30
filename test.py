@@ -12791,6 +12791,71 @@ class MediaVoiceSmartTests(Base):
         self.assertFalse(ok)
         self.assertEqual(calls, ["http://127.0.0.1:8001"])
 
+    def test_probe_openai_models_auth_and_http(self):
+        import io
+        import urllib.error
+        import backends as bk
+
+        class _Resp:
+            status = 200
+            def __init__(self, body=b""):
+                self._b = body
+            def read(self, n=-1):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(bk._PROBE_OPENER, "open", return_value=_Resp(
+                b'{"data":[{"id":"m1"},{"id":"m2"}]}')) as m:
+            r = bk.probe_openai("http://127.0.0.1:1235", "local", need_models=True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["models"], ["m1", "m2"])
+        self.assertEqual(r["detail"], "models")
+        # 规范化到 /v1/models
+        self.assertTrue(m.call_args[0][0].full_url.endswith("/v1/models"))
+        self.assertEqual(m.call_args[0][0].get_header("Authorization"), "Bearer local")
+
+        err = urllib.error.HTTPError("http://x", 401, "Unauthorized", {}, io.BytesIO(b""))
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=err):
+            r = bk.probe_openai("http://127.0.0.1:8880/v1", "", need_models=False)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["detail"], "auth")
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=err):
+            r = bk.probe_openai("http://127.0.0.1:8880/v1", "bad-key", need_models=False)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["detail"], "HTTP 401")
+
+        err404 = urllib.error.HTTPError("http://x", 404, "Not Found", {}, io.BytesIO(b""))
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=err404):
+            self.assertFalse(bk.probe_openai("http://127.0.0.1:1235", "", need_models=True)["ok"])
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=err404):
+            r = bk.probe_openai("http://127.0.0.1:8880/v1", "", need_models=False)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["detail"], "HTTP 404")
+
+        with mock.patch.object(bk._PROBE_OPENER, "open", side_effect=urllib.error.URLError("refused")):
+            r = bk.probe_openai("http://127.0.0.1:1235", "", need_models=True)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["detail"])
+        self.assertFalse(bk.probe_openai("", "", need_models=True)["ok"])
+        self.assertFalse(bk.probe_openai("not-a-url", "", need_models=True)["ok"])
+
+    def test_comfy_dir_names_for_clip_and_vae(self):
+        import backends as bk
+        root = self.ws / "ComfyUI"
+        for sub, name in (("text_encoders", "t5.safetensors"), ("vae", "vae.safetensors"),
+                          ("checkpoints", "ckpt.safetensors")):
+            d = root / "models" / sub
+            d.mkdir(parents=True, exist_ok=True)
+            (d / name).write_bytes(b"x")
+        bk.clear_cache()
+        vals = {"BACKEND_COMFY_ROOT": str(root)}
+        self.assertEqual(bk.comfy_dir_names(vals, ("text_encoders",)), ["t5.safetensors"])
+        self.assertEqual(bk.comfy_dir_names(vals, ("vae",)), ["vae.safetensors"])
+        self.assertEqual(bk.comfy_dir_names(vals, ("loras",)), [])
+
     def test_backend_sorted_places_acestep(self):
         try:
             import harness_gui as hg
@@ -12991,6 +13056,7 @@ class MediaVoiceSmartTests(Base):
                   "media.probe.btn", "media.probe.ok.acestep",
                   "media.probe.ok.comfyui", "media.probe.ok.openai",
                   "media.kind.need_chroma", "media.need_chroma",
+                  "model.probe.ok.models", "model.probe.ok.auth", "model.probe.ok.http",
                   "backend.role.acestep", "guide.desc.acestep", "guide.start.acestep",
                   "field.media_audio_timeout", "section.tts_sapi", "section.tts_espeak",
                   "tts.sapi_hint", "tts.espeak_hint", "tts.say_hint"):
