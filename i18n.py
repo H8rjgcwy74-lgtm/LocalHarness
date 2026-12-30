@@ -676,6 +676,9 @@ TEXT: dict[str, dict[str, str]] = {
     "settings.sub.tts": {"zh": "语音", "en": "Voice"},
     "settings.sub.backend": {"zh": "后端", "en": "Backends"},
     # ---- 后端控制台 ----
+    "retry.backend.title": {"zh": "后端错误，正在重试", "en": "Backend error, retrying"},
+    "retry.backend.attempt": {"zh": "第 {attempt}/{max_attempts} 次尝试", "en": "Attempt {attempt}/{max_attempts}"},
+    "retry.backend.detail_label": {"zh": "[原始报错]", "en": "[Original error]"},
     "backend.title": {"zh": "后端与模型", "en": "Backends & models"},
     "backend.refresh": {"zh": "刷新", "en": "Refresh"},
     "backend.start": {"zh": "启动", "en": "Start"},

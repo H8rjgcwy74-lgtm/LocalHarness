@@ -13053,6 +13053,149 @@ class MediaVoiceSmartTests(Base):
         self.assertEqual(ba.prune_unused_bundle_files(self.ws / "none",
                                                        platform_name="darwin"), [])
 
+    # ---------- 模型流式重试与原始报错上报 ----------
+    def _mk_minicpm(self):
+        import minicpm_compat as mc
+        return mc.ChatOpenAI(model="m", api_key="k", base_url="http://127.0.0.1:1/v1")
+
+    def test_minicpm_stream_retries_and_notifies(self):
+        import minicpm_compat as mc
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        def _chunk(text):
+            return ChatGenerationChunk(message=AIMessageChunk(content=text))
+
+        calls = {"n": 0}
+
+        def fake_stream(self, messages, stop=None, run_manager=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                def gen():
+                    raise RuntimeError("Internal Server Error")
+                    yield  # pragma: no cover
+                return gen()
+            def gen2():
+                yield _chunk("hello")
+            return gen2()
+
+        m = self._mk_minicpm()
+        notes = []
+        m._retry_notify = lambda info: notes.append(info)
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", fake_stream), \
+                mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.0), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            out = list(m._stream([]))
+        text = "".join(getattr(c.message, "content", "") for c in out)
+        self.assertIn("hello", text)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["attempt"], 2)
+        self.assertEqual(notes[0]["max_attempts"], 3)
+        self.assertIn("Internal Server Error", notes[0]["error"])
+
+    def test_minicpm_stream_non_retryable_and_exhausted_and_empty(self):
+        import minicpm_compat as mc
+
+        class AuthenticationError(Exception):
+            pass
+
+        def auth_fail(self, messages, stop=None, run_manager=None, **kwargs):
+            def gen():
+                raise AuthenticationError("bad key")
+                yield  # pragma: no cover
+            return gen()
+
+        m = self._mk_minicpm()
+        notes = []
+        m._retry_notify = lambda info: notes.append(info)
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", auth_fail), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            with self.assertRaises(AuthenticationError):
+                list(m._stream([]))
+        self.assertEqual(notes, [])
+
+        calls = {"n": 0}
+        def always_fail(self, messages, stop=None, run_manager=None, **kwargs):
+            calls["n"] += 1
+            def gen():
+                raise RuntimeError("backend 500")
+                yield  # pragma: no cover
+            return gen()
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", always_fail), \
+                mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.0), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            with self.assertRaises(RuntimeError) as cm:
+                list(m._stream([]))
+        self.assertEqual(calls["n"], 3)
+        self.assertIn("backend 500", str(cm.exception))
+        self.assertEqual(len(notes), 2)
+
+        def empty_stream(self, messages, stop=None, run_manager=None, **kwargs):
+            def gen():
+                if False:
+                    yield None
+            return gen()
+        notes.clear()
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", empty_stream), \
+                mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.0), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            with self.assertRaises(RuntimeError) as cm2:
+                list(m._stream([]))
+        self.assertIn("no chunks", str(cm2.exception))
+        self.assertEqual(len(notes), 2)
+
+    def test_minicpm_stream_error_after_output_is_reraised(self):
+        import minicpm_compat as mc
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        def partial_then_fail(self, messages, stop=None, run_manager=None, **kwargs):
+            def gen():
+                yield ChatGenerationChunk(message=AIMessageChunk(content="partial output text"))
+                raise RuntimeError("died mid-stream")
+            return gen()
+        m = self._mk_minicpm()
+        notes = []
+        m._retry_notify = lambda info: notes.append(info)
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", partial_then_fail), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            it = m._stream([])
+            first = next(it)
+            self.assertIn("partial", first.message.content)
+            rest = []
+            with mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.0):
+                with self.assertRaises(RuntimeError):
+                    while True:
+                        rest.append(next(it).message.content)
+            self.assertEqual(notes, [])
+        self.assertEqual(notes, [])
+
+    def test_agent_on_model_retry_audits_and_notifies(self):
+        agent = object.__new__(hc.Agent)
+        agent.audit = mock.Mock()
+        seen = []
+        tok = hc._CTX_RETRY.set(lambda info: seen.append(info))
+        try:
+            agent._on_model_retry({"attempt": 2, "max_attempts": 3,
+                                   "error": "InternalServerError: boom"})
+        finally:
+            hc._CTX_RETRY.reset(tok)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["attempt"], 2)
+        self.assertTrue(agent.audit.log.called)
+        ev = agent.audit.log.call_args[0][0]
+        self.assertEqual(ev, "model.backend_retry")
+
+    def test_retry_i18n_keys_exist(self):
+        import i18n
+        for k in ("retry.backend.title", "retry.backend.attempt",
+                  "retry.backend.detail_label"):
+            self.assertIn(k, i18n.TEXT, k)
+            self.assertTrue(i18n.TEXT[k].get("zh"), k)
+            self.assertTrue(i18n.TEXT[k].get("en"), k)
+        self.assertIn("正在重试", i18n.TEXT["retry.backend.title"]["zh"])
+
     def test_backend_sorted_places_acestep(self):
         try:
             import harness_gui as hg

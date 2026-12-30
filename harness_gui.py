@@ -8543,6 +8543,8 @@ class HarnessGUI:
 
     def _tool_header_text(self, info: dict) -> str:
         arrow = TOOL_ARROW_OPEN if info["open"] else TOOL_ARROW_CLOSED
+        if info.get("notice_title"):
+            return f"{arrow} {info['notice_title']}\n"
         preview = _tool_call_preview(info.get("args") or {})
         status = info.get("status")
         if status is None:
@@ -8565,8 +8567,11 @@ class HarnessGUI:
         hdr_ranges = self.chat.tag_ranges(info["hdr"])
         if not hdr_ranges:
             return
-        detail = _tool_detail_text(info.get("args") or {},
-                                   info.get("result")) + "\n"
+        if info.get("notice_title"):
+            detail = str(info.get("notice_detail") or "") + "\n"
+        else:
+            detail = _tool_detail_text(info.get("args") or {},
+                                       info.get("result")) + "\n"
         # 双保险：即使某个 Tk 主题/tag 优先级把 lmargin 覆盖，也保留可见缩进。
         detail = "\n".join(("  " + line) if line else line
                            for line in detail.splitlines()) + "\n"
@@ -8581,6 +8586,40 @@ class HarnessGUI:
             self.chat.xview_moveto(0.0)
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._insert_tool_detail", e)
+
+    def _append_notice_block(self, title: str, detail: str) -> str:
+        """插入独立可折叠提示块（默认折叠）：标题一行，详情展开后才显示。"""
+        self._flush_stream_pending()
+        self._ensure_chat_visible()
+        self._stream_tag = None
+        self._notice_seq = getattr(self, "_notice_seq", 0) + 1
+        n = self._notice_seq
+        key = f"notice_{n}"
+        hdr, det = f"noticehdr_{n}", f"noticedetail_{n}"
+        info = {
+            "hdr": hdr, "det": det, "open": False, "live": False,
+            "group_det": "", "name": "notice", "args": {}, "result": None,
+            "status": "", "hdr_inserted": True,
+            "notice_title": str(title or ""), "notice_detail": str(detail or ""),
+        }
+        self._tool_blocks[key] = info
+        self.chat.configure(state="normal")
+        try:
+            if self.chat.get("end-2c", "end-1c") != "\n":
+                self.chat.insert("end", "\n")
+            self.chat.insert("end", self._tool_header_text(info),
+                             (hdr, "bubble_tool", "md_tool", "msg_gap"))
+            self.chat.tag_bind(hdr, "<Button-1>",
+                               lambda e, k=key: self._toggle_tool_block(k))
+            self.chat.tag_bind(hdr, "<Enter>",
+                               lambda e: self.chat.configure(cursor="hand2"))
+            self.chat.tag_bind(hdr, "<Leave>",
+                               lambda e: self.chat.configure(cursor=""))
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._append_notice_block", e)
+        self.chat.configure(state="disabled")
+        self._chat_see_end()
+        return key
 
     def _update_tool_block(self, key: str, result: str):
         info = self._tool_blocks.get(key)
@@ -10031,6 +10070,17 @@ class HarnessGUI:
                 else:
                     self._append_tool_block(str(name or "tool"), {}, content,
                                             call_id=key, live=False)
+            elif kind == "backend_retry":
+                info = data if isinstance(data, dict) else {}
+                lines = []
+                if info.get("attempt") and info.get("max_attempts"):
+                    lines.append(t("retry.backend.attempt",
+                                   attempt=info.get("attempt"),
+                                   max_attempts=info.get("max_attempts")))
+                lines.append(t("retry.backend.detail_label"))
+                lines.append(str(info.get("error") or "")[:2000])
+                self._append_notice_block(t("retry.backend.title"),
+                                          "\n".join(lines))
             elif kind == "you":
                 self._append_chat_msg(t("you"), str(data or ""))
             elif kind == "answer":
@@ -10556,11 +10606,14 @@ class HarnessGUI:
             put("tool_result", (name, content, call_id))
         def on_round(base=None):
             self.q.put(("round", (sid, int(base) if base is not None else 0)))
+        def on_retry(info):
+            put("backend_retry", info or {})
         try:
             ans = self.agent.chat(text, on_progress=progress, images=images,
                                   on_token=on_token, on_tool=on_tool,
                                   on_tool_result=on_tool_result,
-                                  session_id=sid, on_round=on_round)
+                                  session_id=sid, on_round=on_round,
+                                  on_retry=on_retry)
             put("answer", ans)
         except ChatCancelled:
             put("answer", t("chat.stopped"))
@@ -10794,7 +10847,8 @@ class HarnessGUI:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     self._on_log_line(str(payload or ""))
-                elif kind in ("stream", "tool_call", "tool_result", "answer"):
+                elif kind in ("stream", "tool_call", "tool_result", "answer",
+                              "backend_retry"):
                     # 多会话并发：事件带会话 id；当前查看的会话实时上屏，其它会话进缓冲
                     try:
                         sid, data = payload

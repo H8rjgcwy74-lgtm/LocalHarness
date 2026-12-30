@@ -91,6 +91,7 @@ IS_WINDOWS = os.name == "nt"
 
 
 _CTX_RT: ContextVar[Any] = ContextVar("lh_session_runtime", default=None)
+_CTX_RETRY: ContextVar[Any] = ContextVar("lh_model_retry_cb", default=None)
 
 
 class _SessionRuntime:
@@ -5964,6 +5965,23 @@ class Agent:
         return caps
 
     # ---------- 模型配置热更新 ----------
+    def _on_model_retry(self, info: dict) -> None:
+        """本地模型流式请求瞬时失败并自动重试：写审计，并通知当前回合的上层回调。"""
+        info = dict(info or {})
+        try:
+            self.audit.log("model.backend_retry", actor="system",
+                           data={"attempt": info.get("attempt"),
+                                 "max_attempts": info.get("max_attempts"),
+                                 "error": str(info.get("error") or "")[:300]})
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._on_model_retry.audit", e)
+        cb = _CTX_RETRY.get()
+        if cb is not None:
+            try:
+                cb(info)
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._on_model_retry.cb", e)
+
     def _build_graph(self):
         """（重建）本地模型 + agent graph。改 URL/model 后调用，不用重启。"""
         # 换模型/URL：旧 llm 实例的能力缓存作废，下次按新模型重新探测
@@ -5975,6 +5993,10 @@ class Agent:
             temperature=self.cfg.temperature, timeout=self.cfg.timeout,
             max_tokens=self.cfg.max_tokens,
         )
+        try:
+            self.llm._retry_notify = self._on_model_retry
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._build_graph.retry", e)
         prompt = SYSTEM_PROMPT
         prompt += (f"\n[ASK_CLOUD QUERY LIMIT]\nThe current configured limit is "
                    f"{self.bridge.query_limit} characters; queries at or above it are "
@@ -7848,7 +7870,8 @@ class Agent:
     def _invoke_and_append(self, sid: str, before: int,
                            on_token: Callable[[str], None] | None = None,
                            on_tool: Callable[[str, Any, str], None] | None = None,
-                           on_tool_result: Callable[[str, str, str], None] | None = None) -> tuple[str, int]:
+                           on_tool_result: Callable[[str, str, str], None] | None = None,
+                           on_retry: Callable[[dict], None] | None = None) -> tuple[str, int]:
         """跑一轮模型推理，把新增消息写入会话记录，返回（答复文本, 新的 before）。
 
         有回调时走流式；否则保持原来的 invoke（CLI/后台汇总不受影响）。
@@ -7862,48 +7885,52 @@ class Agent:
         else:
             snapshot = list(self.history)
         snap_n = len(snapshot)
-        if on_token is None and on_tool is None and on_tool_result is None:
-            result = self.graph.invoke({"messages": snapshot})
-        else:
-            result = None
-            seen_calls: set[str] = set()
-            seen_results: set[str] = set()
-            for mode, chunk in self.graph.stream(
-                    {"messages": snapshot},
-                    stream_mode=["messages", "updates", "values"]):
-                self._check_cancel()
-                if mode == "messages":
-                    msg, _meta = chunk
-                    if isinstance(msg, AIMessageChunk):
-                        text = _message_text(msg)
-                        if text and on_token:
-                            on_token(text)
-                elif mode == "updates" and isinstance(chunk, dict):
-                    for payload in chunk.values():
-                        if not isinstance(payload, dict):
-                            continue
-                        for msg in payload.get("messages") or []:
-                            if getattr(msg, "type", "") == "tool":
-                                rid = str(getattr(msg, "tool_call_id", None) or
-                                          (getattr(msg, "name", ""), _message_text(msg)[:80]))
-                                if rid not in seen_results:
-                                    seen_results.add(rid)
-                                    if on_tool_result:
-                                        on_tool_result(str(getattr(msg, "name", "") or "tool"),
-                                                       _message_text(msg), rid)
-                            for call in (getattr(msg, "tool_calls", None) or []):
-                                cid = str(call.get("id") or
-                                          (call.get("name"), json.dumps(call.get("args"), sort_keys=True)))
-                                if cid in seen_calls:
-                                    continue
-                                seen_calls.add(cid)
-                                if on_tool:
-                                    on_tool(str(call.get("name") or "?"),
-                                            call.get("args") or {}, cid)
-                elif mode == "values":
-                    result = chunk
-            if not isinstance(result, dict) or "messages" not in result:
-                raise RuntimeError("stream ended without a final state")
+        _retry_tok = _CTX_RETRY.set(on_retry)
+        try:
+            if on_token is None and on_tool is None and on_tool_result is None:
+                result = self.graph.invoke({"messages": snapshot})
+            else:
+                result = None
+                seen_calls: set[str] = set()
+                seen_results: set[str] = set()
+                for mode, chunk in self.graph.stream(
+                        {"messages": snapshot},
+                        stream_mode=["messages", "updates", "values"]):
+                    self._check_cancel()
+                    if mode == "messages":
+                        msg, _meta = chunk
+                        if isinstance(msg, AIMessageChunk):
+                            text = _message_text(msg)
+                            if text and on_token:
+                                on_token(text)
+                    elif mode == "updates" and isinstance(chunk, dict):
+                        for payload in chunk.values():
+                            if not isinstance(payload, dict):
+                                continue
+                            for msg in payload.get("messages") or []:
+                                if getattr(msg, "type", "") == "tool":
+                                    rid = str(getattr(msg, "tool_call_id", None) or
+                                              (getattr(msg, "name", ""), _message_text(msg)[:80]))
+                                    if rid not in seen_results:
+                                        seen_results.add(rid)
+                                        if on_tool_result:
+                                            on_tool_result(str(getattr(msg, "name", "") or "tool"),
+                                                           _message_text(msg), rid)
+                                for call in (getattr(msg, "tool_calls", None) or []):
+                                    cid = str(call.get("id") or
+                                              (call.get("name"), json.dumps(call.get("args"), sort_keys=True)))
+                                    if cid in seen_calls:
+                                        continue
+                                    seen_calls.add(cid)
+                                    if on_tool:
+                                        on_tool(str(call.get("name") or "?"),
+                                                call.get("args") or {}, cid)
+                    elif mode == "values":
+                        result = chunk
+                if not isinstance(result, dict) or "messages" not in result:
+                    raise RuntimeError("stream ended without a final state")
+        finally:
+            _CTX_RETRY.reset(_retry_tok)
         res_msgs = list(result["messages"])
         for m in res_msgs:
             stamp_message(m)
@@ -7942,7 +7969,8 @@ class Agent:
                     on_token: Callable[[str], None] | None = None,
                     on_tool: Callable[[str, Any, str], None] | None = None,
                     on_tool_result: Callable[[str, str, str], None] | None = None,
-                    on_round: Callable[[], None] | None = None) -> str:
+                    on_round: Callable[[], None] | None = None,
+                    on_retry: Callable[[dict], None] | None = None) -> str:
         """同一回合内等**本会话**的后台任务：结果/用户插话一到就继续推理，任务全完才收尾。
 
         等待预算默认 3600s（HARNESS_TASK_WAIT 可配）。预算内不空转模型：
@@ -7973,7 +8001,7 @@ class Agent:
             try:
                 answer, before = self._invoke_and_append(
                     sid, before, on_token=on_token, on_tool=on_tool,
-                    on_tool_result=on_tool_result)
+                    on_tool_result=on_tool_result, on_retry=on_retry)
             except Exception:
                 self._persist_injected_tail(sid, before)
                 raise
@@ -8014,7 +8042,7 @@ class Agent:
                 try:
                     answer, before = self._invoke_and_append(
                         sid, before, on_token=on_token, on_tool=on_tool,
-                        on_tool_result=on_tool_result)
+                        on_tool_result=on_tool_result, on_retry=on_retry)
                 except Exception:
                     self._persist_injected_tail(sid, before)
                     raise
@@ -8210,7 +8238,8 @@ class Agent:
              on_tool: Callable[[str, Any, str], None] | None = None,
              on_tool_result: Callable[[str, str, str], None] | None = None,
              session_id: str | None = None,
-             on_round: Callable[[], None] | None = None) -> str:
+             on_round: Callable[[], None] | None = None,
+             on_retry: Callable[[dict], None] | None = None) -> str:
         """对话入口（按会话）：若本地模型正为媒体任务休眠，先提前结束休眠（按需重新加载，
         不打断 ComfyUI）；整个回合计入 _turn_active，期间媒体任务不会触发休眠。
         多会话并发：只绑定 session_id 对应会话的 runtime，不碰活动会话/其它会话。"""
@@ -8220,7 +8249,8 @@ class Agent:
                 return self._chat_impl(user_text, on_progress=on_progress, images=images,
                                        on_token=on_token, on_tool=on_tool,
                                        on_tool_result=on_tool_result,
-                                       session_id=session_id, on_round=on_round)
+                                       session_id=session_id, on_round=on_round,
+                                       on_retry=on_retry)
             finally:
                 with self._sleep_lock:
                     self._turn_active = max(0, self._turn_active - 1)
@@ -8242,7 +8272,8 @@ class Agent:
                 return self._chat_impl(user_text, on_progress=on_progress, images=images,
                                        on_token=on_token, on_tool=on_tool,
                                        on_tool_result=on_tool_result,
-                                       session_id=sid, on_round=on_round)
+                                       session_id=sid, on_round=on_round,
+                                       on_retry=on_retry)
             finally:
                 with self._sleep_lock:
                     self._turn_active = max(0, self._turn_active - 1)
@@ -8255,7 +8286,8 @@ class Agent:
                    on_tool: Callable[[str, Any, str], None] | None = None,
                    on_tool_result: Callable[[str, str, str], None] | None = None,
                    session_id: str | None = None,
-                   on_round: Callable[[], None] | None = None) -> str:
+                   on_round: Callable[[], None] | None = None,
+                   on_retry: Callable[[dict], None] | None = None) -> str:
         def emit(s: str):
             for fn in (self._on_log, on_progress):
                 if fn:
@@ -8301,7 +8333,7 @@ class Agent:
             answer = self._run_rounds(sid, before, media_before, emit,
                                       on_token=on_token, on_tool=on_tool,
                                       on_tool_result=on_tool_result,
-                                      on_round=on_round)
+                                      on_round=on_round, on_retry=on_retry)
             self.audit.log("message.assistant", session_id=sid, actor="agent",
                            data=digest(answer))
             if is_first:
