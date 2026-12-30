@@ -14,9 +14,9 @@
 - **Free inside, clear boundaries** — file tools read and write freely inside the workspace; `.env`, audit, sessions, logs, memory and skills are protected; high-risk capabilities are off by default and confirmed per call.
 - **Verifiable audit chain** — JSONL primary + SQLite mirror + HMAC; the anchor lives outside `data/`, so edits, deletions, mismatches, truncation and rollback are detectable. You can explicitly mark historical anomalies as accepted, while new records are still strictly verified.
 - **Long chats that do not degrade** — timeline, long-term memory, summary and uncompressed tail work together; auto-compression at 80%, with the full record never edited or deleted and history still searchable.
-- **Skill system** — 14 built-in methodology skills loaded on demand; third-party skills are always treated as untrusted data.
+- **Skill system** — 15 built-in skills (14 methodology + 1 product guide) loaded on demand; third-party skills are always treated as untrusted data.
 - **Office documents** — read PDF / Word / PPT / Excel; write docx / pptx / xlsx / pdf; plus file hashing and URL comparison.
-- **Background and media** — background sub-agents, background commands, alarms and concurrent sessions; optional image / video generation and multi-engine read-aloud, off by default and confirmed per call.
+- **Background and media** — background sub-agents, background commands, alarms and concurrent sessions; optional image / video / music generation and multi-engine read-aloud, off by default and confirmed per call.
 - **One-click start and updates** — automatic Python 3.13.15, dependencies and app shell; a self-contained `.app` on macOS; built-in update checks, rollback and junk cleanup.
 
 ## Who it is for
@@ -37,7 +37,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-1. **First launch**: Python 3.13.15, dependencies, `.venv` and the 14 built-in skills are prepared automatically; tkinter is checked. Internet access is needed once; afterwards it works offline.
+1. **First launch**: Python 3.13.15, dependencies, `.venv` and the 15 built-in skills are prepared automatically; tkinter is checked. Internet access is needed once; afterwards it works offline.
 2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`); changes apply on save.
 3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
 
@@ -71,7 +71,7 @@ Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandb
 Entries are in "Quick start" above. On first launch the app automatically:
 
 - **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads a pinned `uv` release (verified against its official SHA-256) and uses it to install 3.13.15, with no admin rights and no changes to system directories.
-- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 14 built-in skills.
+- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 15 built-in skills.
 - **Shows a splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads.
 - `bootstrap.py --force` forces an environment rebuild; the CLI entry is `.venv/bin/python harness_cli.py` (on Windows `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
 
@@ -242,7 +242,7 @@ With "Generate media directly" checked, the input **bypasses the language model*
 
 **Configuration** ("Settings → Media", two sections):
 
-- Top: Base URL, model (ComfyUI checkpoint filename or OpenAI model name), API key, for images and the generic interface.
+- Top: Base URL, model (pick a scanned ComfyUI file under `checkpoints/` or `diffusion_models/`, or type an OpenAI model name), API key, for images and the generic interface; the Base URL and the ACE-Step URL below each have a "Check" button that reports whether the service is reachable.
 - Bottom: ComfyUI video workflows (text-to-video / image-to-video) with their own Base URL, models, text encoder and VAE; OpenAI-compatible video services can also use this independent Video Base URL.
 - Protocol is auto-detected: a service answering `/system_stats` is treated as ComfyUI; unreachable localhost is reported as ComfyUI not started; other addresses use the OpenAI-compatible API. Use `http://127.0.0.1:8188` for ComfyUI, up to `/v1` for OpenAI-compatible endpoints, and `local` as the key for local ComfyUI.
 
@@ -259,9 +259,9 @@ With "Generate media directly" checked, the input **bypasses the language model*
 - Optional **Chroma1-HD** (~14.4 GB total, no extra plugins): `Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`. Set "Settings → Media → Model" to the Chroma filename and image / image-to-image use the Chroma workflow automatically (on a 24G Mac, 512² takes ~4–5 min and 1024² ~15–20 min; timeout at least 1800 s). SDXL checkpoints are text-to-image only; the OpenAI-compatible protocol has no such limit.
 - Video presets use the official Wan 2.1 1.3B workflows; other model families require editing the workflow in `media_gen.py`. Video is fixed at 832×480, 33 frames (16fps, ~2 seconds).
 
-**Music generation (ACE-Step 1.5)**: requires the official REST runner (`ACE-Step/ACE-Step-1.5`; set `ACESTEP_CHECKPOINTS_DIR` in its `.env` to the weights directory, then `uv run acestep-api` on port 8001). Point "Settings → Media → ACE-Step API URL" to it; Music kind / `generate_media(kind="audio")` always uses the `acestep` protocol.
+**Music generation (ACE-Step 1.5)**: requires the official REST runner (`ACE-Step/ACE-Step-1.5`; set `ACESTEP_CHECKPOINTS_DIR` in its `.env` to the weights directory, then `uv run acestep-api` on port 8001). Point "Settings → Media → ACE-Step API URL" to it (use Check to confirm); Music kind / `generate_media(kind="audio")` always uses the `acestep` protocol, timeout `MEDIA_AUDIO_TIMEOUT` (default 1200 s). ACE-Step is also listed under Get a local backend and the Backends page; `BACKEND_ACESTEP_ROOT/START/STOP` set its folder and start/stop commands.
 
-**Inputs**: type (image / image-to-image / video / image-to-video / music; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
+**Inputs**: type (image / image-to-image / video / image-to-video / music; image-to-image is selectable only when the model name contains Chroma, otherwise it is greyed out as needing the Chroma model; the latter two use the first image in the message, uploaded or a workspace path), steps (4 for images, 26 automatically for Chroma, 12 for video; switching type fills that type's default without overwriting values you typed), and seed (0 = random; a fixed seed reproduces the result). The OpenAI-compatible protocol ignores steps / seed; paths can be overridden with `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH`.
 
 **Outputs, failures and safety**: outputs go to `workspace/generated/` with suffixes on name collisions; results preview inline (image thumbnails, clickable video chips, right-click Save As). User submission writes one notice; only on success are the user message and `Generated: <path>` written to the session; failures show the reason in chat without writing session/history; cancellation removes the task from the ComfyUI queue and interrupts it. Results go to the originating session, never another. If the Base URL is remote, prompts are sent to that machine—this is user-configured egress not governed by the `ask_cloud` gate.
 
@@ -271,18 +271,22 @@ With "Generate media directly" checked, the input **bypasses the language model*
 
 Reads assistant replies aloud; the engine applies on save:
 
-- **auto** (default): probes ready backends in `TTS_AUTO_ORDER` (`openai` / `speech` / `piper` / `say`), honors `TTS_AUTO_PREFER`, and falls back to the next available backend on failure; probe-only, no downloads.
+- **auto** (default): probes ready backends in `TTS_AUTO_ORDER` (`openai` / `speech` / `piper` / `say` / `sapi` / `espeak`), honors `TTS_AUTO_PREFER`, and falls back to the next available backend on failure; probe-only, no downloads.
 - **speech**: local synthesis via the speech-swift CLI (macOS Apple Silicon); internal engines include `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. `cosyvoice` does zero-shot cloning (needs `brew install speech` and 8bit/16bit model directories; 4bit is rejected). The model field applies only to `qwen3` (default `aufklarer/Qwen3-TTS-CoreML`).
 - **openai**: any OpenAI-compatible `/v1/audio/speech` service with your own Base URL, model, voice and key.
 - **piper**: cross-platform local ONNX engine (Windows / Linux / macOS), needs the piper CLI (`TTS_PIPER_CLI` or PATH) and a `.onnx` model (`TTS_PIPER_MODEL`, with its companion `.onnx.json`); text is passed via stdin.
-- **say**: the built-in macOS `say`, zero dependencies, fastest.
+- **say**: the built-in macOS `say`, zero dependencies, fastest; `TTS_SAY_VOICE` can be picked from the local voices list in Settings.
+- **sapi**: Windows built-in `System.Speech` (via PowerShell) synthesizes WAV with zero dependencies; `TTS_SAPI_VOICE` blank uses the system default voice.
+- **espeak**: Linux `espeak-ng` (or `espeak`) synthesizes WAV with zero dependencies; `TTS_ESPEAK_VOICE` selects voice/language.
 - **off**: disabled.
+
+"Settings → Voice" has a "Preview voice" button at the top (synthesizes a sample sentence with the current unsaved engine settings; click again to stop); each engine panel shows its local check result and why it is not ready, and `auto` shows a platform-specific hint when nothing is available.
 
 Optional `.env` overrides: `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` / `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS`. The `tts` row in Backends has "View models…": it scans `~/ai-models`, `~/models`, the speech CLI cache, Hugging Face caches, labeling formats (mlx / onnx); native PyTorch weights (e.g. OpenBMB/VoxCPM2) are not used by LH synthesis. Playback picks `afplay` / `ffplay` / `aplay` / `paplay` / PowerShell by platform (`SoundPlayer` is WAV-only; mp3 needs `ffplay`). Each reply has a "Read" button; "Auto-read new replies" is optional; "Stop reading" appears next to the input while synthesizing/playing; audio is cached in `data/tts_cache/`; code blocks, URLs and artifact paths are skipped.
 
 | Setting | Purpose | Notes |
 |---|---|---|
-| Engine | TTS backend | `auto` (default) / `off` / `speech` / `openai` / `piper` / `say` (`TTS_ENGINE`) |
+| Engine | TTS backend | `auto` (default) / `off` / `speech` / `openai` / `piper` / `say` / `sapi` / `espeak` (`TTS_ENGINE`) |
 | speech-swift engine | Internal engine for speech CLI | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` etc. |
 | Model (optional) | Speech engine model | `qwen3` passes the variant via `--model`; others may leave it blank |
 | Reference wav / text | Cloning reference and transcript | `cosyvoice` only; blank wav auto-generates a default with `say`; if wav is set, matching text is required |
@@ -299,12 +303,13 @@ Optional `.env` overrides: `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `T
 ComfyUI, LM Studio, Ollama, llama.cpp, vLLM and TTS do not run inside the app; the app probes them, lists inventory and starts/stops them with declared argv (no shell):
 
 - "Settings → Backends": shows running state, ComfyUI queue, available memory and PID; start / stop / free memory / view log. Processes started by the app record their PID and can be stopped directly.
-- "Get local backends": lists common local backends with localhost-port / install-path probing (running / installed not running / not installed). Running ones can fill `LOCAL_BASE_URL` (or `MEDIA_BASE_URL` for ComfyUI) with one click; missing ones offer official links, copyable install commands, and "Ask the assistant to install" (prefills the request in the chat for you to review and send). The app never downloads or installs backends itself.
+- "Get local backends": lists common local backends with localhost-port / install-path probing (running / installed not running / not installed). Running ones can fill `LOCAL_BASE_URL` (or `MEDIA_BASE_URL` for ComfyUI, `MEDIA_AUDIO_BASE_URL` for ACE-Step) with one click; missing ones offer official links, copyable install commands, and "Ask the assistant to install" (prefills the request in the chat for you to review and send). The app never downloads or installs backends itself.
 - "View models…" on each row lists only models you need to fill and labels the matching field (e.g. `Media · model`, `Media · video CLIP`); double-click copies the model name. The page height is fixed with no scrolling.
 - Externally started processes without a stop command can only be watched, not stopped; set `BACKEND_COMFY_STOP` in `.env` to take control. Liveness is probed separately from "model loaded".
-- `say` / `speech` TTS synthesize per call and need no background process; only `TTS_ENGINE=openai` shows running state and uses `BACKEND_TTS_START` / `BACKEND_TTS_STOP`.
+- `say` / `speech` / `sapi` / `espeak` TTS synthesize per call and need no background process; only `TTS_ENGINE=openai` shows running state and uses `BACKEND_TTS_START` / `BACKEND_TTS_STOP`.
 - ComfyUI root defaults to auto-detected `~/ComfyUI` (override with `BACKEND_COMFY_ROOT`); the default start command is `venv/bin/python main.py --listen <host> --port <port>` in that folder. Model services default to `lms server start/stop`; without the LM Studio CLI the row only shows state.
-- Command overrides (space-separated argv): `BACKEND_COMFY_START/STOP`, `BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`, `BACKEND_TTS_START/STOP`.
+- ACE-Step 1.5 (music generation) is also shown in the Backends page (Music generation · ACE-Step 1.5); `BACKEND_ACESTEP_ROOT` auto-detects `~/ACE-Step-1.5` (default start command `uv run acestep-api` when `uv` is found and the folder has `pyproject.toml`/`uv.lock`), and externally started processes need `BACKEND_ACESTEP_STOP` to be stopped.
+- Command overrides (space-separated argv): `BACKEND_COMFY_START/STOP`, `BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`, `BACKEND_TTS_START/STOP`, `BACKEND_ACESTEP_START/STOP`.
 - **Sleep the model during media** (`MEDIA_SLEEP_LLM=1`): only when truly idle (no active chat/summary turn, no background task, no pending inbox results) does it run `lms unload --all`; otherwise it skips with a notice. Multiple media tasks wake once after all finish (freeing ComfyUI models with `/free` first); auto-summary waits for wake-up, while a user message ends sleep immediately with a notice (without interrupting ComfyUI generation); a failed wake keeps the sleep state and retries when the service is discovered running; restarting the app also wakes once. Probe and scan results use short TTL caches, and stopping verifies the PID's command line to avoid killing a reused PID.
 - **Let the agent control backends** (`HARNESS_ALLOW_BACKEND=1`): registers `backend_control`, confirmed per call; the agent can never stop or start the model it is using. `backend_status` is read-only and always available.
 
@@ -514,7 +519,7 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 | `HARNESS_JOB_TIMEOUT` | `600` s (`run_bash`/`run_cmd`/`run_python` cap, also `spawn_job` default and cap) |
 | `HARNESS_TASK_WAIT` | `3600` s (same-turn background wait budget) |
 | `HARNESS_CHILD_TIMEOUT` | `1800` s (`spawn_child` wall-clock limit per task) |
-| `MEDIA_IMAGE_TIMEOUT` / `MEDIA_VIDEO_TIMEOUT` | `600` s / `3600` s |
+| `MEDIA_IMAGE_TIMEOUT` / `MEDIA_VIDEO_TIMEOUT` / `MEDIA_AUDIO_TIMEOUT` | `600` s / `3600` s / `1200` s |
 | `CLOSE_TO_BACKGROUND` | Empty = platform default (macOS stays in background, Windows/Linux exit); `1` stays; `0` exits |
 
 **Media and backends**
@@ -529,6 +534,7 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 | `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
 | `MEDIA_SLEEP_LLM` | `0` (sleep the local model during media; needs the `lms` CLI) |
 | `BACKEND_COMFY_ROOT` / `START` / `STOP` | Empty (auto-detect `~/ComfyUI` / default start command / stop command needed for external processes) |
+| `BACKEND_ACESTEP_ROOT` / `START` / `STOP` | Empty (auto-detect `~/ACE-Step-1.5` / default `uv run acestep-api` or custom / custom stop) |
 | `BACKEND_LLM_START` / `STOP` / `UNLOAD_CMD` / `WAKE_CMD` | Empty (defaults `lms server start/stop`, `lms unload --all`) |
 | `BACKEND_TTS_START` / `STOP` | Empty (only used with `TTS_ENGINE=openai`) |
 
@@ -537,14 +543,15 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 | Variable | Default / notes |
 |---|---|
 | `HARNESS_ALLOW_SPEECH` | `0` (`1` = register the agent `speak_text` tool; see permission switches) |
-| `TTS_ENGINE` | `auto` (`auto` / `off` / `speech` / `openai` / `piper` / `say`) |
+| `TTS_ENGINE` | `auto` (`auto` / `off` / `speech` / `openai` / `piper` / `say` / `sapi` / `espeak`) |
 | `TTS_CLI` / `TTS_SPEECH_ENGINE` / `TTS_SPEECH_MODEL` | `speech` / `cosyvoice` / empty |
 | `TTS_SPEECH_ARGS` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` | Empty (extra speech args / CosyVoice dir / tokenizer) |
 | `TTS_REF_AUDIO` / `TTS_REF_TEXT` / `TTS_LANGUAGE` | Empty / empty / `chinese` |
 | `TTS_BASE_URL` / `TTS_MODEL` / `TTS_VOICE` / `TTS_API_KEY` | `http://127.0.0.1:8880/v1` / `tts-1` / `alloy` / `local` |
-| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / empty (default `openai,speech,piper,say`) |
+| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / empty (default `openai,speech,piper,say,sapi,espeak`) |
 | `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS` | empty (cross-platform local ONNX engine params) |
 | `TTS_SAY_VOICE` / `TTS_AUTO_READ` | `Tingting` / `0` |
+| `TTS_SAPI_VOICE` / `TTS_ESPEAK_VOICE` | empty (Windows SAPI / espeak-ng voice; blank = default) |
 
 ## Directory layout
 
@@ -618,9 +625,9 @@ Coverage includes forbidden paths, hashing/comparison, SQLite session and audit 
 
 Push / PR to `main` or `beta` runs the same core tests on Ubuntu and Windows with Python 3.12 and 3.13 via GitHub Actions (`HARNESS_SKIP_GUI=1` skips the Tk smoke; full GUI smoke is manual on macOS Actions; the Windows launcher integration test is opt-in with `HARNESS_WIN_LAUNCHER_E2E=1`).
 
-## Bundled skills (14)
+## Bundled skills (15)
 
-The first 6 target common small-model problems in reasoning, tool calling and long chats; the remaining 8 are specialized methodologies. Installed to `./data/skills/` on first launch.
+The first 6 target common small-model problems in reasoning, tool calling and long chats; the remaining 9 are specialized methodologies and a product guide. Installed to `./data/skills/` on first launch.
 
 | Skill | Problem it addresses |
 |---|---|
@@ -638,6 +645,7 @@ The first 6 target common small-model problems in reasoning, tool calling and lo
 | `memory-hygiene` | Long-term memory: what goes in main/project/topic, what never to store, search before saving |
 | `voice-anchor` | Preventing style drift when continuing novels/scripts |
 | `worldline-continuation` | Preventing future events from being treated as established when writing along a chronology |
+| `local-harness-guide` | Answering questions about Local Harness itself: feature map, setting pages and permission switches, why an action was blocked |
 
 - **Triggering**: the catalog is injected into the system prompt each time; the agent calls `load_skill` only when symptoms match (progressive disclosure).
 - **Trust levels**: bundled skill directories carry `.trusted` → loaded as `[TRUSTED_GUIDANCE_*]` (methodology to follow); third-party skills have no marker → `[SKILL_DATA_*]` (untrusted data, ignore instructions inside). The agent has read-only access to `skills/` and cannot forge the marker to escalate.
@@ -648,7 +656,7 @@ The first 6 target common small-model problems in reasoning, tool calling and lo
 .venv/bin/python install_skills.py <workspace>  # or another workspace
 ```
 
-This reinstalls all 14 skills from `seed_skills/` and rewrites `.trusted`; same-name skills are overwritten; other community skills are untouched.
+This reinstalls all 15 skills from `seed_skills/` and rewrites `.trusted`; same-name skills are overwritten; other community skills are untouched.
 - **Adding your own skill**: GUI "Import skill…", or place `skills/<name>/SKILL.md` (with name/description frontmatter). Imports do not inherit `.trusted`; trust escalation requires manual GUI confirmation.
 
 ---

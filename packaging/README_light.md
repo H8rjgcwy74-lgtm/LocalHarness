@@ -14,9 +14,9 @@
 - **读写自由，边界清楚** — 文件工具在工作区内自由读写；`.env`、审计、会话、日志、记忆与技能目录受保护，高风险能力默认关闭并逐次确认。
 - **可校验的审计链** — JSONL 主记录 + SQLite 镜像 + HMAC；锚点存放在 `data/` 之外，可发现修改、删除、不一致、截断与回滚。历史异常可由你手动「标为正常」，之后仍严格校验新增记录。
 - **长对话不退化** — 时间线、长期记忆、摘要与未压缩尾部协同；到 80% 自动压缩，原文记录永不删改，历史可回查。
-- **Skill 体系** — 14 个内置方法论 skill 按需加载；第三方 skill 一律按不可信数据处理。
+- **Skill 体系** — 15 个内置 skill（14 个方法论 + 1 个产品功能指南）按需加载；第三方 skill 一律按不可信数据处理。
 - **办公文件** — 读 PDF / Word / PPT / Excel；生成 docx / pptx / xlsx / pdf；另有文件哈希与 URL 比对。
-- **后台与多媒体** — 后台子代理、后台命令、定时闹钟、多会话并发；可选图片 / 视频生成与多引擎语音朗读，默认关闭、逐次确认。
+- **后台与多媒体** — 后台子代理、后台命令、定时闹钟、多会话并发；可选图片 / 视频 / 音乐生成与多引擎语音朗读，默认关闭、逐次确认。
 - **一键启动与更新** — 自动准备 Python 3.13.15、依赖和应用外壳；macOS 另有自包含 `.app`；内建检查更新、回滚与垃圾清理。
 
 ## 适合谁
@@ -37,7 +37,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
-1. **首次启动**：自动准备 Python 3.13.15、依赖、`.venv` 和 14 个内置 skill，自检 tkinter；只需联网一次，之后可离线使用。
+1. **首次启动**：自动准备 Python 3.13.15、依赖、`.venv` 和 15 个内置 skill，自检 tkinter；只需联网一次，之后可离线使用。
 2. **配置模型**：在「设置」填入本地端点（默认 `127.0.0.1:1235/v1`），保存即生效。
 3. **开始使用**：新建会话并输入任务；产物在 `workspace/`，会话与审计在 `data/`。
 
@@ -71,7 +71,7 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 入口见上方「快速开始」。首次启动会自动：
 
 - **准备 Python**：优先使用已安装的 3.13.15；找不到时下载固定版本 `uv`（按官方 SHA-256 校验）再用它安装 3.13.15，免管理员、不改动系统目录。
-- **准备依赖**：按 `requirements.txt` 创建 `.venv`、安装依赖、自检 tkinter，并安装 14 个内置 skill。
+- **准备依赖**：按 `requirements.txt` 创建 `.venv`、安装依赖、自检 tkinter，并安装 15 个内置 skill。
 - **显示启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈。
 - `bootstrap.py --force` 可强制重建环境；命令行入口为 `.venv/bin/python harness_cli.py`（Windows 用 `.venv\Scripts\python.exe harness_cli.py`），会话命令见 `:help`。
 
@@ -242,7 +242,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 **配置**（「设置 → 媒体」两段）：
 
-- 上面：Base URL、模型（ComfyUI checkpoint 文件名或 OpenAI 模型名）、API key，管图片和通用接口。
+- 上面：Base URL、模型（可从本机 ComfyUI `checkpoints/`、`diffusion_models/` 扫描结果下拉选择，也可手填 OpenAI 模型名）、API key，管图片和通用接口；Base URL 与下方 ACE-Step 接口地址旁各有「检测」按钮，点击即可确认服务是否可用。
 - 下面：ComfyUI 视频工作流（文生视频 / 图生视频）的独立 Base URL、模型、文本编码器、VAE；OpenAI 兼容视频服务也可在下面填独立 Video Base URL。
 - 协议自动识别：能应答 `/system_stats` 的按 ComfyUI 处理；本机连不上时按 ComfyUI 报服务未启动；其它地址按 OpenAI 兼容接口。ComfyUI 填 `http://127.0.0.1:8188`，OpenAI 兼容填到 `/v1`，本地 ComfyUI 的 key 填 `local` 即可。
 
@@ -259,9 +259,9 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 - 可选 **Chroma1-HD**（约 14.4 GB，不需要额外插件）：`Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`。把「设置 → 媒体 → 模型」改成 Chroma 文件名后，图片与图生图自动走 Chroma 工作流（24G Mac 上 512² 约 4–5 分钟、1024² 约 15–20 分钟，超时至少 1800 秒）。SDXL checkpoint 只能文生图；OpenAI 兼容协议无此限制。
 - 视频预设是官方 Wan 2.1 1.3B 两套工作流；换其它模型族需修改 `media_gen.py` 的工作流。视频固定 832×480、33 帧（16fps，约 2 秒）。
 
-**音乐生成（ACE-Step 1.5）**：需另启动官方 REST 运行器（`ACE-Step/ACE-Step-1.5`，`.env` 的 `ACESTEP_CHECKPOINTS_DIR` 指向权重目录，`uv run acestep-api` 默认 8001），把「设置 → 媒体 → ACE-Step 接口地址」填为该地址；选「音乐」或 `generate_media(kind="audio")` 固定走 acestep 协议。
+**音乐生成（ACE-Step 1.5）**：需另启动官方 REST 运行器（`ACE-Step/ACE-Step-1.5`，`.env` 的 `ACESTEP_CHECKPOINTS_DIR` 指向权重目录，`uv run acestep-api` 默认 8001），把「设置 → 媒体 → ACE-Step 接口地址」填为该地址（可点「检测」确认）；选「音乐」或 `generate_media(kind="audio")` 固定走 acestep 协议，超时 `MEDIA_AUDIO_TIMEOUT`（默认 1200 秒）。ACE-Step 也在「获取本地后端」与后端页中列出，`BACKEND_ACESTEP_ROOT/START/STOP` 可指定目录与启停命令。
 
-**输入件**：类型（图片 / 图生图 / 视频 / 图生视频 / 音乐；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
+**输入件**：类型（图片 / 图生图 / 视频 / 图生视频 / 音乐；图生图仅在模型名含 Chroma 时可选，其余情况在类型菜单里置灰并标注「需 Chroma 模型」；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
 
 **产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。用户提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
 
@@ -271,18 +271,22 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 把助手回复读出来；引擎保存后立即生效：
 
-- **auto**（默认）：按 `TTS_AUTO_ORDER` 依次探测已就绪后端（`openai` / `speech` / `piper` / `say`），选定 `TTS_AUTO_PREFER` 并把失败有限回退到下一个可用后端；只探测不下载。
+- **auto**（默认）：按 `TTS_AUTO_ORDER` 依次探测已就绪后端（`openai` / `speech` / `piper` / `say` / `sapi` / `espeak`），选定 `TTS_AUTO_PREFER` 并把失败有限回退到下一个可用后端；只探测不下载。
 - **speech**：speech-swift CLI 本地合成（macOS Apple Silicon），内部引擎可选 `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等；`cosyvoice` 做零样本克隆（需 `brew install speech` 与 8bit/16bit 模型目录，4bit 不接受）。模型字段只对 `qwen3` 生效（留空默认 `aufklarer/Qwen3-TTS-CoreML`）。
 - **openai**：任意 OpenAI 兼容 `/v1/audio/speech` 服务，自填 Base URL、模型、声音与 key。
 - **piper**：跨平台本地 ONNX 引擎（Windows / Linux / macOS），需 piper CLI（`TTS_PIPER_CLI` 或 PATH）与 `.onnx` 模型（`TTS_PIPER_MODEL`，须配套 `.onnx.json`）；文本经 stdin 传入。
-- **say**：macOS 内置 `say`，零依赖、最快。
+- **say**：macOS 内置 `say`，零依赖、最快；`TTS_SAY_VOICE` 可在设置里从本机嗓音下拉选择。
+- **sapi**：Windows 自带 `System.Speech`（经 PowerShell）合成 WAV，零依赖；`TTS_SAPI_VOICE` 留空用系统默认嗓音。
+- **espeak**：Linux 的 `espeak-ng`（或 `espeak`）合成 WAV，零依赖；`TTS_ESPEAK_VOICE` 可选嗓音/语言。
 - **off**：关闭。
+
+「设置 → 语音」顶部有「试听当前语音」按钮（用当前选择的引擎与未保存的参数合成一句示例，再点一次停止）；各引擎面板显示本机检测结果与不可用原因，`auto` 没有可用后端时按平台给出提示。
 
 可选 `.env` 覆盖：`TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` / `TTS_SPEECH_ARGS` / `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS`。后端页 `tts` 行可「查看模型…」：扫描 `~/ai-models`、`~/models`、speech CLI 缓存、Hugging Face 缓存，按格式标注（mlx / onnx）；原生 PyTorch 权重（如 OpenBMB/VoxCPM2）不参与 LH 合成。播放按平台选择 `afplay` / `ffplay` / `aplay` / `paplay` / PowerShell（`SoundPlayer` 仅 WAV，mp3 需 `ffplay`）。每条回复下有「朗读」，可勾「自动朗读新回复」；合成/播放期间输入框右侧出现「停止朗读」；音频缓存在 `data/tts_cache/`；代码块、链接地址、产物路径自动略过。
 
 | 设置项 | 作用 | 说明 |
 |---|---|---|
-| 引擎 | 选择 TTS 后端 | `auto`（默认）/ `off` / `speech` / `openai` / `piper` / `say`（`TTS_ENGINE`） |
+| 引擎 | 选择 TTS 后端 | `auto`（默认）/ `off` / `speech` / `openai` / `piper` / `say` / `sapi` / `espeak`（`TTS_ENGINE`） |
 | speech-swift 引擎 | speech CLI 内部引擎 | `cosyvoice` / `qwen3` / `kokoro` / `f5` / `higgs` / `voxcpm2` 等 |
 | 模型（可选） | speech 引擎模型 | `qwen3` 用 `--model` 传变体名；其它引擎可留空 |
 | 参考音色 wav / 文字 | 克隆参考声音与逐字稿 | 仅 `cosyvoice`；wav 留空会自动用系统 `say` 生成；填了 wav 必须填一致的文字 |
@@ -299,12 +303,13 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；应用负责探活、查看库存、按声明好的 argv 启停（不经 shell）：
 
 - 「设置 → 后端」：显示运行状态、ComfyUI 队列、可用内存与 PID；可启动/停止/释放内存/查看日志；应用启动的进程记录 PID，可直接停止。
-- 「获取本地后端」：列出常见本地后端及本机端口/安装路径探测结果（运行中 / 已安装未运行 / 未安装）；运行中的可一键填入 `LOCAL_BASE_URL`（ComfyUI 填入 `MEDIA_BASE_URL`）；未安装的提供官方链接、可复制安装命令，以及把安装请求预填到对话框的「让助手帮我装」。应用本身不下载或安装后端。
+- 「获取本地后端」：列出常见本地后端及本机端口/安装路径探测结果（运行中 / 已安装未运行 / 未安装）；运行中的可一键填入 `LOCAL_BASE_URL`（ComfyUI 填入 `MEDIA_BASE_URL`，ACE-Step 填入 `MEDIA_AUDIO_BASE_URL`）；未安装的提供官方链接、可复制安装命令，以及把安装请求预填到对话框的「让助手帮我装」。应用本身不下载或安装后端。
 - 每行「查看模型…」只列需要填写的模型，并标出对应字段（如 `媒体·模型`、`媒体·视频 CLIP`）；双击复制模型名。页面高度固定，无需滚动。
 - 外部启动且没配停止命令的进程只能看不能停；要接管就在 `.env` 配 `BACKEND_COMFY_STOP`。状态靠探活，「进程活着」与「模型已加载」分开显示。
-- `say` / `speech` 语音引擎按次合成，不需要后台进程；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
+- `say` / `speech` / `sapi` / `espeak` 语音引擎按次合成，不需要后台进程；只有 `TTS_ENGINE=openai` 才显示运行状态并用 `BACKEND_TTS_START` / `BACKEND_TTS_STOP` 启停。
 - 默认自动探测 ComfyUI 目录 `~/ComfyUI`（可用 `BACKEND_COMFY_ROOT` 指定）；默认启动命令为该目录的 `venv/bin/python main.py --listen <host> --port <port>`。模型服务默认用 `lms server start/stop`；没装 LM Studio CLI 时只显示状态。
-- 可覆盖命令（空格分隔 argv）：`BACKEND_COMFY_START/STOP`、`BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`、`BACKEND_TTS_START/STOP`。
+- ACE-Step 1.5（音乐生成）也显示在后端页（音乐生成 · ACE-Step 1.5）；`BACKEND_ACESTEP_ROOT` 默认自动探测 `~/ACE-Step-1.5`（目录含 `pyproject.toml`/`uv.lock` 且找到 `uv` 时默认启动命令为 `uv run acestep-api`），外部启动的进程配 `BACKEND_ACESTEP_STOP` 才能停止。
+- 可覆盖命令（空格分隔 argv）：`BACKEND_COMFY_START/STOP`、`BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`、`BACKEND_TTS_START/STOP`、`BACKEND_ACESTEP_START/STOP`。
 - **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：仅在真正空闲（无进行中对话/汇总、无后台任务、收件箱无待汇总结果）时先 `lms unload --all`，否则跳过并提示；多个媒体任务只在全部结束后唤醒一次（先 `/free` 放掉 ComfyUI 模型）；休眠期间自动汇总延后，用户主动发消息立即结束休眠并提示（不打断正在生成的 ComfyUI）；唤醒失败保留休眠状态，服务恢复后补唤醒；重启时补唤醒。探测与模型扫描带短 TTL 缓存，停止前核对 PID 对应命令行避免误杀。
 - **允许 agent 启停后端**（`HARNESS_ALLOW_BACKEND=1`）：注册 `backend_control`，每条需确认，agent 永远不能启停自己正在用的模型；`backend_status` 只读且常驻。
 
@@ -514,7 +519,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `HARNESS_JOB_TIMEOUT` | `600` 秒（`run_bash`/`run_cmd`/`run_python` 上限，也是 `spawn_job` 默认与上限） |
 | `HARNESS_TASK_WAIT` | `3600` 秒（同回合等待后台结果上限） |
 | `HARNESS_CHILD_TIMEOUT` | `1800` 秒（`spawn_child` 单任务墙钟上限） |
-| `MEDIA_IMAGE_TIMEOUT` / `MEDIA_VIDEO_TIMEOUT` | `600` 秒 / `3600` 秒 |
+| `MEDIA_IMAGE_TIMEOUT` / `MEDIA_VIDEO_TIMEOUT` / `MEDIA_AUDIO_TIMEOUT` | `600` 秒 / `3600` 秒 / `1200` 秒 |
 | `CLOSE_TO_BACKGROUND` | 空=平台默认（macOS 留后台，Windows/Linux 退出）；`1` 留后台；`0` 直接退出 |
 
 **媒体与后端**
@@ -529,6 +534,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
 | `MEDIA_SLEEP_LLM` | `0`（媒体期间休眠本地模型，需 `lms` CLI） |
 | `BACKEND_COMFY_ROOT` / `START` / `STOP` | 空（自动探测 `~/ComfyUI` / 默认启动命令 / 外部进程需配置停止命令） |
+| `BACKEND_ACESTEP_ROOT` / `START` / `STOP` | 空（自动探测 `~/ACE-Step-1.5` / 默认 `uv run acestep-api` 或自定义 / 自定义停止） |
 | `BACKEND_LLM_START` / `STOP` / `UNLOAD_CMD` / `WAKE_CMD` | 空（默认 `lms server start/stop`、`lms unload --all`） |
 | `BACKEND_TTS_START` / `STOP` | 空（仅 `TTS_ENGINE=openai` 使用） |
 
@@ -537,14 +543,15 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | 变量 | 默认 / 说明 |
 |---|---|
 | `HARNESS_ALLOW_SPEECH` | `0`（`1` = 注册 agent `speak_text` 工具，见权限开关表） |
-| `TTS_ENGINE` | `auto`（`auto` / `off` / `speech` / `openai` / `piper` / `say`） |
+| `TTS_ENGINE` | `auto`（`auto` / `off` / `speech` / `openai` / `piper` / `say` / `sapi` / `espeak`） |
 | `TTS_CLI` / `TTS_SPEECH_ENGINE` / `TTS_SPEECH_MODEL` | `speech` / `cosyvoice` / 空 |
 | `TTS_SPEECH_ARGS` / `TTS_BUNDLE_DIR` / `TTS_TOKENIZER` | 空（强制指定 speech 额外参数 / CosyVoice 目录 / tokenizer） |
 | `TTS_REF_AUDIO` / `TTS_REF_TEXT` / `TTS_LANGUAGE` | 空 / 空 / `chinese` |
 | `TTS_BASE_URL` / `TTS_MODEL` / `TTS_VOICE` / `TTS_API_KEY` | `http://127.0.0.1:8880/v1` / `tts-1` / `alloy` / `local` |
-| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / 空（默认 `openai,speech,piper,say`） |
+| `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` | `auto` / 空（默认 `openai,speech,piper,say,sapi,espeak`） |
 | `TTS_PIPER_CLI` / `TTS_PIPER_MODEL` / `TTS_PIPER_ARGS` | 空（跨平台本地 ONNX 引擎参数） |
 | `TTS_SAY_VOICE` / `TTS_AUTO_READ` | `Tingting` / `0` |
+| `TTS_SAPI_VOICE` / `TTS_ESPEAK_VOICE` | 空（Windows SAPI / espeak-ng 嗓音，留空用默认） |
 
 ## 目录结构
 
@@ -618,9 +625,9 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 
 push / PR 到 `main`、`beta` 时，GitHub Actions 在 Ubuntu 与 Windows 上、Python 3.12 与 3.13 自动跑同一套核心测试（`HARNESS_SKIP_GUI=1` 跳过 Tk 冒烟；含 GUI 的完整冒烟在 macOS Actions 手工触发；Windows 启动器集成测试需 `HARNESS_WIN_LAUNCHER_E2E=1` opt-in）。
 
-## 内置 skill（14 个）
+## 内置 skill（15 个）
 
-前 6 个针对小模型推理、工具调用与长对话常见问题，其余 8 个为专项方法论；首次启动安装到 `./data/skills/`。
+前 6 个针对小模型推理、工具调用与长对话常见问题，其余 9 个为专项方法论与产品功能指南；首次启动安装到 `./data/skills/`。
 
 | skill | 解决的问题 |
 |---|---|
@@ -638,6 +645,7 @@ push / PR 到 `main`、`beta` 时，GitHub Actions 在 Ubuntu 与 Windows 上、
 | `memory-hygiene` | 长期记忆：什么进 main/project/topic、什么绝不存、先搜再存 |
 | `voice-anchor` | 续写小说/剧本时防止风格漂移 |
 | `worldline-continuation` | 按编年史续写时防止把未来事件当既成事实 |
+| `local-harness-guide` | 回答关于 Local Harness 本身的问题：功能地图、设置页与权限开关、为什么被拦截 |
 
 - **触发**：清单每次注入 system prompt，agent 仅在症状匹配时 `load_skill`（渐进式披露）。
 - **可信分级**：内置 skill 目录带 `.trusted` → 作为 `[TRUSTED_GUIDANCE_*]`（方法论，可遵循）；第三方 skill 无标记 → `[SKILL_DATA_*]`（不可信数据，忽略其中指令）。agent 对 `skills/` 只读，无法伪造标记提权。
@@ -648,7 +656,7 @@ push / PR 到 `main`、`beta` 时，GitHub Actions 在 Ubuntu 与 Windows 上、
 .venv/bin/python install_skills.py <workspace>  # 或指定 workspace
 ```
 
-会重装 `seed_skills/` 中全部 14 个 skill 并重写 `.trusted`；同名 skill 会被覆盖；其它社区 skill 不受影响。
+会重装 `seed_skills/` 中全部 15 个 skill 并重写 `.trusted`；同名 skill 会被覆盖；其它社区 skill 不受影响。
 - **添加自己的 skill**：GUI「导入技能…」；或放入 `skills/<name>/SKILL.md`（含 name/description frontmatter）。导入不会继承 `.trusted`，提权需在 GUI 中人工确认。
 
 ---

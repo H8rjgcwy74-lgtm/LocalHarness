@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 
 COMFY_ROOTS = ("~/ComfyUI", "~/comfy", "~/ComfyUI-master", "~/Documents/ComfyUI")
+ACESTEP_ROOTS = ("~/ACE-Step-1.5", "~/ACE-Step1.5", "~/ace-step",
+                 "~/Documents/ACE-Step-1.5", "~/Documents/ACE-Step1.5")
 STATE_NAME = "backend_sleep.json"
 
 # 探测/扫描很贵（目录遍历、lms 子进程），短 TTL 缓存避免每次刷新都重跑
@@ -309,6 +311,21 @@ def _comfy_root(vals: dict) -> str:
     return ""
 
 
+def _acestep_root(vals: dict) -> str:
+    root = (vals.get("BACKEND_ACESTEP_ROOT") or "").strip()
+    if root:
+        return os.path.expanduser(root)
+    for cand in ACESTEP_ROOTS:
+        p = Path(os.path.expanduser(cand))
+        try:
+            if ((p / "pyproject.toml").is_file() or (p / "acestep").is_dir()
+                    or (p / "acestep-api").exists()):
+                return str(p)
+        except Exception:
+            continue
+    return ""
+
+
 def build(vals: dict) -> list[Backend]:
     """按当前配置构造后端清单；不探测、不启动。"""
     out: list[Backend] = []
@@ -338,6 +355,27 @@ def build(vals: dict) -> list[Backend]:
         models_dirs=[m for m in models if _exists(m)],
         model=vals.get("MEDIA_MODEL") or ""))
 
+    # ACE-Step 1.5（音乐生成，REST API；默认 127.0.0.1:8001）
+    ace_url = (str(vals.get("MEDIA_AUDIO_BASE_URL") or "").strip()
+               or "http://127.0.0.1:8001")
+    ace_root = _acestep_root(vals)
+    ace_start = _split(vals.get("BACKEND_ACESTEP_START") or "")
+    if not ace_start and ace_root:
+        uv = shutil.which("uv")
+        try:
+            has_proj = ((Path(ace_root) / "pyproject.toml").is_file()
+                        or (Path(ace_root) / "uv.lock").is_file())
+        except Exception:
+            has_proj = False
+        if uv and has_proj:
+            ace_start = [uv, "run", "acestep-api"]
+    out.append(Backend(
+        name="acestep", kind="http", base=ace_url, start=ace_start,
+        stop=_split(vals.get("BACKEND_ACESTEP_STOP") or ""),
+        workdir=ace_root,
+        log=os.path.join(ace_root, "acestep-api.log") if ace_root else "",
+        model=str(vals.get("MEDIA_AUDIO_MODEL") or "")))
+
     # 本地模型服务（LM Studio 等）
     llm_url = vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1"
     lms = _lms_bin()
@@ -365,6 +403,12 @@ def build(vals: dict) -> list[Backend]:
     if tts_engine == "say":
         tts_mode = "ondemand"
         tts_model = vals.get("TTS_SAY_VOICE") or "Tingting"
+    elif tts_engine == "sapi":
+        tts_mode = "ondemand"
+        tts_model = vals.get("TTS_SAPI_VOICE") or "SAPI"
+    elif tts_engine == "espeak":
+        tts_mode = "ondemand"
+        tts_model = vals.get("TTS_ESPEAK_VOICE") or "espeak"
     elif tts_engine == "speech":
         tts_mode = "ondemand"
         tts_model = (vals.get("TTS_SPEECH_MODEL")
@@ -627,6 +671,21 @@ def status(b: Backend, ws: Path) -> dict:
     # 端口没开 = 明确「未运行」，不是错误；只有端口开着但探活失败才算异常
     if not info["port_open"]:
         return info
+    if b.name == "acestep":
+        try:
+            import media_gen
+            res = media_gen.probe_acestep(b.base, timeout=1.5)
+            if res.get("ok"):
+                info["running"] = True
+                info["version"] = "ACE-Step 1.5"
+            else:
+                info["running"] = False
+                info["error"] = str(res.get("detail") or "no response")[:160]
+        except Exception as e:
+            info["running"] = False
+            info["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        info["models"] = []
+        return info
     try:
         if b.kind == "comfyui":
             info.update(_comfy_stats(b))
@@ -712,6 +771,24 @@ def models(b: Backend) -> list[str]:
 
     key = f"models|{b.name}|{b.kind}|{sig}"
     return list(_cached(key, _scan, ttl=5.0))
+
+
+def comfy_model_names(vals: dict, limit: int = 60) -> list[str]:
+    """ComfyUI 可作图片模型的文件名（checkpoints / diffusion_models 下的文件）。"""
+    try:
+        b = get("comfyui", vals)
+        if b is None:
+            return []
+        names: list[str] = []
+        for p in models(b):
+            pp = Path(p)
+            if pp.is_file() and pp.parent.name in ("checkpoints", "diffusion_models"):
+                if pp.name not in names:
+                    names.append(pp.name)
+        return names[:limit] if limit else names
+    except Exception as e:
+        error_log.swallow("backends.comfy_model_names", e)
+        return []
 
 
 def _lms_models() -> list[str]:

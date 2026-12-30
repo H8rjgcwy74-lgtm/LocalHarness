@@ -41,6 +41,8 @@ import backend_guide
 import session_portability
 import skill_manager
 import tts
+import media_gen
+import ui_prefs
 import file_bridge
 import md_render
 
@@ -3049,14 +3051,27 @@ class HarnessGUI:
         self._tts_proc = None
         self._tts_gen = 0
         self.media_row = tk.Frame(inp, bg=CARD)
-        self.media_kind = tk.StringVar(value="image")
         _mk_labels = [l for l, _ in self._media_kinds]
         _mk_codes = [c for _, c in self._media_kinds]
+        _mk_label_of = dict(zip(_mk_codes, _mk_labels))
+        try:
+            _last_kind = str(ui_prefs.load(self.ws).get("media_kind") or "")
+        except Exception as e:
+            error_log.swallow("harness_gui._build_chat_tab.media_kind", e)
+            _last_kind = ""
+        if _last_kind not in _mk_codes:
+            _last_kind = "image"
+        self.media_kind = tk.StringVar(value=_last_kind)
 
-        def _pick_mk(i):
+        def _pick_mk(i, remember=True):
             self.media_kind.set(_mk_codes[i])
             mk_btn.set_text(_mk_labels[i] + "  ▾")
             self._on_media_kind_change()
+            if remember:
+                try:
+                    ui_prefs.save(self.ws, {"media_kind": _mk_codes[i]})
+                except Exception as e:
+                    error_log.swallow("harness_gui._pick_mk.prefs", e)
 
         mk_menu = tk.Menu(self.media_row, tearoff=0, bg=ENTRY_BG, fg=TEXT,
                           activebackground=CYAN_DARK, activeforeground="#FFFFFF",
@@ -3066,12 +3081,31 @@ class HarnessGUI:
 
         def _popup_mk():
             try:
+                try:
+                    _vals = config_store.read_values(self.env_path)
+                except Exception:
+                    _vals = {}
+                _model = str(_vals.get("MEDIA_MODEL") or "")
+                _cur = str(self.media_kind.get() or "image")
+                if not media_gen.media_kind_available(_cur, _model):
+                    # 当前类型已不可用（如模型从 Chroma 换成普通 checkpoint）→ 回到图片
+                    _cur = "image"
+                    self.media_kind.set("image")
+                    mk_btn.set_text(_mk_labels[0] + "  ▾")
+                    self._on_media_kind_change()
+                for _j, _code in enumerate(_mk_codes):
+                    if media_gen.media_kind_available(_code, _model):
+                        mk_menu.entryconfigure(_j, state="normal", label=_mk_labels[_j])
+                    else:
+                        mk_menu.entryconfigure(
+                            _j, state="disabled",
+                            label=_mk_labels[_j] + " · " + t("media.kind.need_chroma"))
                 mk_menu.tk_popup(mk_btn.winfo_rootx(),
                                  mk_btn.winfo_rooty() + mk_btn.winfo_height())
             finally:
                 mk_menu.grab_release()
 
-        mk_btn = self._btn(self.media_row, _mk_labels[0] + "  ▾", _popup_mk,
+        mk_btn = self._btn(self.media_row, _mk_label_of[_last_kind] + "  ▾", _popup_mk,
                            parent_bg=CARD, radius=8, padx=8, pady=3,
                            font=(UI_FONT, 9))
         mk_btn.pack(side="left", padx=(12, 6), pady=(0, 4))
@@ -3087,6 +3121,10 @@ class HarnessGUI:
         self.media_seed.pack(side="left", padx=(2, 8), pady=(0, 4))
         tk.Label(self.media_row, text=t("media.mode_hint"), bg=CARD, fg=CYAN_DARK,
                  font=(UI_FONT, 9)).pack(side="left")
+        try:
+            self._on_media_kind_change()   # 记住的上次类型 → 对应默认步数
+        except Exception as e:
+            error_log.swallow("harness_gui._build_chat_tab.media_steps", e)
         self._entry_focus_out()
 
     def _link_block_at_cursor(self, keysym):
@@ -3304,6 +3342,11 @@ class HarnessGUI:
                                    else "Settings.Sub.TButton"))
             if key == "backend":
                 self._refresh_backends(silent=True)
+            elif key == "media":
+                try:
+                    self._refresh_combo_async("MEDIA_MODEL")
+                except Exception as e:
+                    error_log.swallow("harness_gui.show_sub.media", e)
         for i, (key, label) in enumerate((("model", t("settings.sub.model")),
                                           ("context", t("settings.sub.context")),
                                           ("media", t("settings.sub.media")),
@@ -3373,14 +3416,21 @@ class HarnessGUI:
                           padx=_px(M["pad_x"], 1), pady=_px(M["line_y"], 1))
                 _reg(line, "line_y", "pad_x")
                 r[0] += 2
-            def field(label, key, secret=False):
+            def field(label, key, secret=False, combo=False):
                 lab = ttk.Label(parent, text=label, style="Settings.Field.TLabel")
                 lab.grid(row=r[0], column=0, sticky="w",
                          padx=_px(M["pad_x"], 1), pady=_px(M["field_y"], 1))
                 _reg(lab, "field_y", "pad_x")
                 var = tk.StringVar()
-                ent = ttk.Entry(parent, textvariable=var, width=40,
-                                style="Settings.TEntry", show="*" if secret else "")
+                if combo:
+                    # 可编辑下拉：候选异步刷新，用户仍可直接输入任意值
+                    ent = ttk.Combobox(parent, textvariable=var, width=38,
+                                       style="Settings.TEntry", state="normal")
+                    ent.bind("<FocusIn>",
+                             lambda e, k=key: self._refresh_combo_async(k), add="+")
+                else:
+                    ent = ttk.Entry(parent, textvariable=var, width=40,
+                                    style="Settings.TEntry", show="*" if secret else "")
                 ent.grid(row=r[0], column=1, sticky="ew",
                          padx=(_px(M["field_y"], 1), _px(M["pad_x"], 1)),
                          pady=_px(M["field_y"], 1))
@@ -3483,8 +3533,25 @@ class HarnessGUI:
 
         # ---- 媒体生成（直接生成 / 原生工具）----
         secM(t("section.media"))
+        _probe_labels = {}
+        self._media_probe_labels = _probe_labels
+
+        def _probe_row(which: str):
+            row = tk.Frame(media_card, bg=CARD)
+            btn = self._btn(row, t("media.probe.btn"),
+                            lambda w=which: self._media_probe_async(w),
+                            parent_bg=CARD, radius=8, padx=10, pady=4,
+                            font=(UI_FONT, 9))
+            btn.pack(side="left")
+            lbl = tk.Label(row, text=t("media.probe.hint"), bg=CARD, fg=MUTED,
+                           font=(UI_FONT, 9), justify="left", anchor="w")
+            lbl.pack(side="left", padx=(8, 0))
+            _probe_labels[which] = lbl
+            fullM(row, pady="hint_y")
+
         fldM(t("field.media_base"), "MEDIA_BASE_URL")
-        fldM(t("field.media_model"), "MEDIA_MODEL")
+        _probe_row("media")
+        fldM(t("field.media_model"), "MEDIA_MODEL", combo=True)
         fldM(t("field.media_key"), "MEDIA_API_KEY", secret=True)
         # 视频工作流：URL 可独立填，模型名全部按 ComfyUI 文件名
         secM(t("section.media_video"))
@@ -3496,6 +3563,7 @@ class HarnessGUI:
         # 音乐生成（ACE-Step 1.5 REST API）
         secM(t("section.media_audio"))
         fldM(t("field.media_audio_base"), "MEDIA_AUDIO_BASE_URL")
+        _probe_row("audio")
         fldM(t("field.media_audio_model"), "MEDIA_AUDIO_MODEL")
         fldM(t("field.media_audio_duration"), "MEDIA_AUDIO_DURATION")
         fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
@@ -3511,6 +3579,7 @@ class HarnessGUI:
         fldT(t("field.child_timeout"), "HARNESS_CHILD_TIMEOUT")
         fldT(t("field.media_image_timeout"), "MEDIA_IMAGE_TIMEOUT")
         fldT(t("field.media_video_timeout"), "MEDIA_VIDEO_TIMEOUT")
+        fldT(t("field.media_audio_timeout"), "MEDIA_AUDIO_TIMEOUT")
         fullT(tk.Label(task_card, text=t("task.limits_hint"), bg=CARD, fg=MUTED,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
@@ -3526,7 +3595,7 @@ class HarnessGUI:
         secV(t("section.tts"))
         tts_engine = tk.StringVar(value=config_store.DEFAULTS["TTS_ENGINE"])
         self.setting_vars["TTS_ENGINE"] = tts_engine
-        _codes = ("auto", "off", "speech", "openai", "piper", "say")
+        _codes = tuple(tts.engine_choices())
         _labels = [t(f"tts.engine.{c}") for c in _codes]
         _labels_disp = [x + "  ▾" for x in _labels]
         _r = rV[0]
@@ -3569,6 +3638,19 @@ class HarnessGUI:
         fullV(ttk.Checkbutton(tts_card, text=t("tts.auto_read"), variable=tts_auto,
                               onvalue="1", offvalue="0",
                               style="Settings.TCheckbutton"))
+        preview_row = tk.Frame(tts_card, bg=CARD)
+        self._tts_preview_btn = self._btn(preview_row, t("tts.preview"),
+                                          self._tts_preview_toggle,
+                                          parent_bg=CARD, radius=8, padx=10, pady=4,
+                                          font=(UI_FONT, 10))
+        self._tts_preview_btn.pack(side="left")
+        self._tts_preview_label = tk.Label(preview_row, text=t("tts.preview_hint"),
+                                           bg=CARD, fg=MUTED, font=(UI_FONT, 9),
+                                           justify="left", anchor="w")
+        self._tts_preview_label.pack(side="left", padx=(8, 0))
+        fullV(preview_row, pady="hint_y")
+        self._tts_engine_labels = {}
+        self._tts_previewing = False
 
         # 只显示当前引擎的参数；off 时只保留通用项
         prov_holder = tk.Frame(tts_card, bg=CARD)
@@ -3628,6 +3710,11 @@ class HarnessGUI:
         fldVS(t("field.tts_ref"), "TTS_REF_AUDIO")
         fldVS(t("field.tts_ref_text"), "TTS_REF_TEXT")
         fldVS(t("field.tts_language"), "TTS_LANGUAGE")
+        _sp_probe = tk.Label(speech_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                             font=(UI_FONT, 9), justify="left", anchor="w",
+                             wraplength=880)
+        self._tts_engine_labels["speech"] = _sp_probe
+        fullVS(_sp_probe, pady="hint_y")
 
         openai_frame = tk.Frame(prov_holder, bg=CARD)
         secVO, fldVO, fullVO, rVO = make_builder(openai_frame)
@@ -3639,18 +3726,32 @@ class HarnessGUI:
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
         fldVO(t("field.tts_key"), "TTS_API_KEY", secret=True)
+        _oai_probe = tk.Label(openai_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                              font=(UI_FONT, 9), justify="left", anchor="w",
+                              wraplength=880)
+        self._tts_engine_labels["openai"] = _oai_probe
+        fullVO(_oai_probe, pady="hint_y")
 
         say_frame = tk.Frame(prov_holder, bg=CARD)
         secVY, fldVY, fullVY, rVY = make_builder(say_frame)
         secVY(t("section.tts_say"))
-        fldVY(t("field.tts_say_voice"), "TTS_SAY_VOICE")
+        fldVY(t("field.tts_say_voice"), "TTS_SAY_VOICE", combo=True)
+        fullVY(tk.Label(say_frame, text=t("tts.say_hint"), bg=CARD, fg=MUTED,
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
+               pady="hint_y")
+        _say_probe = tk.Label(say_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                              font=(UI_FONT, 9), justify="left", anchor="w",
+                              wraplength=880)
+        self._tts_engine_labels["say"] = _say_probe
+        fullVY(_say_probe, pady="hint_y")
 
         auto_frame = tk.Frame(prov_holder, bg=CARD)
         secVA, fldVA, fullVA, rVA = make_builder(auto_frame)
         secVA(t("section.tts_auto"))
         self.setting_vars["TTS_AUTO_PREFER"] = tk.StringVar(
             value=config_store.DEFAULTS["TTS_AUTO_PREFER"])
-        _prefer_codes = ("auto", "speech", "openai", "piper", "say")
+        _prefer_codes = ("auto",) + tuple(c for c in tts.engine_choices()
+                                         if c not in ("auto", "off"))
         _prefer_labels = [t(f"tts.engine.{c}") for c in _prefer_codes]
         _pref_var = self.setting_vars["TTS_AUTO_PREFER"]
 
@@ -3693,20 +3794,11 @@ class HarnessGUI:
                                          font=(UI_FONT, 9), justify="left",
                                          wraplength=880, anchor="w")
         def _refresh_tts_probe(*, refresh: bool = False):
-            """刷新 auto 探测状态：默认用内存缓存，refresh=True 才重新探测。"""
+            """刷新探测状态：合并表单当前值后交给后台线程，结果走主线程队列。"""
             try:
-                import tts as _tts
-                _vals = config_store.read_values(self.env_path)
-                _primary, _avail = _tts.resolve_backend(_vals, refresh=refresh)
-                _txt = t("tts.auto_probe_ready", primary=_primary or "-",
-                         avail=", ".join(_avail) or "-")
+                self._refresh_tts_probe_async()
             except Exception as e:
                 error_log.swallow("harness_gui._tts_probe", e)
-                _txt = t("tts.auto_probe_hint")
-            try:
-                self._tts_probe_label.configure(text=_txt)
-            except Exception as e:
-                error_log.swallow("harness_gui._tts_probe_ui", e)
 
         self._refresh_tts_probe = _refresh_tts_probe
         self._tts_pref_btn = pref_btn
@@ -3722,18 +3814,50 @@ class HarnessGUI:
         fullVP(tk.Label(piper_frame, text=t("tts.piper_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
+        _piper_probe = tk.Label(piper_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                                font=(UI_FONT, 9), justify="left", anchor="w",
+                                wraplength=880)
+        self._tts_engine_labels["piper"] = _piper_probe
+        fullVP(_piper_probe, pady="hint_y")
+
+        sapi_frame = tk.Frame(prov_holder, bg=CARD)
+        secVW, fldVW, fullVW, rVW = make_builder(sapi_frame)
+        secVW(t("section.tts_sapi"))
+        fldVW(t("field.tts_sapi_voice"), "TTS_SAPI_VOICE")
+        fullVW(tk.Label(sapi_frame, text=t("tts.sapi_hint"), bg=CARD, fg=MUTED,
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
+               pady="hint_y")
+        _sapi_probe = tk.Label(sapi_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                               font=(UI_FONT, 9), justify="left", anchor="w",
+                               wraplength=880)
+        self._tts_engine_labels["sapi"] = _sapi_probe
+        fullVW(_sapi_probe, pady="hint_y")
+
+        espeak_frame = tk.Frame(prov_holder, bg=CARD)
+        secVE, fldVE, fullVE, rVE = make_builder(espeak_frame)
+        secVE(t("section.tts_espeak"))
+        fldVE(t("field.tts_espeak_voice"), "TTS_ESPEAK_VOICE")
+        fullVE(tk.Label(espeak_frame, text=t("tts.espeak_hint"), bg=CARD, fg=MUTED,
+                        font=(UI_FONT, 9), wraplength=880, justify="left"),
+               pady="hint_y")
+        _espeak_probe = tk.Label(espeak_frame, text=t("tts.probe.idle"), bg=CARD, fg=MUTED,
+                                 font=(UI_FONT, 9), justify="left", anchor="w",
+                                 wraplength=880)
+        self._tts_engine_labels["espeak"] = _espeak_probe
+        fullVE(_espeak_probe, pady="hint_y")
 
         def _tts_sync(*_):
-            for f in (auto_frame, speech_frame, openai_frame, piper_frame, say_frame):
+            for f in (auto_frame, speech_frame, openai_frame, piper_frame, say_frame,
+                      sapi_frame, espeak_frame):
                 f.pack_forget()
             chosen = {"auto": auto_frame, "speech": speech_frame,
                       "openai": openai_frame, "piper": piper_frame,
-                      "say": say_frame}.get(str(tts_engine.get() or "off"))
+                      "say": say_frame, "sapi": sapi_frame,
+                      "espeak": espeak_frame}.get(str(tts_engine.get() or "off"))
             if chosen is not None:
                 chosen.pack(fill="x")
-                if chosen is auto_frame:
-                    # 探测含网络/文件扫描：放后台线程，结果走主线程队列更新控件
-                    self._refresh_tts_probe_async()
+                # 探测含网络/文件扫描：放后台线程，结果走主线程队列更新控件
+                self._refresh_tts_probe_async()
                 prov_holder.update_idletasks()
                 # 显式给高度，避免 pack_forget 后残留上一块的旧高度
                 prov_holder.configure(height=max(1, chosen.winfo_reqheight()))
@@ -3752,11 +3876,10 @@ class HarnessGUI:
             if raw == "cosyvoice":     # 旧配置：cosyvoice -> speech
                 tts_engine.set("speech")
                 return
-            try:
-                i = _codes.index(raw)
-            except ValueError:
-                i = 0
-            eng_btn.set_text(_labels_disp[i])
+            if raw in _codes:
+                eng_btn.set_text(_labels_disp[_codes.index(raw)])
+            else:
+                eng_btn.set_text(t(f"tts.engine.{raw}") + "  ▾")
             _tts_sync()
 
         tts_engine.trace_add("write", _on_code)
@@ -4764,13 +4887,13 @@ class HarnessGUI:
 
     @staticmethod
     def _backend_display_name(name: str) -> str:
-        return {"llm": "LLM", "comfyui": "ComfyUI", "tts": "TTS"}.get(
-            str(name or ""), str(name or ""))
+        return {"llm": "LLM", "comfyui": "ComfyUI", "acestep": "ACE-Step",
+                "tts": "TTS"}.get(str(name or ""), str(name or ""))
 
     @staticmethod
     def _backend_sorted(items: list) -> list:
-        """后端卡片显示顺序：LLM → ComfyUI → TTS（其余按原顺序排在后面）。"""
-        order = {"llm": 0, "comfyui": 1, "tts": 2}
+        """后端卡片显示顺序：LLM → ComfyUI → ACE-Step → TTS（其余按原顺序排在后面）。"""
+        order = {"llm": 0, "comfyui": 1, "acestep": 2, "tts": 3}
         return sorted(list(items or []),
                       key=lambda x: order.get(str((x or {}).get("name") or ""), 99))
 
@@ -4798,7 +4921,7 @@ class HarnessGUI:
         head = tk.Frame(card, bg=CARD)
         head.pack(fill="x")
 
-        if name in ("comfyui", "tts", "llm"):
+        if name in ("comfyui", "tts", "llm", "acestep"):
             controllable = (name != "tts") or str(info.get("mode")) == "process"
         else:
             controllable = False
@@ -4843,6 +4966,7 @@ class HarnessGUI:
                  font=(UI_FONT, 10, "bold")).pack(side="left", padx=(10, 0))
 
         roles = {"comfyui": t("backend.role.comfyui"),
+                 "acestep": t("backend.role.acestep"),
                  "llm": t("backend.role.llm"),
                  "tts": t("backend.role.tts")}
         if roles.get(name):
@@ -10105,9 +10229,14 @@ class HarnessGUI:
             vals = config_store.read_values(self.env_path)
         except Exception:
             vals = {}
+        if not media_gen.media_kind_available(kind, str(vals.get("MEDIA_MODEL") or "")):
+            self._toast(t("media.need_chroma"), error=True)
+            return
         if kind in ("image", "i2i") and "chroma" in str(vals.get("MEDIA_MODEL") or "").lower() and steps < 10:
             steps = 26
-        tkey = "MEDIA_IMAGE_TIMEOUT" if kind in ("image", "i2i") else "MEDIA_VIDEO_TIMEOUT"
+        tkey = ("MEDIA_IMAGE_TIMEOUT" if kind in ("image", "i2i")
+                else "MEDIA_AUDIO_TIMEOUT" if kind == "audio"
+                else "MEDIA_VIDEO_TIMEOUT")
         try:
             timeout = int(vals.get(tkey) or 0)
         except Exception:
@@ -10137,23 +10266,155 @@ class HarnessGUI:
         """后端休眠 / 唤醒回调（后台线程）：投队列，主线程刷新面板。"""
         self.q.put(("backend", info or {}))
 
+    def _media_probe_async(self, which: str):
+        """设置 → 媒体「检测」按钮：主线程读取当前输入，后台探测，结果走队列。"""
+        key = "MEDIA_AUDIO_BASE_URL" if which == "audio" else "MEDIA_BASE_URL"
+        try:
+            var = self.setting_vars.get(key)
+            base = str(var.get()).strip() if var is not None else ""
+            if not base:
+                try:
+                    base = str(config_store.read_values(self.env_path).get(key) or "").strip()
+                except Exception:
+                    base = ""
+            if which == "audio" and not base:
+                base = media_gen.ACESTEP_DEFAULT_BASE
+        except Exception as e:
+            error_log.swallow("harness_gui._media_probe_async.read", e)
+            base = ""
+        lbl = getattr(self, "_media_probe_labels", {}).get(which)
+        if lbl is not None:
+            try:
+                lbl.configure(text=t("media.probe.running"), fg=MUTED)
+            except Exception as e:
+                error_log.swallow("harness_gui._media_probe_async.ui", e)
+
+        def _bg():
+            try:
+                if which == "audio":
+                    res = media_gen.probe_acestep(base)
+                else:
+                    res = media_gen.probe_media(base)
+            except Exception as e:
+                res = {"ok": False, "kind": "", "detail": f"{type(e).__name__}: {str(e)[:120]}"}
+            try:
+                self.q.put(("media_probe", (which, res if isinstance(res, dict) else {})))
+            except Exception as e:
+                error_log.swallow("harness_gui._media_probe_async.q", e)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _refresh_combo_async(self, key: str):
+        """可编辑下拉的候选异步刷新：ComfyUI 模型名 / macOS say 嗓音。"""
+        def _bg():
+            try:
+                if key == "MEDIA_MODEL":
+                    try:
+                        vals = config_store.read_values(self.env_path)
+                    except Exception:
+                        vals = {}
+                    names = _backends.comfy_model_names(vals)
+                elif key == "TTS_SAY_VOICE":
+                    names = [str(v.get("name")) for v in _backends.say_voices()
+                             if v.get("name")]
+                else:
+                    names = []
+                self.q.put(("combo_values", (key, list(names or []))))
+            except Exception as e:
+                error_log.swallow("harness_gui._refresh_combo_async", e)
+        threading.Thread(target=_bg, daemon=True).start()
+
     def _refresh_tts_probe_async(self):
-        """后台探测 auto 后端，结果投主线程队列（不在后台线程直接操作 Tk）。"""
+        """后台探测语音后端：auto 首选/可用 + 各显式引擎就绪状态，结果走主线程队列。"""
+        # 表单里未保存的 TTS_* 值在主线程先收集（候选探测/试听都用它覆盖已保存配置）
+        try:
+            form = {k: str(v.get()) for k, v in self.setting_vars.items()
+                    if k.startswith("TTS_") and hasattr(v, "get")}
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_tts_probe_async.form", e)
+            form = {}
+
         def _probe_bg():
             try:
                 import tts as _tts
                 _vals = config_store.read_values(self.env_path)
-                _primary, _avail = _tts.resolve_backend(_vals, refresh=True)
+                _eff = _tts.merge_form_cfg(_vals, form)
+                _primary, _avail = _tts.resolve_backend(_eff, refresh=True)
                 _txt = t("tts.auto_probe_ready", primary=_primary or "-",
                          avail=", ".join(_avail) or "-")
+                if not _avail:
+                    _txt += "\n" + t("tts.auto_probe_none")
+                _engines = {}
+                for _name in ("openai", "speech", "piper", "say", "sapi", "espeak"):
+                    _ok, _reason = _tts.probe_engine(_name, _eff)
+                    _engines[_name] = {"ok": bool(_ok), "reason": str(_reason or "")}
             except Exception as e:
                 error_log.swallow("harness_gui._tts_probe", e)
                 return
             try:
                 self.q.put(("tts_probe", _txt))
+                self.q.put(("tts_engine_probe", _engines))
             except Exception as e:
                 error_log.swallow("harness_gui._tts_probe_q", e)
         threading.Thread(target=_probe_bg, daemon=True).start()
+
+    def _tts_preview_toggle(self):
+        """设置 → 语音「试听」：用当前表单值合成一句示例并播放；再点即停止。"""
+        if getattr(self, "_tts_previewing", False):
+            self._tts_previewing = False
+            self._stop_tts(quiet=True)
+            try:
+                self._tts_preview_btn.set_text(t("tts.preview"))
+                self._tts_preview_label.configure(text=t("tts.preview.stopped"), fg=MUTED)
+            except Exception as e:
+                error_log.swallow("harness_gui._tts_preview_toggle.stop", e)
+            return
+        try:
+            saved = config_store.read_values(self.env_path)
+        except Exception:
+            saved = {}
+        form = {k: str(v.get()) for k, v in self.setting_vars.items()
+                if k.startswith("TTS_") and hasattr(v, "get")}
+        cfg = tts.merge_form_cfg(saved, form)
+        eng = str(cfg.get("TTS_ENGINE") or "auto").strip().lower()
+        if eng == "cosyvoice":
+            eng = "speech"
+            cfg["TTS_ENGINE"] = "speech"
+        if eng == "off":
+            self._toast(t("tts.disabled"), error=True)
+            return
+        text = t("tts.preview_text")
+        try:
+            self._tts_preview_btn.set_text(t("tts.preview_stop"))
+            self._tts_preview_label.configure(text=t("tts.speaking"), fg=MUTED)
+        except Exception as e:
+            error_log.swallow("harness_gui._tts_preview_toggle.start", e)
+        self._stop_tts(quiet=True)
+        self._tts_gen = getattr(self, "_tts_gen", 0) + 1
+        gen = self._tts_gen
+        self._tts_previewing = True
+        cache = self.ws.parent / "tts_cache"
+
+        def worker():
+            try:
+                path, used = tts.synthesize_with_backend(text, cfg, cache)
+                if gen != self._tts_gen:
+                    return
+                proc = tts.play_audio(path)
+                self._tts_proc = proc
+                self.q.put(("tts_preview", ("playing", gen, used)))
+                rc = proc.wait()
+                if gen != self._tts_gen:
+                    return
+                if rc == 0:
+                    self.q.put(("tts_preview", ("done", gen, used)))
+                else:
+                    self.q.put(("tts_preview", ("error", gen, f"player rc={rc}")))
+            except Exception as e:
+                if gen == self._tts_gen:
+                    self.q.put(("tts_preview", ("error", gen, str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _speak_async(self, text):
         """点击「朗读」/ 自动朗读：后台合成，主线程播放；可随时停止。"""
@@ -10164,7 +10425,7 @@ class HarnessGUI:
         eng_now = str(vals.get("TTS_ENGINE") or "auto").lower()
         if eng_now == "cosyvoice":     # 旧配置兼容
             eng_now = "speech"
-        if eng_now not in ("auto", "speech", "openai", "piper", "say"):
+        if eng_now not in ("auto", "speech", "openai", "piper", "say", "sapi", "espeak"):
             self._toast(t("tts.disabled"), error=True)
             return
         if not tts.clean_text(text, 10):
@@ -10549,6 +10810,53 @@ class HarnessGUI:
                         self._tts_probe_label.configure(text=str(payload or ""))
                     except Exception as e:
                         error_log.swallow("harness_gui._poll.tts_probe", e)
+                elif kind == "tts_engine_probe":
+                    labels = getattr(self, "_tts_engine_labels", {})
+                    for _name, _info in (payload or {}).items():
+                        _lbl = labels.get(_name)
+                        if _lbl is None:
+                            continue
+                        try:
+                            _info = _info or {}
+                            if _info.get("ok"):
+                                _lbl.configure(text=t("tts.probe.ready"), fg=CYAN_DARK)
+                            else:
+                                _key = str(_info.get("reason") or "tts.probe.reason.unknown")
+                                _lbl.configure(text=t("tts.probe.not_ready",
+                                                      reason=t(_key)), fg=WARN_FG)
+                        except Exception as e:
+                            error_log.swallow("harness_gui._poll.tts_engine_probe", e)
+                elif kind == "media_probe":
+                    try:
+                        _which, _res = payload
+                        _lbl = getattr(self, "_media_probe_labels", {}).get(_which)
+                        if _lbl is not None:
+                            _res = _res or {}
+                            if _res.get("ok"):
+                                if _which == "audio":
+                                    _txt = t("media.probe.ok.acestep")
+                                elif _res.get("kind") == "comfyui":
+                                    _ver = str(_res.get("detail") or "")
+                                    _txt = t("media.probe.ok.comfyui")
+                                    if _ver:
+                                        _txt += f" ({_ver})"
+                                else:
+                                    _txt = t("media.probe.ok.openai")
+                                _lbl.configure(text=_txt, fg=CYAN_DARK)
+                            else:
+                                _lbl.configure(text=t("media.probe.fail",
+                                                      detail=str(_res.get("detail") or "")[:120]),
+                                               fg=WARN_FG)
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.media_probe", e)
+                elif kind == "combo_values":
+                    try:
+                        _key, _values = payload
+                        _w = self.setting_entries.get(str(_key))
+                        if _w is not None and hasattr(_w, "configure") and _values:
+                            _w.configure(values=list(_values))
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.combo_values", e)
                 elif kind == "tts_state":
                     state, gen = payload
                     if gen == getattr(self, "_tts_gen", 0):
@@ -10568,6 +10876,36 @@ class HarnessGUI:
                         except Exception as e:
                             error_log.swallow("harness_gui.HarnessGUI._poll", e)
                         self._toast(f"{t('tts.failed')}: {str(msg)[:160]}", error=True)
+                elif kind == "tts_preview":
+                    try:
+                        state, gen, extra = payload
+                    except Exception:
+                        state, gen, extra = "", -1, ""
+                    if gen == getattr(self, "_tts_gen", 0):
+                        if state == "playing":
+                            try:
+                                self._tts_preview_label.configure(
+                                    text=t("tts.preview.playing", backend=extra),
+                                    fg=CYAN_DARK)
+                            except Exception as e:
+                                error_log.swallow("harness_gui._poll.tts_preview", e)
+                        else:
+                            self._tts_previewing = False
+                            try:
+                                self._tts_preview_btn.set_text(t("tts.preview"))
+                                self._tts_proc = None
+                            except Exception as e:
+                                error_log.swallow("harness_gui._poll.tts_preview", e)
+                            try:
+                                if state == "done":
+                                    self._tts_preview_label.configure(
+                                        text=t("tts.preview.done", backend=extra), fg=MUTED)
+                                else:
+                                    self._tts_preview_label.configure(
+                                        text=f"{t('tts.failed')}: {str(extra)[:120]}",
+                                        fg=WARN_FG)
+                            except Exception as e:
+                                error_log.swallow("harness_gui._poll.tts_preview", e)
                 elif kind == "backend_ui":
                     payload = payload or ()
                     act = payload[0] if payload else ""

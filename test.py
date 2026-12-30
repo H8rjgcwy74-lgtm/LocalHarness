@@ -4092,7 +4092,8 @@ class BackendGuideTests(unittest.TestCase):
             self.assertTrue(e["name"])
             self.assertIn(e["group"], ("llm", "media"))
             self.assertTrue(e["url"].startswith("https://"), e["url"])
-            self.assertIn(e["fill_field"], ("LOCAL_BASE_URL", "MEDIA_BASE_URL"))
+            self.assertIn(e["fill_field"],
+                          ("LOCAL_BASE_URL", "MEDIA_BASE_URL", "MEDIA_AUDIO_BASE_URL"))
             cmds = bg.INSTALL_COMMANDS.get(e["id"], {})
             self.assertTrue(cmds, e["id"])
             self.assertTrue(all(v.strip() for v in cmds.values()))
@@ -12518,6 +12519,484 @@ class AceStepAudioTests(Base):
         self.assertEqual(paths, [p.resolve()])
         arts = file_bridge.list_artifacts(self.ws)
         self.assertTrue(arts and arts[0]["is_audio"])
+
+
+class BuiltInGuideSkillTests(unittest.TestCase):
+    """内置 local-harness-guide skill 与系统提示指路、README/配置一致性。"""
+
+    ROOT = pathlib.Path(__file__).resolve().parent
+    SEED = ROOT / "seed_skills"
+    GUIDE = SEED / "local-harness-guide" / "SKILL.md"
+
+    def _body(self) -> str:
+        return self.GUIDE.read_text(encoding="utf-8")
+
+    def test_guide_skill_present_and_indexable(self):
+        import skills_catalog
+        self.assertTrue(self.GUIDE.is_file())
+        meta = skills_catalog.parse_frontmatter(self.GUIDE)
+        self.assertEqual(meta["name"], "local-harness-guide")
+        desc = meta["description"]
+        # 清单把 description 截到 260 字符；触发词必须整段落在前缀内。
+        self.assertTrue(desc)
+        self.assertLessEqual(len(desc), 260, len(desc))
+        self.assertIn("Local Harness", desc)
+        self.assertIn("权限", desc)
+        self.assertEqual(meta["author"], "System Origin")
+        body = self._body()
+        for must in ("HARNESS_ALLOW_EXEC", "HARNESS_ALLOW_MEDIA", "HARNESS_ALLOW_SPEECH",
+                     "HARNESS_APPROVAL_MODE", "HARNESS_EXEC_SANDBOX", "local-harness-guide"):
+            self.assertIn(must, body)
+
+    def test_guide_env_keys_exist_in_config(self):
+        import re
+        import config_store
+        keys = set(re.findall(r"\bHARNESS_[A-Z0-9_]+\b", self._body()))
+        self.assertTrue(keys)
+        missing = sorted(k for k in keys if k not in config_store.DEFAULTS)
+        self.assertEqual(missing, [])
+
+    def test_guide_ui_labels_match_i18n(self):
+        import i18n
+        body = self._body()
+        label_keys = [
+            "tab.chat", "tab.skills", "tab.settings", "tab.logs", "tab.tasks",
+            "settings.sub.model", "settings.sub.context", "settings.sub.media",
+            "settings.sub.task", "settings.sub.tts", "settings.sub.backend",
+            "security.sub.perm", "security.sub.plugins", "security.sub.hooks",
+            "security.sub.monitor", "security.sub.logs", "security.sub.maint",
+            "memory.open", "media.mode",
+        ]
+        body_flat = body.replace(" ", "")
+        for key in label_keys:
+            zh = i18n.TEXT[key]["zh"].replace(" ", "")
+            self.assertIn(zh, body_flat, f"{key} 的中文标签 {zh!r} 未出现在指南中")
+        for tool in ("generate_media", "speak_text", "create_skill", "spawn_job",
+                     "web_fetch", "ask_cloud", "backend_control", "backend_status",
+                     "load_memory"):
+            self.assertIn(tool, body)
+
+    def test_reinstall_seed_installs_guide_trusted(self):
+        import skill_manager
+        import skills_catalog
+        with tempfile.TemporaryDirectory(prefix="lh_test_") as td:
+            ws = pathlib.Path(td)
+            r = skill_manager.reinstall_seed(ws, audit=None)
+            self.assertTrue(r["ok"])
+            g = ws / "skills" / "local-harness-guide"
+            self.assertTrue((g / ".trusted").is_file())
+            found = {s["name"]: s for s in skills_catalog.discover_skills(ws)}
+            self.assertIn("local-harness-guide", found)
+            self.assertTrue(found["local-harness-guide"]["trusted"])
+            self.assertEqual(r["count"], len(list(self.SEED.glob("*/SKILL.md"))))
+
+    def test_readme_skill_counts_match_seed_skills(self):
+        n = len(list(self.SEED.glob("*/SKILL.md")))
+        zh = (self.ROOT / "README.md").read_text(encoding="utf-8")
+        en = (self.ROOT / "README_EN.md").read_text(encoding="utf-8")
+        zh_l = (self.ROOT / "packaging" / "README_light.md").read_text(encoding="utf-8")
+        en_l = (self.ROOT / "packaging" / "README_EN_light.md").read_text(encoding="utf-8")
+        self.assertIn(f"## 内置 skill（{n} 个）", zh)
+        self.assertIn(f"## 内置 skill（{n} 个）", zh_l)
+        self.assertIn(f"## Bundled skills ({n})", en)
+        self.assertIn(f"## Bundled skills ({n})", en_l)
+        for text in (zh, zh_l, en, en_l):
+            self.assertIn("local-harness-guide", text)
+            for md in sorted(self.SEED.glob("*/SKILL.md")):
+                self.assertIn(f"`{md.parent.name}`", text,
+                              f"README 缺少内置 skill {md.parent.name}")
+
+    def test_system_prompt_points_to_guide(self):
+        self.assertIn("local-harness-guide", hc.SYSTEM_PROMPT)
+
+
+class MediaVoiceSmartTests(Base):
+    """媒体/语音「少麻烦用户」改造：探针、错误指路、后端引导、跨平台零依赖引擎、界面偏好。"""
+
+    # ---------- 媒体探针与类型可用性 ----------
+    def test_probe_media_comfyui_openai_auth_and_fail(self):
+        import media_gen as mg
+        with mock.patch.object(mg, "_probe_http", return_value=(
+                200, b'{"system":{"comfyui_version":"0.3"}}')):
+            r = mg.probe_media("http://127.0.0.1:8188")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["kind"], "comfyui")
+        self.assertEqual(r["detail"], "0.3")
+
+        def _http(url, method="GET", payload=None, timeout=1.5):
+            if url.endswith("/system_stats"):
+                return 404, b""
+            return 200, b'{"data":[{"id":"x"}]}'
+        with mock.patch.object(mg, "_probe_http", side_effect=_http):
+            r = mg.probe_media("http://127.0.0.1:9000")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["kind"], "openai")
+
+        with mock.patch.object(mg, "_probe_http", side_effect=lambda *a, **k: (401, b"")):
+            r = mg.probe_media("http://127.0.0.1:9000")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["kind"], "openai")
+        self.assertEqual(r["detail"], "auth")
+
+        with mock.patch.object(mg, "_probe_http", side_effect=OSError("refused")):
+            r = mg.probe_media("http://127.0.0.1:9")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["detail"])
+        self.assertFalse(mg.probe_media("not-a-url")["ok"])
+
+    def test_probe_acestep_any_http_answer_means_listening(self):
+        import media_gen as mg
+        with mock.patch.object(mg, "_probe_http", return_value=(
+                200, b'{"code":200,"data":[]}')):
+            r = mg.probe_acestep("http://127.0.0.1:8001")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["detail"], "acestep")
+        with mock.patch.object(mg, "_probe_http", return_value=(500, b"oops")):
+            r = mg.probe_acestep("http://127.0.0.1:8001")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["detail"], "HTTP 500")
+        with mock.patch.object(mg, "_probe_http", side_effect=OSError("refused")):
+            r = mg.probe_acestep("http://127.0.0.1:8001")
+        self.assertFalse(r["ok"])
+
+    def test_media_kind_available(self):
+        import media_gen as mg
+        self.assertFalse(mg.media_kind_available("i2i", "sdxl_lightning_4step.safetensors"))
+        self.assertTrue(mg.media_kind_available("i2i", "Chroma1-HD-fp8mixed.safetensors"))
+        self.assertTrue(mg.media_kind_available("i2i", "MY-CHROMA-v1.safetensors"))
+        for k in ("image", "video", "i2v", "audio"):
+            self.assertTrue(mg.media_kind_available(k, "sdxl_lightning_4step.safetensors"))
+        self.assertFalse(mg.media_kind_available("bogus", "x"))
+
+    def test_media_default_timeouts_by_kind(self):
+        import media_gen as mg
+        out = self.ws / "out"
+        out.mkdir(parents=True, exist_ok=True)
+        seen = {}
+
+        def _fake(name):
+            def f(*a, **k):
+                seen[name] = k.get("timeout")
+                return out / f"{name}.wav"
+            return f
+
+        with mock.patch.object(mg, "_acestep_audio", side_effect=_fake("audio")), \
+                mock.patch.object(mg, "_comfy_t2i", side_effect=_fake("image")), \
+                mock.patch.object(mg, "_comfy_t2v", side_effect=_fake("video")):
+            mg.generate(protocol="acestep", base="http://127.0.0.1:8188",
+                        api_key="", model="", kind="audio", prompt="x", out_dir=out)
+            mg.generate(protocol="comfyui", base="http://127.0.0.1:8188",
+                        api_key="", model="sdxl_lightning_4step.safetensors",
+                        kind="image", prompt="x", out_dir=out)
+            mg.generate(protocol="comfyui", base="http://127.0.0.1:8188",
+                        api_key="", model="sdxl_lightning_4step.safetensors",
+                        kind="video", prompt="x", out_dir=out)
+        self.assertEqual(seen["audio"], mg.DEFAULT_AUDIO_TIMEOUT)
+        self.assertEqual(seen["image"], mg.DEFAULT_IMAGE_TIMEOUT)
+        self.assertEqual(seen["video"], mg.DEFAULT_VIDEO_TIMEOUT)
+        self.assertEqual(mg.DEFAULT_AUDIO_TIMEOUT, 1200)
+        import config_store
+        self.assertEqual(config_store.DEFAULTS["MEDIA_AUDIO_TIMEOUT"], "1200")
+
+    def test_media_error_messages_point_to_next_step(self):
+        import i18n
+        old = i18n.current()
+        try:
+            i18n.set_lang("zh", None, persist=False)
+            r1 = hc.Agent._media_reason(
+                object(), 'MEDIA_ERR|{"key":"media.err.unreachable","params":{"base":"http://127.0.0.1:8188","detail":"refused"}}')
+            self.assertIn("设置 → 后端", r1)
+            self.assertIn("获取本地后端", r1)
+            r2 = hc.Agent._media_reason(
+                object(), 'MEDIA_ERR|{"key":"media.err.acestep_unreachable","params":{"base":"http://127.0.0.1:8001","detail":"refused"}}')
+            self.assertIn("acestep-api", r2)
+            self.assertIn("获取本地后端", r2)
+            i18n.set_lang("en", None, persist=False)
+            r3 = hc.Agent._media_reason(
+                object(), 'MEDIA_ERR|{"key":"media.err.unreachable","params":{"base":"x","detail":"y"}}')
+            self.assertIn("Backends", r3)
+        finally:
+            i18n.set_lang(old, None, persist=False)
+
+    # ---------- ComfyUI 模型名扫描 / ACE-Step 后端 ----------
+    def test_comfy_model_names_lists_checkpoints_and_diffusion(self):
+        import backends as bk
+        root = self.ws / "ComfyUI"
+        for sub, name in (("checkpoints", "a.safetensors"),
+                          ("diffusion_models", "b.safetensors"),
+                          ("vae", "c.safetensors"),
+                          ("loras", "d.safetensors")):
+            d = root / "models" / sub
+            d.mkdir(parents=True, exist_ok=True)
+            (d / name).write_bytes(b"x")
+        bk.clear_cache()
+        names = bk.comfy_model_names({"BACKEND_COMFY_ROOT": str(root),
+                                      "MEDIA_BASE_URL": "http://127.0.0.1:8188"})
+        self.assertEqual(sorted(names), ["a.safetensors", "b.safetensors"])
+
+    def test_acestep_backend_build_start_and_status(self):
+        import backends as bk
+        with mock.patch.object(bk, "_acestep_root", return_value=""):
+            bs = bk.build({})
+        ace = next(b for b in bs if b.name == "acestep")
+        self.assertEqual(ace.base, "http://127.0.0.1:8001")
+        self.assertFalse(ace.start)
+        b2 = bk.build({"BACKEND_ACESTEP_START": "uv run acestep-api",
+                       "BACKEND_ACESTEP_STOP": "pkill -f acestep-api"})
+        ace2 = next(b for b in b2 if b.name == "acestep")
+        self.assertEqual(ace2.start, ["uv", "run", "acestep-api"])
+        self.assertEqual(ace2.stop, ["pkill", "-f", "acestep-api"])
+        root = self.ws / "ACE-Step-1.5"
+        root.mkdir()
+        (root / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+        with mock.patch.object(bk.shutil, "which", return_value="/usr/local/bin/uv"):
+            b3 = bk.build({"BACKEND_ACESTEP_ROOT": str(root)})
+        ace3 = next(b for b in b3 if b.name == "acestep")
+        self.assertEqual(ace3.start, ["/usr/local/bin/uv", "run", "acestep-api"])
+        self.assertEqual(pathlib.Path(ace3.workdir), root)
+
+        info = bk.status(ace, self.ws)
+        self.assertFalse(info["running"])
+        import media_gen as mg
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(mg, "probe_acestep", return_value={"ok": True, "detail": "acestep"}):
+            info = bk.status(ace, self.ws)
+        self.assertTrue(info["running"])
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(mg, "probe_acestep", return_value={"ok": False, "detail": "HTTP 500"}):
+            info = bk.status(ace, self.ws)
+        self.assertFalse(info["running"])
+        self.assertIn("HTTP 500", info.get("error", ""))
+
+    def test_backend_guide_has_acestep(self):
+        import backend_guide as bg
+        e = next(x for x in bg.ENGINES if x["id"] == "acestep")
+        self.assertEqual(e["fill_field"], "MEDIA_AUDIO_BASE_URL")
+        self.assertEqual(e["group"], "media")
+        self.assertIn("acestep", bg.INSTALL_COMMANDS)
+        root = self.ws / "ACE-Step-1.5"
+        root.mkdir()
+        (root / "pyproject.toml").write_text("", encoding="utf-8")
+        self.assertEqual(bg._installed_acestep({"BACKEND_ACESTEP_ROOT": str(root)}), str(root))
+        import media_gen as mg
+        with mock.patch.object(mg, "probe_acestep", return_value={"ok": True}):
+            ok, ep = bg._probe_acestep({"MEDIA_AUDIO_BASE_URL": "http://127.0.0.1:8001"})
+        self.assertTrue(ok)
+        self.assertEqual(ep, "http://127.0.0.1:8001")
+        # 非本机地址不会被探测（只认 localhost）
+        calls = []
+        with mock.patch.object(mg, "probe_acestep",
+                               side_effect=lambda u, **k: calls.append(u) or {"ok": False}):
+            ok, _ = bg._probe_acestep({"MEDIA_AUDIO_BASE_URL": "http://192.168.1.5:8001"})
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["http://127.0.0.1:8001"])
+
+    def test_backend_sorted_places_acestep(self):
+        try:
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"GUI module unavailable: {e}")
+        items = [{"name": n} for n in ("tts", "comfyui", "llm", "acestep")]
+        order = [x["name"] for x in hg.HarnessGUI._backend_sorted(items)]
+        self.assertEqual(order, ["llm", "comfyui", "acestep", "tts"])
+        self.assertEqual(hg.HarnessGUI._backend_display_name("acestep"), "ACE-Step")
+
+    # ---------- ui_prefs ----------
+    def test_ui_prefs_roundtrip_and_permissions(self):
+        import stat
+        import ui_prefs
+        self.assertEqual(ui_prefs.load(self.ws), {})
+        self.assertTrue(ui_prefs.save(self.ws, {"media_kind": "audio", "evil": "x"}))
+        self.assertEqual(ui_prefs.load(self.ws), {"media_kind": "audio"})
+        self.assertTrue(ui_prefs.save(self.ws, {"media_kind": "video"}))
+        self.assertEqual(ui_prefs.load(self.ws)["media_kind"], "video")
+        p = self.ws / ui_prefs.NAME
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        p.write_text("{broken", encoding="utf-8")
+        self.assertEqual(ui_prefs.load(self.ws), {})
+
+    # ---------- 语音：平台引擎、探活、试听、零依赖合成 ----------
+    def test_engine_choices_by_platform(self):
+        import tts as T
+        mac = T.engine_choices("darwin")
+        win = T.engine_choices("win32")
+        lin = T.engine_choices("linux")
+        self.assertIn("say", mac)
+        self.assertNotIn("sapi", mac)
+        self.assertNotIn("espeak", mac)
+        self.assertIn("sapi", win)
+        self.assertNotIn("say", win)
+        self.assertIn("espeak", lin)
+        self.assertNotIn("say", lin)
+        for tup in (mac, win, lin):
+            self.assertIn("auto", tup)
+            self.assertIn("off", tup)
+        self.assertIn("sapi", T.AUTO_ORDER)
+        self.assertIn("espeak", T.AUTO_ORDER)
+
+    def test_probe_engine_reasons(self):
+        import tts as T
+        self.assertEqual(T.probe_engine("openai", {"TTS_BASE_URL": ""}),
+                         (False, "tts.probe.reason.no_url"))
+        with mock.patch.dict(T._ENGINE_PROBES, {"openai": lambda c: False,
+                                                "speech": lambda c: False,
+                                                "say": lambda c: False,
+                                                "sapi": lambda c: False,
+                                                "espeak": lambda c: False}):
+            self.assertEqual(T.probe_engine("openai", {"TTS_BASE_URL": "http://127.0.0.1:1/v1"}),
+                             (False, "tts.probe.reason.unreachable"))
+            self.assertEqual(T.probe_engine("say", {}), (False, "tts.probe.reason.no_say"))
+            self.assertEqual(T.probe_engine("sapi", {}), (False, "tts.probe.reason.no_sapi"))
+            self.assertEqual(T.probe_engine("espeak", {}), (False, "tts.probe.reason.no_espeak"))
+            self.assertEqual(T.probe_engine("speech", {}), (False, "tts.probe.reason.no_speech"))
+            self.assertEqual(T.probe_engine("nope", {}), (False, "tts.probe.reason.unknown"))
+        dummy_cli = self.ws / "piper"
+        dummy_cli.write_bytes(b"x")
+        with mock.patch.dict(T._ENGINE_PROBES, {"piper": lambda c: False}):
+            with mock.patch.object(T.shutil, "which", return_value=None):
+                self.assertEqual(T.probe_engine("piper", {"TTS_PIPER_CLI": ""}),
+                                 (False, "tts.probe.reason.no_piper_cli"))
+            self.assertEqual(T.probe_engine("piper", {"TTS_PIPER_CLI": str(dummy_cli)}),
+                             (False, "tts.probe.reason.no_model"))
+        with mock.patch.dict(T._ENGINE_PROBES, {"say": lambda c: True}):
+            self.assertEqual(T.probe_engine("say", {}), (True, ""))
+
+    def test_probe_platform_gates(self):
+        import tts as T
+        with mock.patch.object(T, "IS_WINDOWS", False), \
+                mock.patch.object(T.shutil, "which", return_value="/usr/bin/powershell"):
+            self.assertFalse(T._probe_sapi({}))
+        with mock.patch.object(T, "IS_WINDOWS", True), \
+                mock.patch.object(T.shutil, "which", return_value="C:/ps.exe"):
+            self.assertTrue(T._probe_sapi({}))
+        with mock.patch.object(T, "_platform", return_value="linux"), \
+                mock.patch.object(T.shutil, "which", return_value="/usr/bin/espeak-ng"):
+            self.assertTrue(T._probe_espeak({}))
+        with mock.patch.object(T, "_platform", return_value="darwin"), \
+                mock.patch.object(T.shutil, "which", return_value="/usr/bin/espeak-ng"):
+            self.assertFalse(T._probe_espeak({}))
+
+    def test_synth_sapi_writes_txt_and_runs_powershell(self):
+        import tts as T
+        tmp = self.ws / ".x.wav"
+        captured = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["env"] = dict(kw.get("env") or {})
+            env = kw.get("env") or {}
+            pathlib.Path(env["TTS_SAPI_OUT"]).write_bytes(b"RIFF" + b"0" * 2000)
+            return mock.Mock(returncode=0, stderr=b"")
+        with mock.patch.object(T, "IS_WINDOWS", True), \
+                mock.patch.object(T.shutil, "which", return_value="powershell"), \
+                mock.patch.object(T.subprocess, "run", side_effect=fake_run):
+            out = T._synth_sapi("你好", {"TTS_SAPI_VOICE": "Huihui"}, self.ws, tmp)
+        self.assertEqual(out, tmp)
+        self.assertTrue(tmp.is_file())
+        self.assertIn("System.Speech", captured["cmd"][-1])
+        self.assertEqual(captured["env"]["TTS_SAPI_VOICE"], "Huihui")
+        self.assertTrue(captured["env"]["TTS_SAPI_TEXT"].endswith(".txt"))
+        self.assertFalse(pathlib.Path(captured["env"]["TTS_SAPI_TEXT"]).exists())
+        with mock.patch.object(T, "IS_WINDOWS", False):
+            with self.assertRaises(T.TTSError):
+                T._synth_sapi("x", {}, self.ws, self.ws / ".y.wav")
+
+    def test_synth_espeak_argv_and_failure(self):
+        import tts as T
+        tmp = self.ws / ".e.wav"
+        captured = {}
+
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            pathlib.Path(cmd[cmd.index("-w") + 1]).write_bytes(b"RIFF" + b"0" * 2000)
+            return mock.Mock(returncode=0, stderr=b"")
+        with mock.patch.object(T, "_platform", return_value="linux"), \
+                mock.patch.object(T.shutil, "which", return_value="/usr/bin/espeak-ng"), \
+                mock.patch.object(T.subprocess, "run", side_effect=fake_run):
+            out = T._synth_espeak("hi", {"TTS_ESPEAK_VOICE": "en-us"}, self.ws, tmp)
+        self.assertEqual(out, tmp)
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[0], "/usr/bin/espeak-ng")
+        self.assertIn("-v", cmd)
+        self.assertIn("en-us", cmd)
+        self.assertIn("-f", cmd)
+        self.assertEqual(cmd[cmd.index("-w") + 1], str(tmp))
+        with mock.patch.object(T, "_platform", return_value="linux"), \
+                mock.patch.object(T.shutil, "which", return_value="/usr/bin/espeak-ng"), \
+                mock.patch.object(T.subprocess, "run", return_value=mock.Mock(returncode=1, stderr=b"boom")):
+            with self.assertRaises(T.TTSError):
+                T._synth_espeak("hi", {}, self.ws, self.ws / ".e2.wav")
+        with mock.patch.object(T, "_platform", return_value="darwin"):
+            with self.assertRaises(T.TTSError):
+                T._synth_espeak("hi", {}, self.ws, self.ws / ".e3.wav")
+
+    def test_no_backend_message_platforms(self):
+        import tts as T
+        for plat in ("win32", "darwin", "linux"):
+            msg = T.no_backend_message(plat)
+            self.assertIn("设置 → 语音", msg)
+        self.assertIn("sapi", T.no_backend_message("win32"))
+        self.assertIn("espeak", T.no_backend_message("linux"))
+
+    def test_merge_form_cfg_and_cache_key(self):
+        import tts as T
+        saved = {"TTS_ENGINE": "say", "LOCAL_MODEL": "m", "TTS_SAY_VOICE": "A"}
+        merged = T.merge_form_cfg(saved, {"TTS_ENGINE": "auto", "TTS_SAY_VOICE": "B",
+                                          "NOT_A_KEY": "z"})
+        self.assertEqual(merged["TTS_ENGINE"], "auto")
+        self.assertEqual(merged["TTS_SAY_VOICE"], "B")
+        self.assertEqual(merged["LOCAL_MODEL"], "m")
+        self.assertNotIn("NOT_A_KEY", merged)
+        k1 = T._cache_key("hi", {"TTS_ENGINE": "sapi", "TTS_SAPI_VOICE": "A"})
+        k2 = T._cache_key("hi", {"TTS_ENGINE": "sapi", "TTS_SAPI_VOICE": "B"})
+        self.assertNotEqual(k1, k2)
+        k3 = T._cache_key("hi", {"TTS_ENGINE": "espeak", "TTS_ESPEAK_VOICE": "en"})
+        k4 = T._cache_key("hi", {"TTS_ENGINE": "espeak", "TTS_ESPEAK_VOICE": "cmn"})
+        self.assertNotEqual(k3, k4)
+
+    def test_auto_on_windows_resolves_to_sapi(self):
+        import tts as T
+        T._PROBE_CACHE = {}
+        cfg = {"TTS_ENGINE": "auto", "TTS_AUTO_PREFER": "auto", "TTS_AUTO_ORDER": "",
+               "TTS_BASE_URL": "", "TTS_PIPER_MODEL": "", "TTS_CLI": "speech"}
+        with mock.patch.object(T, "IS_WINDOWS", True), \
+                mock.patch.object(T, "_platform", return_value="win32"), \
+                mock.patch.object(T.shutil, "which",
+                                  side_effect=lambda n: "C:/ps.exe" if n in ("powershell",) else None):
+            primary, avail = T.resolve_backend(cfg, refresh=True)
+        self.assertEqual(primary, "sapi")
+        self.assertEqual(avail, ["sapi"])
+        T._PROBE_CACHE = {}
+
+    def test_synthesize_auto_no_backend_hint(self):
+        import tts as T
+        T._PROBE_CACHE = {}
+        cfg = {"TTS_ENGINE": "auto", "TTS_AUTO_PREFER": "auto", "TTS_AUTO_ORDER": ""}
+        with mock.patch.object(T, "_probe_openai", return_value=False), \
+                mock.patch.object(T, "_probe_speech", return_value=False), \
+                mock.patch.object(T, "_probe_piper", return_value=False), \
+                mock.patch.object(T, "_probe_say", return_value=False), \
+                mock.patch.object(T, "_probe_sapi", return_value=False), \
+                mock.patch.object(T, "_probe_espeak", return_value=False):
+            with self.assertRaises(T.TTSError) as cm:
+                T.synthesize_with_backend("hello", cfg, self.ws / "tts")
+        self.assertIn("设置 → 语音", str(cm.exception))
+        T._PROBE_CACHE = {}
+
+    def test_preview_text_i18n_exists(self):
+        import i18n
+        for k in ("tts.preview", "tts.preview_stop", "tts.preview_hint",
+                  "tts.preview_text", "tts.probe.ready", "tts.probe.not_ready",
+                  "tts.engine.sapi", "tts.engine.espeak",
+                  "media.probe.btn", "media.probe.ok.acestep",
+                  "media.probe.ok.comfyui", "media.probe.ok.openai",
+                  "media.kind.need_chroma", "media.need_chroma",
+                  "backend.role.acestep", "guide.desc.acestep", "guide.start.acestep",
+                  "field.media_audio_timeout", "section.tts_sapi", "section.tts_espeak",
+                  "tts.sapi_hint", "tts.espeak_hint", "tts.say_hint"):
+            self.assertIn(k, i18n.TEXT, k)
+            self.assertTrue(i18n.TEXT[k].get("zh"), k)
+            self.assertTrue(i18n.TEXT[k].get("en"), k)
 
 
 if __name__ == "__main__":

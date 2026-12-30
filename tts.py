@@ -21,11 +21,19 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+IS_WINDOWS = (os.name == "nt")
+
+
+def _platform() -> str:
+    """当前平台标识（小写）；独立成函数便于测试注入。"""
+    return (sys.platform or "").lower()
 
 
 class TTSError(RuntimeError):
@@ -301,8 +309,78 @@ def _synth_say(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     return tmp
 
 
+def _synth_sapi(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
+    """Windows 系统语音（System.Speech）：零依赖合成 WAV，走现有 WAV 播放路径。"""
+    if not IS_WINDOWS:
+        raise TTSError("Windows SAPI 仅支持 Windows")
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        raise TTSError("未找到 PowerShell（Windows SAPI 需要它）")
+    txt = tmp.with_suffix(".txt")
+    wav = tmp  # tmp 本身以 .wav 结尾
+    txt.write_text(spoken, encoding="utf-8")
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "if ($env:TTS_SAPI_VOICE) { try { $s.SelectVoice($env:TTS_SAPI_VOICE) } catch {} }; "
+        "$t = [IO.File]::ReadAllText($env:TTS_SAPI_TEXT, [Text.Encoding]::UTF8); "
+        "$s.SetOutputToWaveFile($env:TTS_SAPI_OUT); $s.Speak($t); $s.Dispose()"
+    )
+    env = dict(os.environ)
+    env["TTS_SAPI_VOICE"] = str(cfg.get("TTS_SAPI_VOICE") or "").strip()
+    env["TTS_SAPI_TEXT"] = str(txt)
+    env["TTS_SAPI_OUT"] = str(wav)
+    r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                        "Bypass", "-Command", script],
+                       capture_output=True, timeout=120, env=env)
+    try:
+        txt.unlink()
+    except Exception as e:
+        error_log.swallow("tts._synth_sapi", e)
+    if r.returncode != 0 or not wav.is_file() or wav.stat().st_size < 100:
+        err = (decode_output(r.stderr) if r.stderr else "").strip()[:160]
+        raise TTSError(f"Windows SAPI 合成失败：{err or r.returncode}")
+    return wav
+
+
+def _synth_espeak(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
+    """Linux espeak-ng 零依赖合成 WAV。"""
+    if not _platform().startswith("linux"):
+        raise TTSError("espeak 引擎仅支持 Linux")
+    cli = _espeak_cli()
+    if not cli:
+        raise TTSError("未找到 espeak-ng / espeak")
+    txt = tmp.with_suffix(".txt")
+    wav = tmp
+    txt.write_text(spoken, encoding="utf-8")
+    cmd = [cli]
+    voice = str(cfg.get("TTS_ESPEAK_VOICE") or "").strip()
+    if voice:
+        cmd += ["-v", voice]
+    cmd += ["-f", str(txt), "-w", str(wav)]
+    r = subprocess.run(cmd, capture_output=True, timeout=120)
+    try:
+        txt.unlink()
+    except Exception as e:
+        error_log.swallow("tts._synth_espeak", e)
+    if r.returncode != 0 or not wav.is_file() or wav.stat().st_size < 100:
+        err = (decode_output(r.stderr) if r.stderr else "").strip()[:160]
+        raise TTSError(f"espeak 合成失败：{err or r.returncode}")
+    return wav
+
+
 # auto 探测顺序：TTS_AUTO_ORDER 可覆盖（逗号分隔）；TTS_AUTO_PREFER 可把某后端提到首位
-AUTO_ORDER = ("openai", "speech", "piper", "say")
+AUTO_ORDER = ("openai", "speech", "piper", "say", "sapi", "espeak")
+
+
+def engine_choices(platform: str | None = None) -> tuple[str, ...]:
+    """设置页可选引擎（按平台过滤）：say 仅 macOS，sapi 仅 Windows，espeak 仅 Linux。"""
+    plat = (platform if platform is not None else _platform())
+    if plat.startswith("win"):
+        return ("auto", "off", "openai", "piper", "sapi")
+    if plat == "darwin":
+        return ("auto", "off", "speech", "openai", "piper", "say")
+    return ("auto", "off", "openai", "piper", "espeak")
 _PROBE_TTL = 60.0
 _PROBE_CACHE: dict = {}
 
@@ -312,7 +390,8 @@ def _cfg_probe_key(cfg: dict) -> str:
             "TTS_BASE_URL", "TTS_CLI", "TTS_SPEECH_ENGINE", "TTS_SPEECH_MODEL",
             "TTS_SPEECH_ARGS", "TTS_LANGUAGE", "TTS_BUNDLE_DIR",
             "TTS_TOKENIZER", "TTS_PIPER_CLI", "TTS_PIPER_MODEL",
-            "TTS_REF_AUDIO", "TTS_SAY_VOICE", "TTS_MODEL", "TTS_VOICE",
+            "TTS_REF_AUDIO", "TTS_SAY_VOICE", "TTS_SAPI_VOICE",
+            "TTS_ESPEAK_VOICE", "TTS_MODEL", "TTS_VOICE",
             "TTS_API_KEY", "TTS_MAX_CHARS")
     return "\x1f".join(f"{k}={cfg.get(k, '')}" for k in keys)
 
@@ -380,7 +459,7 @@ def _probe_speech(cfg: dict) -> bool:
         return False
 
 
-def _probe_piper(cfg: dict) -> bool:
+def _piper_cli(cfg: dict) -> str:
     raw = str(cfg.get("TTS_PIPER_CLI") or "").strip()
     cli = ""
     if raw:
@@ -388,12 +467,88 @@ def _probe_piper(cfg: dict) -> bool:
         cli = str(p) if p.is_file() else (shutil.which(raw) or "")
     if not cli:
         cli = shutil.which("piper") or ""
+    return cli or ""
+
+
+def _probe_piper(cfg: dict) -> bool:
+    cli = _piper_cli(cfg)
     model = str(cfg.get("TTS_PIPER_MODEL") or "").strip()
     return bool(cli and model and Path(model).expanduser().is_file())
 
 
 def _probe_say(cfg: dict) -> bool:
     return bool(shutil.which("say") and shutil.which("afconvert"))
+
+
+def _probe_sapi(cfg: dict) -> bool:
+    if not IS_WINDOWS:
+        return False
+    return bool(shutil.which("powershell") or shutil.which("pwsh"))
+
+
+def _espeak_cli() -> str:
+    return shutil.which("espeak-ng") or shutil.which("espeak") or ""
+
+
+def _probe_espeak(cfg: dict) -> bool:
+    if not _platform().startswith("linux"):
+        return False
+    return bool(_espeak_cli())
+
+
+_ENGINE_PROBES = {
+    "openai": _probe_openai, "speech": _probe_speech, "piper": _probe_piper,
+    "say": _probe_say, "sapi": _probe_sapi, "espeak": _probe_espeak,
+}
+
+
+def probe_engine(name: str, cfg: dict) -> tuple[bool, str]:
+    """单引擎就绪探测：返回 (ok, reason_key)。reason_key 是 i18n 键，ok 时为空串。"""
+    n = (name or "").strip().lower()
+    fn = _ENGINE_PROBES.get(n)
+    if fn is None:
+        return False, "tts.probe.reason.unknown"
+    try:
+        ok = bool(fn(cfg))
+    except Exception as e:
+        error_log.swallow("tts.probe_engine", e)
+        ok = False
+    if ok:
+        return True, ""
+    if n == "openai":
+        return False, ("tts.probe.reason.no_url"
+                       if not str(cfg.get("TTS_BASE_URL") or "").strip()
+                       else "tts.probe.reason.unreachable")
+    if n == "piper":
+        return False, ("tts.probe.reason.no_model" if _piper_cli(cfg)
+                       else "tts.probe.reason.no_piper_cli")
+    return False, {
+        "speech": "tts.probe.reason.no_speech",
+        "say": "tts.probe.reason.no_say",
+        "sapi": "tts.probe.reason.no_sapi",
+        "espeak": "tts.probe.reason.no_espeak",
+    }.get(n, "tts.probe.reason.unknown")
+
+
+def no_backend_message(platform: str | None = None) -> str:
+    """auto 没有任何可用后端时的报错文本（含平台化下一步）。"""
+    plat = (platform if platform is not None else _platform())
+    if plat.startswith("win"):
+        extra = "Windows 可使用系统语音（引擎选 sapi）或安装 Piper（设置 → 语音）"
+    elif plat == "darwin":
+        extra = "请检查系统是否提供 say/afconvert，或改用 Piper / OpenAI 兼容 TTS（设置 → 语音）"
+    else:
+        extra = "可安装 espeak-ng，或配置 Piper / OpenAI 兼容 TTS（设置 → 语音）"
+    return f"朗读未启用：没有找到可用的语音后端。{extra}"
+
+
+def merge_form_cfg(saved: dict, form: dict) -> dict:
+    """试听/探测用：把设置页表单里的 TTS_* 值覆盖到已保存配置上。"""
+    out = dict(saved or {})
+    for k, v in (form or {}).items():
+        if str(k).startswith("TTS_"):
+            out[k] = v
+    return out
 
 
 def resolve_backend(cfg: dict, *, refresh: bool = False) -> tuple[str, list[str]]:
@@ -405,7 +560,8 @@ def resolve_backend(cfg: dict, *, refresh: bool = False) -> tuple[str, list[str]
             and now - float(_PROBE_CACHE.get("ts", 0)) < _PROBE_TTL):
         return _PROBE_CACHE["primary"], list(_PROBE_CACHE["available"])
     probes = {"openai": _probe_openai, "speech": _probe_speech,
-              "piper": _probe_piper, "say": _probe_say}
+              "piper": _probe_piper, "say": _probe_say,
+              "sapi": _probe_sapi, "espeak": _probe_espeak}
     order_raw = str(cfg.get("TTS_AUTO_ORDER") or "").strip()
     order = [x.strip().lower() for x in order_raw.split(",") if x.strip()] if order_raw else list(AUTO_ORDER)
     available: list[str] = []
@@ -430,6 +586,10 @@ def _synth_for(engine: str, spoken: str, cfg: dict, cache_dir: Path, tmp: Path) 
         return _synth_piper(spoken, cfg, cache_dir, tmp)
     if engine == "say":
         return _synth_say(spoken, cfg, cache_dir, tmp)
+    if engine == "sapi":
+        return _synth_sapi(spoken, cfg, cache_dir, tmp)
+    if engine == "espeak":
+        return _synth_espeak(spoken, cfg, cache_dir, tmp)
     raise TTSError(f"未知语音引擎：{engine}")
 
 
@@ -454,6 +614,10 @@ def _cache_key(spoken: str, cfg: dict, resolved: str = "") -> str:
                   str(cfg.get("TTS_PIPER_ARGS") or "")]
     elif engine == "say":
         parts += [str(cfg.get("TTS_SAY_VOICE") or "")]
+    elif engine == "sapi":
+        parts += [str(cfg.get("TTS_SAPI_VOICE") or "")]
+    elif engine == "espeak":
+        parts += [str(cfg.get("TTS_ESPEAK_VOICE") or "")]
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
@@ -465,9 +629,9 @@ def synthesize_with_backend(text: str, cfg: dict, cache_dir: Path) -> tuple[Path
     if engine == "auto":
         primary, available = resolve_backend(cfg)
         if not available:
-            raise TTSError("朗读未启用：没有找到可用的语音后端（设置 → 语音）")
+            raise TTSError(no_backend_message())
         candidates = [primary] + [x for x in available if x != primary]
-    elif engine in ("speech", "openai", "piper", "say"):
+    elif engine in ("speech", "openai", "piper", "say", "sapi", "espeak"):
         candidates = [engine]
     else:
         raise TTSError("朗读未启用（设置 → 语音）")

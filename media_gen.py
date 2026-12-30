@@ -34,6 +34,9 @@ _VIDEO_MODEL_FILES = {
 }
 DEFAULT_VIDEO_CLIP = "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
 DEFAULT_VIDEO_VAE = "wan_2.1_vae.safetensors"
+DEFAULT_IMAGE_TIMEOUT = 600
+DEFAULT_VIDEO_TIMEOUT = 3600
+DEFAULT_AUDIO_TIMEOUT = 1200
 
 
 class MediaError(RuntimeError):
@@ -616,7 +619,7 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
     key = (api_key or "").strip()
     auth = {"Authorization": f"Bearer {key}"} if key and key != "local" else {}
     if timeout is None:
-        timeout = 600
+        timeout = DEFAULT_AUDIO_TIMEOUT
     # WAV 由 soundfile 直接写出，不依赖系统 ffmpeg（MP3/AAC/Opus 需要 ffmpeg）
     payload = {"prompt": prompt, "audio_format": "wav"}
     if model:
@@ -652,14 +655,14 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
     if on_progress:
         on_progress(f"ACE-Step 已提交任务 {task_id[:10]}")
 
-    deadline = time.monotonic() + float(timeout or 600)
+    deadline = time.monotonic() + float(timeout or DEFAULT_AUDIO_TIMEOUT)
     ref = ""
     fails = 0
     while True:
         if cancel is not None and getattr(cancel, "is_set", lambda: False)():
             raise MediaError("media.err.cancelled")
         if time.monotonic() > deadline:
-            raise MediaError("media.err.timeout", seconds=int(timeout or 600))
+            raise MediaError("media.err.timeout", seconds=int(timeout or DEFAULT_AUDIO_TIMEOUT))
         try:
             raw = _req(base + "/query_result", {"task_id_list": [task_id]},
                        headers=auth, timeout=30)
@@ -716,6 +719,110 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
     return dest
 
 
+class _ProbeNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_PROBE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _ProbeNoRedirect())
+
+
+def _valid_http_url(base: str) -> bool:
+    try:
+        u = urllib.parse.urlsplit(str(base or ""))
+    except Exception:
+        return False
+    return u.scheme in ("http", "https") and bool(u.hostname)
+
+
+def _probe_http(url: str, method: str = "GET", payload: dict | None = None,
+                timeout: float = 1.5) -> tuple[int, bytes]:
+    """只读 HTTP 探针：不走系统代理、不跟随重定向；HTTP 错误码也作为结果返回。"""
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", "localharness-media-probe")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with _PROBE_OPENER.open(req, timeout=timeout) as r:
+            return int(getattr(r, "status", 200) or 200), r.read(65536)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(65536)
+        except Exception:
+            body = b""
+        return int(e.code or 0), body
+
+
+def probe_media(base: str, timeout: float = 1.5) -> dict:
+    """探测图片/视频媒体接口（只读，不发送 API key）。
+
+    返回 {"ok": bool, "kind": "comfyui"|"openai"|"", "detail": str}。
+    """
+    b = (base or "").strip().rstrip("/")
+    if not _valid_http_url(b):
+        return {"ok": False, "kind": "", "detail": "invalid url"}
+    try:
+        code, body = _probe_http(b + "/system_stats", timeout=timeout)
+        if code == 200:
+            try:
+                obj = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) and ("system" in obj or "devices" in obj):
+                sysinfo = obj.get("system") if isinstance(obj.get("system"), dict) else {}
+                return {"ok": True, "kind": "comfyui",
+                        "detail": str(sysinfo.get("comfyui_version") or "")}
+    except Exception as e:
+        error_log.swallow("media_gen.probe_media.system_stats", e)
+    try:
+        code, body = _probe_http(b + "/models", timeout=timeout)
+        if code in (401, 403):
+            return {"ok": True, "kind": "openai", "detail": "auth"}
+        if 200 <= code < 300:
+            try:
+                obj = json.loads(body.decode("utf-8", "replace") or "{}")
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+                return {"ok": True, "kind": "openai", "detail": ""}
+            return {"ok": True, "kind": "openai", "detail": "http"}
+        return {"ok": False, "kind": "", "detail": f"HTTP {code}"}
+    except Exception as e:
+        return {"ok": False, "kind": "", "detail": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def probe_acestep(base: str, timeout: float = 1.5) -> dict:
+    """探测 ACE-Step REST 服务（只读查询）：HTTP 有应答即视为服务在监听。
+
+    返回 {"ok": bool, "detail": "acestep"|"HTTP n"|错误原因}。
+    """
+    b = (base or "").strip().rstrip("/")
+    if not _valid_http_url(b):
+        return {"ok": False, "detail": "invalid url"}
+    try:
+        code, body = _probe_http(b + "/query_result", method="POST",
+                                 payload={"task_id": "probe"}, timeout=timeout)
+    except Exception as e:
+        return {"ok": False, "detail": f"{type(e).__name__}: {str(e)[:120]}"}
+    looks = False
+    try:
+        obj = json.loads(body.decode("utf-8", "replace") or "{}")
+        looks = isinstance(obj, dict) and any(k in obj for k in ("data", "code", "error"))
+    except Exception:
+        looks = False
+    return {"ok": True, "detail": "acestep" if looks else f"HTTP {code}"}
+
+
+def media_kind_available(kind: str, model: str) -> bool:
+    """直接生成面板的类型可用性：i2i 只有 Chroma 模型能用。"""
+    k = (kind or "").strip().lower()
+    if k == "i2i":
+        return _is_chroma(model or "")
+    return k in ("image", "video", "i2v", "audio")
+
+
 def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              prompt: str, image: Path | None = None, width: int = 0,
              height: int = 0, length: int = 33, steps: int = 0, seed: int | None = None,
@@ -746,7 +853,8 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
             duration=float(audio_duration or 0),
             steps=int(steps or 0), seed=seed,
             out_dir=out_dir, on_progress=on_progress,
-            cancel=cancel, timeout=timeout)
+            cancel=cancel,
+            timeout=timeout if timeout is not None else DEFAULT_AUDIO_TIMEOUT)
     if kind in ("video", "i2v") and (video_base or "").strip():
         base = video_base.strip()
     if not base:
@@ -763,7 +871,12 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
     if seed is None:
         seed = int(time.time()) % 2_000_000_000
     if timeout is None:
-        timeout = 3600 if kind in ("video", "i2v") else 600
+        if kind in ("video", "i2v"):
+            timeout = DEFAULT_VIDEO_TIMEOUT
+        elif kind == "audio":
+            timeout = DEFAULT_AUDIO_TIMEOUT
+        else:
+            timeout = DEFAULT_IMAGE_TIMEOUT
     chroma = _is_chroma(model)
     if chroma:
         # Chroma 9B 未蒸馏，1024² 在 24G Mac 上要十几分钟，别被默认 600s 误杀

@@ -127,12 +127,16 @@ DEFAULTS = {
     "MEDIA_OPENAI_STATUS_PATH": "/videos",
     "MEDIA_IMAGE_TIMEOUT": "600",       # 图片生成超时（秒）
     "MEDIA_VIDEO_TIMEOUT": "3600",      # 视频生成超时（秒）
+    "MEDIA_AUDIO_TIMEOUT": "1200",      # 音乐生成超时（秒）
     # 后端控制台（设置 → 后端）：只按声明好的命令启停，不内置任何服务
     "MEDIA_SLEEP_LLM": "0",             # 1 = 提交媒体任务前卸载本地模型，任务结束（含失败/取消）后唤醒
     "HARNESS_ALLOW_BACKEND": "0",       # 1 = 注册 backend_control（启停 ComfyUI 等，每条需 GUI 确认）
     "BACKEND_COMFY_ROOT": "",           # ComfyUI 目录；留空自动探测 ~/ComfyUI 等
     "BACKEND_COMFY_START": "",          # 可选：自定义启动命令（空格分隔，不经 shell）
     "BACKEND_COMFY_STOP": "",           # 可选：自定义停止命令
+    "BACKEND_ACESTEP_ROOT": "",         # ACE-Step 1.5 目录；留空自动探测 ~/ACE-Step-1.5 等
+    "BACKEND_ACESTEP_START": "",        # 可选：自定义启动命令（空格分隔，不经 shell）
+    "BACKEND_ACESTEP_STOP": "",         # 可选：自定义停止命令
     "BACKEND_LLM_START": "",            # 可选：默认 lms server start
     "BACKEND_LLM_STOP": "",             # 可选：默认 lms server stop
     "BACKEND_LLM_UNLOAD_CMD": "",       # 可选：默认 lms unload --all
@@ -140,8 +144,8 @@ DEFAULTS = {
     "BACKEND_TTS_START": "",            # 可选：仅 TTS_ENGINE=openai 时生效
     "BACKEND_TTS_STOP": "",
     # 语音合成（朗读）：auto 自动探测后端，或手动指定 speech/openai/piper/say
-    "TTS_ENGINE": "auto",               # auto | off | speech | openai | piper | say
-    "TTS_AUTO_PREFER": "auto",          # auto 首选后端（auto/speech/openai/piper/say）
+    "TTS_ENGINE": "auto",               # auto | off | speech | openai | piper | say | sapi | espeak
+    "TTS_AUTO_PREFER": "auto",          # auto 首选后端（auto/speech/openai/piper/say/sapi/espeak）
     "TTS_AUTO_ORDER": "",               # auto 探测顺序（逗号分隔，留空用默认）
     "TTS_CLI": "speech",                # speech 引擎：speech-swift CLI（PATH 或绝对路径）
     "TTS_SPEECH_ENGINE": "cosyvoice",   # speech-swift 内部引擎：cosyvoice/qwen3/kokoro/...
@@ -160,6 +164,8 @@ DEFAULTS = {
     "TTS_PIPER_MODEL": "",              # piper 引擎：.onnx 模型路径（必填）
     "TTS_PIPER_ARGS": "",               # piper 引擎：额外参数（原样传给 piper）
     "TTS_SAY_VOICE": "Tingting",        # say 引擎：系统嗓音名
+    "TTS_SAPI_VOICE": "",               # Windows SAPI 引擎：嗓音名（留空=系统默认）
+    "TTS_ESPEAK_VOICE": "",             # espeak-ng 引擎：嗓音/语言（如 cmn / en-us，留空=默认）
     "TTS_AUTO_READ": "0",               # 1 = 自动朗读新回复
     "TTS_MAX_CHARS": "1500",            # 单次朗读的最大字符数
 }

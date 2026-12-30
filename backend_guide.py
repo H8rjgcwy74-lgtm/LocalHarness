@@ -36,6 +36,9 @@ ENGINES: tuple[dict, ...] = (
     {"id": "comfyui", "name": "ComfyUI", "group": "media",
      "url": "https://github.com/comfyanonymous/ComfyUI", "repo": "",
      "fill_field": "MEDIA_BASE_URL"},
+    {"id": "acestep", "name": "ACE-Step 1.5", "group": "media",
+     "url": "https://github.com/ACE-Step/ACE-Step-1.5", "repo": "",
+     "fill_field": "MEDIA_AUDIO_BASE_URL"},
 )
 
 # 当前平台可复制的安装命令；没有合适命令的平台留空（只给官方链接）。
@@ -62,6 +65,11 @@ INSTALL_COMMANDS: dict[str, dict[str, str]] = {
         "darwin": "git clone https://github.com/comfyanonymous/ComfyUI",
         "win32": "git clone https://github.com/comfyanonymous/ComfyUI",
         "linux": "git clone https://github.com/comfyanonymous/ComfyUI",
+    },
+    "acestep": {
+        "darwin": "git clone https://github.com/ACE-Step/ACE-Step-1.5",
+        "win32": "git clone https://github.com/ACE-Step/ACE-Step-1.5",
+        "linux": "git clone https://github.com/ACE-Step/ACE-Step-1.5",
     },
 }
 
@@ -308,12 +316,58 @@ def _installed_comfyui(vals: dict) -> str:
     return _first_existing(cands)
 
 
+def _probe_acestep(vals: dict) -> tuple[bool, str]:
+    """ACE-Step REST（acestep-api）只认本机地址，HTTP 有应答即视为在监听。"""
+    cands: list[str] = []
+    configured = str(vals.get("MEDIA_AUDIO_BASE_URL") or "").strip()
+    if configured and is_local_url(configured):
+        cands.append(configured.rstrip("/"))
+    cands.append("http://127.0.0.1:8001")
+    for base in _dedupe(cands):
+        try:
+            import media_gen
+            ok = bool(media_gen.probe_acestep(base, timeout=_PROBE_TIMEOUT).get("ok"))
+        except Exception:
+            ok = False
+        if ok:
+            return True, base
+    return False, ""
+
+
+def _installed_acestep(vals: dict) -> str:
+    home = Path.home()
+    cands: list = []
+    root = str(vals.get("BACKEND_ACESTEP_ROOT") or "").strip()
+    if root:
+        cands.append(root)
+    cands += ["~/ACE-Step-1.5", "~/ACE-Step1.5", "~/ace-step",
+              "~/Documents/ACE-Step-1.5", "~/Documents/ACE-Step1.5"]
+    for cand in cands:
+        try:
+            p = Path(os.path.expanduser(str(cand)))
+            if p.is_dir() and ((p / "pyproject.toml").is_file()
+                               or (p / "acestep").is_dir()
+                               or (p / "acestep-api").exists()):
+                return str(p)
+        except Exception:
+            continue
+    for w in ("~/ai-models/ACE-Step1.5", "~/ai-models/ACE-Step-1.5"):
+        try:
+            p = Path(os.path.expanduser(w))
+            if p.is_dir():
+                return str(p)
+        except Exception:
+            continue
+    return ""
+
+
 _PROBE_FUNCS = {
     "lmstudio": _probe_lmstudio,
     "ollama": _probe_ollama,
     "llamacpp": _probe_llamacpp,
     "vllm": _probe_vllm,
     "comfyui": _probe_comfyui,
+    "acestep": _probe_acestep,
 }
 _INSTALLED_FUNCS = {
     "lmstudio": _installed_lmstudio,
@@ -321,6 +375,7 @@ _INSTALLED_FUNCS = {
     "llamacpp": _installed_llamacpp,
     "vllm": _installed_vllm,
     "comfyui": _installed_comfyui,
+    "acestep": _installed_acestep,
 }
 
 
