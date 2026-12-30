@@ -11990,7 +11990,8 @@ class SpeechAutoTests(Base):
         @contextlib.contextmanager
         def probe(**over):
             d = {"_probe_speech": False, "_probe_piper": False,
-                 "_probe_say": False, "_probe_openai": False}
+                 "_probe_say": False, "_probe_openai": False,
+                 "_probe_sapi": False, "_probe_espeak": False}
             d.update(over)
             with contextlib.ExitStack() as st:
                 for k, v in d.items():
@@ -12999,7 +13000,8 @@ class MediaVoiceSmartTests(Base):
         self.assertTrue(r["ok"])
         state = ws / sm.SEED_STATE_NAME
         self.assertTrue(state.is_file())
-        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
         self.assertIn(state.resolve(), hc._forbidden_roots(ws))
 
     # ---------- TTS 后端状态语义 ----------
@@ -13269,7 +13271,8 @@ class MediaVoiceSmartTests(Base):
         self.assertTrue(ui_prefs.save(self.ws, {"media_kind": "video"}))
         self.assertEqual(ui_prefs.load(self.ws)["media_kind"], "video")
         p = self.ws / ui_prefs.NAME
-        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
         p.write_text("{broken", encoding="utf-8")
         self.assertEqual(ui_prefs.load(self.ws), {})
 

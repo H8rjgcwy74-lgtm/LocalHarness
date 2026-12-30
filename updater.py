@@ -856,6 +856,22 @@ def _version_from_tree(root: Path) -> str:
         return ""
 
 
+def _rmtree_retry(path: Path, attempts: int = 5, delay: float = 0.08) -> None:
+    """Windows 上刚解压的文件可能被杀软/索引短暂占用，删除失败时重试几次。"""
+    for i in range(max(1, attempts)):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as e:
+            if i + 1 >= attempts:
+                _swallow("rmtree staging", e)
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(delay * (i + 1))
+
+
 def prepare_update(channel: str, status: dict, info: dict | None = None, *,
                    updates_dir=None, progress=None, cancel=None,
                    opener=None, download_url=None) -> dict:
@@ -908,7 +924,7 @@ def prepare_update(channel: str, status: dict, info: dict | None = None, *,
     stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     staging_base = updates_dir / "staging" / f"{sha[:12]}-{stamp}"
     if staging_base.exists():
-        shutil.rmtree(staging_base, ignore_errors=True)
+        _rmtree_retry(staging_base)
     staging_base.mkdir(parents=True, exist_ok=True)
     try:
         staged_root = safe_extract_zip(archive, staging_base,
@@ -927,7 +943,7 @@ def prepare_update(channel: str, status: dict, info: dict | None = None, *,
             status["version"] = staged_version
             status["display_version"] = app_meta.display_version(staged_version)
     except BaseException:
-        shutil.rmtree(staging_base, ignore_errors=True)
+        _rmtree_retry(staging_base)
         raise
     source_root = str(info.get("source_root") or "")
     if source_root:
