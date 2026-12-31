@@ -5455,7 +5455,8 @@ class ConfigHelperTests(unittest.TestCase):
     def test_local_max_tokens_blank_follows_server_and_legacy_migration(self):
         import config_store as cs
         self.assertEqual(cs.DEFAULTS["LOCAL_MAX_TOKENS"], "")
-        self.assertEqual(cs.DEFAULTS["CONFIG_SCHEMA_VERSION"], "2")
+        self.assertEqual(cs.DEFAULTS["CONFIG_SCHEMA_VERSION"], "3")
+        self.assertEqual(cs.DEFAULTS["HARNESS_POISON_REVIEW_TIMEOUT"], "120")
         for raw in ("", "  ", "0", "-5", "abc"):
             self.assertIsNone(cs.local_max_tokens({"LOCAL_MAX_TOKENS": raw}), raw)
         self.assertEqual(cs.local_max_tokens({"LOCAL_MAX_TOKENS": "2048"}), 2048)
@@ -5472,7 +5473,7 @@ class ConfigHelperTests(unittest.TestCase):
                 self.assertIsNone(cs.local_max_tokens(vals))
                 cs.save_values(vals, str(path))
                 text = path.read_text(encoding="utf-8")
-                self.assertIn("CONFIG_SCHEMA_VERSION=2", text)
+                self.assertIn("CONFIG_SCHEMA_VERSION=3", text)
                 self.assertIn("LOCAL_MAX_TOKENS=\n", text)
                 # 已保存新格式后，显式填 8192 不再被当作旧默认迁移
                 vals2 = cs.read_values(str(path))
@@ -5484,6 +5485,17 @@ class ConfigHelperTests(unittest.TestCase):
                 path.write_text("LOCAL_MAX_TOKENS=4096\n", encoding="utf-8")
                 self.assertEqual(
                     cs.read_values(str(path)).get("LOCAL_MAX_TOKENS"), "4096")
+                # 旧默认观察员超时 5 秒迁移为 120；保存新版本后显式 5 秒仍生效
+                path.write_text("CONFIG_SCHEMA_VERSION=2\n"
+                                "HARNESS_POISON_REVIEW_TIMEOUT=5\n",
+                                encoding="utf-8")
+                vals3 = cs.read_values(str(path))
+                self.assertEqual(vals3.get("HARNESS_POISON_REVIEW_TIMEOUT"), "120")
+                path.write_text("CONFIG_SCHEMA_VERSION=3\n"
+                                "HARNESS_POISON_REVIEW_TIMEOUT=5\n",
+                                encoding="utf-8")
+                self.assertEqual(cs.read_values(str(path)).get(
+                    "HARNESS_POISON_REVIEW_TIMEOUT"), "5")
         finally:
             for k, v in old_env.items():
                 if v is None:
@@ -8176,9 +8188,19 @@ class PoisonGuardTests(Base):
         self.assertEqual(captured.get("auth"), "Bearer review-key")
         self.assertEqual(captured.get("body", {}).get("model"), "review-model")
         self.assertEqual(captured.get("body", {}).get("temperature"), 0)
+        self.assertNotIn("max_tokens", captured.get("body", {}))
         msgs = captured.get("body", {}).get("messages") or []
         self.assertEqual([m.get("role") for m in msgs], ["system", "user"])
         self.assertIn("review-model", str(captured))
+
+    def test_review_timeout_default_and_clamp(self):
+        import poison_guard as pg
+        guard = pg.PoisonGuard(self.ws)
+        self.assertEqual(guard._timeout({}), 120.0)
+        self.assertEqual(guard._timeout({"HARNESS_POISON_REVIEW_TIMEOUT": "15"}), 15.0)
+        self.assertEqual(guard._timeout({"HARNESS_POISON_REVIEW_TIMEOUT": "9999"}), 600.0)
+        self.assertEqual(guard._timeout({"HARNESS_POISON_REVIEW_TIMEOUT": "0"}), 1.0)
+        self.assertEqual(guard._timeout({"HARNESS_POISON_REVIEW_TIMEOUT": "bad"}), 120.0)
 
     def test_source_helpers_for_tasks_and_descriptions(self):
         import poison_guard as pg

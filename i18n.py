@@ -498,7 +498,7 @@ TEXT: dict[str, dict[str, str]] = {
     "perm.poison_guard_hint": {"zh": "默认开启。受守卫动作执行前由观察员判断是否被不可信内容诱导（普通文件读写不调用）；命中升级为红色警告，结果仅作提示。",
                                "en": "On by default. Before guarded actions, the observer checks for induction by untrusted content (ordinary file reads/writes do not call it); a hit upgrades the prompt to a red warning. The verdict is advisory only."},
     "field.poison_reviewer": {"zh": "观察员后端", "en": "Observer backend"},
-    "field.poison_timeout": {"zh": "评审超时（秒）", "en": "Review timeout (s)"},
+    "field.poison_timeout": {"zh": "评审超时（秒，1–600）", "en": "Review timeout (s, 1–600)"},
     "field.poison_base_url": {"zh": "专用端点", "en": "Dedicated URL"},
     "field.poison_model": {"zh": "专用模型", "en": "Dedicated model"},
     "field.poison_api_key": {"zh": "评审 Key", "en": "Reviewer key"},

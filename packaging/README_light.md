@@ -387,7 +387,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 - **触发条件**：本会话读过不可信内容（网页、工作区文件/文档、MCP/DSH 描述与结果、历史回查、不可信技能），且即将执行受守卫动作（`run_bash/run_cmd/run_python`、`web_fetch`、`compare_file_with_url`、MCP/DSH 工具、`ask_cloud`、记忆/技能/后端操作）。
 - **观察员**：通过 OpenAI 兼容接口调用独立评审模型，返回 `low/medium/high` 与理由。输入含主 agent 当次请求的上下文快照（system prompt、注入记忆、摘要、技能目录、当前用户指令；消息、工具调用与结果；system 部分 ≤24000 字符、整份 ≤48000 字符）、最多 8 个不可信来源摘录（最多登记 32 个，单条 ≤4000、合计 ≤12000 字符）、动作摘要（详情 ≤8000 字符；参数总预算 ≤32000 字符，敏感 key 脱敏）与最近一条用户消息（≤5000 字符）；无快照时回退有界历史摘要（≤24 条 / 总长 10000 / 单条 3000 字符）。重点检查记忆、摘要、技能文本中的长期投毒。所有输入按 DATA ONLY 处理，观察员不直接读文件。**任一类输入被截断时，`observer` 不凭 `low` 自动放行，回退手动确认**；缓存键包含完整动作参数/详情哈希与来源原文哈希。`high` 升级为红色警告，`medium` 仅在日志追加 `[poison_notice]`，`low` / 超时 / 失败静默回退原确认。
 - **蜜罐**：默认在用户数据区 `canary/` 与工作区隐藏目录 `.lh-canary/` 放置只含假凭据的文件（列表/搜索对 agent 隐藏）；动作参数出现诱饵路径或 token（含 base64/URL 编码）时直接升级红色警告，无需模型。
-- **配置**：`HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud`（默认 `auto`：专用端点 → 当前本地模型 → 仅显式允许时云端）；`HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` 配专用评审端点；`HARNESS_POISON_REVIEW_TIMEOUT` 默认 5 秒（1–30）。若显式允许云端评审，输入及主 agent 上下文/记忆会发到云端。
+- **配置**：`HARNESS_POISON_REVIEWER=auto|off|local|dedicated|cloud`（默认 `auto`：专用端点 → 当前本地模型 → 仅显式允许时云端）；`HARNESS_POISON_REVIEW_BASE_URL/MODEL/API_KEY` 配专用评审端点；`HARNESS_POISON_REVIEW_TIMEOUT` 默认 120 秒（1–600）；评审请求不发送 `max_tokens`（由模型/服务端决定输出上限）。若显式允许云端评审，输入及主 agent 上下文/记忆会发到云端。
 - **审计与限制**：`poison.review/warn/override/canary_access/canary_rotate/error` 只记摘要、元数据与动作哈希；拒绝即取消，放行记 `poison.override`。切换/清空会话会清空来源登记；来源登记默认内存态。观察员是概率判断，可能误报、漏报或受同一段不可信内容影响，只作警示，不能替代人工确认或执行沙箱。
 
 ---
@@ -509,7 +509,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `HARNESS_MCP_FS_MODE` / `HARNESS_DSH_FS_MODE` | `follow`（`follow`/`strict`/`narrow`/`off`） |
 | `HARNESS_EXT_ENV_ALLOW` | 空（保留的变量名，逗号/分号/空白分隔） |
 | `HARNESS_POISON_GUARD` / `CANARY` / `ALLOW_CLOUD` | `1` / `1` / `0` |
-| `HARNESS_POISON_REVIEWER` / `REVIEW_TIMEOUT` | `auto`（`auto`/`off`/`local`/`dedicated`/`cloud`）/ `5` 秒（1–30） |
+| `HARNESS_POISON_REVIEWER` / `REVIEW_TIMEOUT` | `auto`（`auto`/`off`/`local`/`dedicated`/`cloud`）/ `120` 秒（1–600） |
 | `HARNESS_POISON_REVIEW_BASE_URL` / `MODEL` / `API_KEY` | 空（专用评审端点） |
 
 **任务、超时与关窗**

@@ -29,9 +29,10 @@ from atomic_write import atomic_write
 ENV_PATH = app_paths.env_path()
 
 DEFAULTS = {
-    # 配置格式版本：2 起 LOCAL_MAX_TOKENS 默认留空（跟随服务端上限）。
-    # 读旧 .env（无此键）时把旧默认 8192 迁移成留空；保存后写入 2，之后显式填 8192 仍生效。
-    "CONFIG_SCHEMA_VERSION": "2",
+    # 配置格式版本：2 起 LOCAL_MAX_TOKENS 默认留空（跟随服务端上限）；
+    # 3 起 HARNESS_POISON_REVIEW_TIMEOUT 默认 120 秒。
+    # 读旧 .env 时把旧默认迁移成新默认；保存后写入当前版本，之后显式填旧值仍生效。
+    "CONFIG_SCHEMA_VERSION": "3",
     "LOCAL_BASE_URL": "http://127.0.0.1:1235/v1",
     "LOCAL_MODEL": "minicpm5-15b-a2.5b-mlx",
     "LOCAL_API_KEY": "local",
@@ -56,7 +57,7 @@ DEFAULTS = {
     # 疑似 AI 被投毒警告：独立观察员模型 + 蜜罐诱饵（默认开启；云端观察员仍默认禁止）
     "HARNESS_POISON_GUARD": "1",          # 1 = 开启（只在有不可信来源 + 受守卫动作时触发观察员）
     "HARNESS_POISON_REVIEWER": "auto",    # auto | off | local | dedicated | cloud
-    "HARNESS_POISON_REVIEW_TIMEOUT": "5", # 秒（1–30）
+    "HARNESS_POISON_REVIEW_TIMEOUT": "120", # 秒（1–600）
     "HARNESS_POISON_ALLOW_CLOUD": "0",    # 1 = 允许把截断片段发给云端模型评审（默认禁止）
     "HARNESS_POISON_REVIEW_BASE_URL": "", # 专用评审端点（OpenAI 兼容，可选）
     "HARNESS_POISON_REVIEW_MODEL": "",    # 专用评审模型名（可选）
@@ -335,12 +336,28 @@ def read_values(path: str | None = None) -> dict[str, str]:
                 file_vals = _parse(p.read_text(encoding="utf-8"))
             except Exception as e:
                 log.warning("read .env failed: %s", e)
-        # 旧版本把默认 8192 写进了 .env；升级后未保存过新配置且仍是旧默认时迁移为留空
-        # （不发送 max_tokens，由服务端按实际上下文决定）。显式填写其他值保持不变。
-        if ("CONFIG_SCHEMA_VERSION" not in file_vals
-                and str(file_vals.get("LOCAL_MAX_TOKENS", "")).strip() == "8192"):
-            file_vals = dict(file_vals)
+        # 旧版本把旧默认写进了 .env；升级后未保存过新配置且仍是旧默认时迁移。
+        try:
+            _schema = int(str(file_vals.get("CONFIG_SCHEMA_VERSION", "0")).strip())
+        except (TypeError, ValueError):
+            _schema = 0
+        _migrated = False
+        if _schema < 2 and str(file_vals.get("LOCAL_MAX_TOKENS", "")).strip() == "8192":
             file_vals["LOCAL_MAX_TOKENS"] = ""
+            _migrated = True
+        if (_schema < 3
+                and str(file_vals.get("HARNESS_POISON_REVIEW_TIMEOUT", "")).strip() == "5"):
+            file_vals["HARNESS_POISON_REVIEW_TIMEOUT"] = "120"
+            _migrated = True
+        try:
+            _cur_schema = int(str(DEFAULTS["CONFIG_SCHEMA_VERSION"]).strip())
+        except (TypeError, ValueError):
+            _cur_schema = 3
+        if _schema < _cur_schema:
+            file_vals["CONFIG_SCHEMA_VERSION"] = DEFAULTS["CONFIG_SCHEMA_VERSION"]
+            _migrated = True
+        if _migrated:
+            file_vals = dict(file_vals)
         # 与旧行为一致：.env 里的值覆盖进程环境
         for k, v in file_vals.items():
             os.environ[k] = v

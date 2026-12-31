@@ -788,10 +788,10 @@ class PoisonGuard:
 
     def _timeout(self, vals: dict) -> float:
         try:
-            n = float(str(vals.get("HARNESS_POISON_REVIEW_TIMEOUT", "5")).strip())
+            n = float(str(vals.get("HARNESS_POISON_REVIEW_TIMEOUT", "120")).strip())
         except Exception:
-            n = 5.0
-        return max(1.0, min(30.0, n))
+            n = 120.0
+        return max(1.0, min(600.0, n))
 
     def _http_chat(self, endpoint: dict, messages: list[dict], timeout: float) -> str:
         base = str(endpoint.get("base_url") or "").rstrip("/")
@@ -800,7 +800,7 @@ class PoisonGuard:
             "model": endpoint.get("model") or "",
             "messages": messages,
             "temperature": 0,
-            "max_tokens": 300,
+            # 不发送 max_tokens：由服务端/模型决定输出上限（思考模型需要完整预算）。
             "stream": False,
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
