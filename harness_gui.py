@@ -9001,8 +9001,26 @@ class HarnessGUI:
         if not seg:
             return
         before = self.chat.index("end-1c")
+        trail = len(seg) - len(seg.rstrip("\n"))
         self._insert_md(seg, "bubble_agent", "agent")
         after = self.chat.index("end-1c")
+        # md_render.parse 会去掉块尾换行；流式分块渲染必须补回原块的尾部换行，
+        # 否则相邻已完结块会首尾粘连成一大段（代码块/表格自带行尾换行不重复补）。
+        if trail > 0:
+            existing = 0
+            while existing < trail:
+                try:
+                    ch = self.chat.get(f"{after}-{existing + 1}c",
+                                       f"{after}-{existing}c")
+                except Exception:
+                    ch = ""
+                if ch != "\n":
+                    break
+                existing += 1
+            if existing < trail:
+                self.chat.insert("end", "\n" * (trail - existing),
+                                 (st["tag"], "bubble_agent", "agent"))
+                after = self.chat.index("end-1c")
         if before != after:
             self.chat.tag_add(st["tag"], before, after)
 

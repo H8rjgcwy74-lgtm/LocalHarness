@@ -14017,6 +14017,30 @@ class ChatRenderPerfTests(unittest.TestCase):
         finally:
             self._teardown(root, ws)
 
+    def test_stream_preserves_paragraph_newlines(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            sid = gui._viewed_sid()
+            # 逐块到达：每块以空行结束，必须保留块间空行而不是首尾粘连
+            gui._apply_view_event(sid, "stream", "第一段**加粗**文字。\n\n")
+            root.update()
+            gui._apply_view_event(sid, "stream", "第二段正文。\n\n")
+            root.update()
+            gui._apply_view_event(sid, "stream", "第三段收尾。")
+            gui._apply_view_event(sid, "answer",
+                                  "第一段**加粗**文字。\n\n第二段正文。\n\n第三段收尾。")
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertIn("文字。\n\n第二段正文。\n\n第三段收尾。", txt)
+            self.assertNotIn("文字。第二段", txt)
+        finally:
+            self._teardown(root, ws)
+
     def test_stream_tools_and_fallback_mismatch(self):
         if _SKIP_GUI:
             self.skipTest("HARNESS_SKIP_GUI=1")
