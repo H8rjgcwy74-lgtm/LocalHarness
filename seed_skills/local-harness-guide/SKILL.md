@@ -35,12 +35,17 @@ author: System Origin
 ## UI map
 - Sidebar tabs: Chat (对话) / Skills (技能) / Settings (设置) / Security (安全) / Tasks (任务).
 - Settings (设置): Model (模型: local + cloud model, each Base URL has a Check button and the model
-  field suggests the server's chat model list) / Context (上下文: auto-compaction,
-  history lookup) / Media (媒体: ComfyUI or OpenAI-compatible media, ACE-Step music,
+  field suggests the server's chat model list; for the local model, Max tokens left blank — the
+  default — omits the parameter so the server's real limit applies, a positive number caps one
+  response, and Check also reports the LM Studio loaded context) / Context (上下文: auto-compaction,
+  history lookup; the context window auto-follows the detected local model context and falls back
+  to the manual value; the sidebar context percentage is an estimate that includes system/tool
+  overhead) / Media (媒体: ComfyUI or OpenAI-compatible media, ACE-Step music,
   timeouts for generation) / Timeouts (超时) / Voice (语音: TTS engine and backend) /
   Backends (后端: LM Studio / Ollama / llama.cpp / vLLM / ComfyUI / ACE-Step console, "get a local backend").
 - Security (安全): Permissions (权限) / Plugins (插件: MCP & DSH) / Hooks (钩子: reminder
-  hooks and the built-in safety hook) / Monitoring (监控: poison observer and canary decoys) /
+  hooks and the built-in safety hook) / Monitoring (监控: poison observer, review timeout
+  default 120 s (1–600 adjustable), and canary decoys) /
   Logs (日志: audit log viewer, verification and export) / Updates & maintenance (更新与维护).
 - Chat: Enter sends, Shift+Enter newline; Stop interrupts the current turn; tick
   "直接生成媒体" (direct media) to skip the model and submit a media task (the type menu
@@ -84,9 +89,11 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
   AppContainer / restricted token. If the sandbox cannot start, `HARNESS_SANDBOX_FALLBACK`
   decides: `confirm` (default, fall back to per-call confirmation) or `fail` (refuse).
 - Blocked before confirmation: the keyword gate (default `.env,sk-`, configurable in
-  Permissions) and "禁止访问的文件夹" (always win). Blocked actions show a visible warning and
-  write an audit entry — that is expected. Explain what was blocked and which setting the user
-  could change (for example add a folder to 沙箱额外授权文件夹, never credential dirs like `~/.ssh`).
+  Permissions) and "禁止访问的文件夹" (always visible and enforced at every sandbox mode). The
+  sandbox selector only shows/hides "沙箱额外授权文件夹" (shown in strict, hidden in narrow/off).
+  Blocked actions show a visible warning and write an audit entry — that is expected. Explain
+  what was blocked and which setting the user could change (for example add a folder to
+  沙箱额外授权文件夹, never credential dirs like `~/.ssh`).
 
 ## Capabilities and where they are configured
 - **Documents**: `read_document` (paged and cached) / `write_document` (real docx / pptx /

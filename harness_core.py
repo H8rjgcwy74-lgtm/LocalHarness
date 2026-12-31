@@ -818,6 +818,32 @@ def estimate_messages_tokens(messages: list[Any], system_text: str = "") -> int:
     return int(total * 1.15)
 
 
+def estimate_tools_tokens(tools: Any) -> int:
+    """估算工具定义（名称/描述/参数 schema）占用的上下文 token。"""
+    total = 0
+    for t in tools or []:
+        try:
+            name = str(getattr(t, "name", "") or "")
+            desc = str(getattr(t, "description", "") or "")
+            schema: Any = None
+            args_schema = getattr(t, "args_schema", None)
+            if args_schema is not None and hasattr(args_schema, "model_json_schema"):
+                schema = args_schema.model_json_schema()
+            elif isinstance(args_schema, dict):
+                schema = args_schema
+            elif hasattr(t, "args"):
+                schema = getattr(t, "args", None)
+            if schema is None:
+                schema = {}
+            payload = json.dumps({"name": name, "description": desc,
+                                  "parameters": schema}, ensure_ascii=False,
+                                 default=str)
+            total += estimate_tokens(payload) + 8
+        except Exception as e:
+            error_log.swallow("harness_core.estimate_tools_tokens", e)
+    return int(total * 1.10)
+
+
 def redact_secrets(text: str, extra_keywords: tuple[str, ...] = ()) -> tuple[str, int]:
     """把疑似密钥/凭据片段替换成 [REDACTED]，返回 (文本, 命中次数)。
 
@@ -4988,6 +5014,7 @@ def context_settings(values: dict[str, str] | None = None) -> dict[str, Any]:
 
     return {
         "window": max(1024, num("HARNESS_CONTEXT_WINDOW", int, 16384)),
+        "auto_window": off("HARNESS_CTX_AUTO_WINDOW", "1"),
         "trigger": min(0.95, max(0.80, num("HARNESS_CTX_TRIGGER", float, 0.80))),
         # 旧版本这个值按“消息条数”理解；现在是“用户回合数”，8 回合会几乎不压缩。
         # 统一上限 3 回合，保留当前上下文但让记忆压缩真正生效。
@@ -5364,6 +5391,7 @@ class Agent:
         self.block_keywords = block_keywords if block_keywords is not None else ".env,sk-"
         # 上下文压缩 + 历史回查：设置从 .env 读，GUI 保存后用 apply_context_settings 热更新
         self._ctx = context_settings()
+        self._detected_ctx = {"window": 0, "model": "", "base": ""}
         self.allow_history = bool(self._ctx["history_tools"])
         # 长期记忆 v2：多文件 Markdown；写入门槛 always（确认）/ pending（进队列）
         from memory_store import MemoryStore
@@ -5742,7 +5770,7 @@ class Agent:
                                       on_progress: Callable[[int, int], None] | None = None,
                                       target_ratio: float | None = None) -> dict:
         msgs = list(self.history or [])
-        window = max(1024, int(self._ctx.get("window", 16384)))
+        window = self.effective_context_window()
         ratio = float(target_ratio if target_ratio is not None
                       else self._ctx.get("target", 0.20))
         ratio = min(0.50, max(0.05, ratio))
@@ -5857,16 +5885,112 @@ class Agent:
         except Exception as e:
             return {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:200]}"}
 
-    def context_usage(self, session_id: str | None = None) -> dict:
-        """指定会话（默认当前查看/活动会话）的上下文占用，从会话历史直接估算。
+    def context_window_info(self) -> dict[str, Any]:
+        """当前生效的上下文窗口：自动模式下优先用检测到的服务端上下文，否则手动值。"""
+        manual = max(1024, int(self._ctx.get("window", 16384)))
+        auto = bool(self._ctx.get("auto_window", True))
+        det = self._detected_ctx if isinstance(getattr(self, "_detected_ctx", None), dict) else {}
+        try:
+            det_n = int(det.get("window", 0) or 0)
+        except (TypeError, ValueError):
+            det_n = 0
+        if auto and det_n >= 1024:
+            return {"window": det_n, "manual_window": manual, "source": "detected",
+                    "auto": auto, "model": str(det.get("model") or ""),
+                    "base": str(det.get("base") or "")}
+        return {"window": manual, "manual_window": manual, "source": "manual",
+                "auto": auto, "model": "", "base": ""}
 
-        显示的是**实际发给模型的占用**：先加上始终注入的会话记忆/摘要，再按
-        summary 的 `upto` 只统计尾部消息——否则一条读图 ToolMessage（30 万字符）
-        会让占用虚高到 100%，而真正发送时它已被摘要替代。
-        多会话并发时各会话独立计算；空会话 → 0%。按 (会话, 消息数, 最后一条) 缓存。
+    def effective_context_window(self) -> int:
+        return int(self.context_window_info().get("window", 16384))
+
+    def apply_detected_context_window(self, window: int, model: str = "",
+                                      base: str = "") -> None:
+        """记录服务端检测到的已加载上下文长度（0 = 未检测到，回退手动值）。"""
+        try:
+            n = max(0, int(window or 0))
+        except (TypeError, ValueError):
+            n = 0
+        self._detected_ctx = {"window": n, "model": str(model or ""),
+                              "base": str(base or "")}
+        self._ctx_usage_cache_key = None
+
+    def _context_tools_tokens(self) -> int:
+        tools = getattr(self, "_tools", None) or []
+        try:
+            key = tuple((str(getattr(t, "name", "") or ""),
+                         len(str(getattr(t, "description", "") or "")))
+                        for t in tools)
+        except Exception:
+            key = ()
+        cached = getattr(self, "_tools_tokens_cache", None)
+        if cached is not None and cached[0] == key:
+            return int(cached[1])
+        val = estimate_tools_tokens(tools)
+        self._tools_tokens_cache = (key, val)
+        return val
+
+    def _context_fixed_tokens(self, sid: str, mem_tokens: int) -> tuple[int, bool]:
+        """估算 system prompt / 记忆 / 技能目录 / 工具定义的固定占用。
+
+        返回 (tokens, snapshot_has_system)。有当次请求快照时直接用快照里的
+        system（已含记忆/摘要/技能/钩子/当前指令）；没有快照时保守拼出基础
+        system + 长期记忆 + 技能目录 + 会话记忆/摘要。
+        """
+        snap = None
+        mw = getattr(self, "context_snapshot_mw", None)
+        if mw is not None:
+            try:
+                snap = mw.get(sid)
+            except Exception as e:
+                error_log.swallow("harness_core._context_fixed_tokens.snapshot", e)
+        sys_text = str((snap or {}).get("system") or "") if isinstance(snap, dict) else ""
+        if sys_text:
+            sys_tokens = estimate_tokens(sys_text)
+            has_snap_system = True
+        else:
+            base_prompt = str(getattr(self, "_system_prompt_base", "") or SYSTEM_PROMPT)
+            sys_tokens = estimate_tokens(base_prompt)
+            has_snap_system = False
+            try:
+                mem = getattr(self, "memory", None)
+                if mem is not None:
+                    sys_tokens += estimate_tokens(mem.inject_block())
+            except Exception as e:
+                error_log.swallow("harness_core._context_fixed_tokens.memory", e)
+            try:
+                skills_mw = getattr(self, "skills_mw", None)
+                if skills_mw is not None:
+                    sys_tokens += estimate_tokens(skills_mw._refresh())
+            except Exception as e:
+                error_log.swallow("harness_core._context_fixed_tokens.skills", e)
+            try:
+                # 当前指令会再注入 system 尾部（与消息正文重复，需额外计入）
+                history = self.history or []
+                for m in reversed(history):
+                    if getattr(m, "type", "") == "human":
+                        txt = message_text(m).strip()[:4000]
+                        if txt:
+                            sys_tokens += estimate_tokens(txt) + 40
+                        break
+            except Exception as e:
+                error_log.swallow("harness_core._context_fixed_tokens.current", e)
+        total = sys_tokens + self._context_tools_tokens()
+        if not has_snap_system:
+            total += int(mem_tokens) + 80
+        return int(total), has_snap_system
+
+    def context_usage(self, session_id: str | None = None) -> dict:
+        """指定会话（默认当前查看/活动会话）的上下文占用估算。
+
+        统计实际发送侧的近似占用：当次请求的快照 system（或保守拼出的基础
+        system + 长期/会话记忆/技能目录/当前指令）+ 工具定义 + 未折叠历史消息。
+        数字是启发式估算（非服务端 tokenizer / usage）；自动窗口开启且检测到
+        服务端上下文时，窗口按检测值，否则用手动回退值。按会话与输入签名缓存。
         """
         try:
-            window = max(1024, int(self._ctx.get("window", 16384)))
+            winfo = self.context_window_info()
+            window = max(1024, int(winfo.get("window", 16384)))
             trigger = min(0.95, max(0.80, float(self._ctx.get("trigger", 0.80))))
             keep = min(3, max(1, int(self._ctx.get("keep_turns", 3))))
             sid = str(session_id or self._current_session_id() or
@@ -5879,15 +6003,24 @@ class Agent:
                 msgs = list(self.history or [])
             budget = int(window * trigger)
 
-            # 缓存键：会话 + 消息数 + 首尾消息 id（历史只在追加/切换时变化）
+            # 缓存键：会话 + 消息 + 摘要 + 生效窗口 + 固定开销/注入签名
             head_id = str(getattr(msgs[0], "id", "")) if msgs else ""
             tail_id = str(getattr(msgs[-1], "id", "")) if msgs else ""
             sm = self.sessions.load_summary(sid)
             sm_text = str((sm or {}).get("text") or "")
             sm_summary = str((sm or {}).get("summary") or "")
             sm_upto = int((sm or {}).get("upto", 0) or 0)
-            key = (sid, len(msgs), head_id, tail_id, window, trigger, keep,
-                   sm_upto, len(sm_text), len(sm_summary))
+            mem_tokens = estimate_tokens(sm_text) + estimate_tokens(sm_summary)
+            fixed_tokens, has_snap_system = self._context_fixed_tokens(sid, mem_tokens)
+            try:
+                snap = (self.context_snapshot_mw.get(sid)
+                        if getattr(self, "context_snapshot_mw", None) is not None else None)
+                snap_sig = len(str((snap or {}).get("system") or "")) if isinstance(snap, dict) else 0
+            except Exception:
+                snap_sig = 0
+            key = (sid, len(msgs), head_id, tail_id, window, winfo.get("source"),
+                   trigger, keep, sm_upto, len(sm_text), len(sm_summary),
+                   fixed_tokens, snap_sig)
             cached = getattr(self, "_ctx_usage_cache", None)
             if cached is None:
                 cached = self._ctx_usage_cache = {}
@@ -5897,23 +6030,31 @@ class Agent:
 
             raw = estimate_messages_tokens(msgs)
             folded = 0
-            mem_tokens = estimate_tokens(sm_text) + estimate_tokens(sm_summary)
-            used = raw + mem_tokens
+            used_msgs = msgs
             tail_start = _safe_tail_start(msgs, sm_upto)
             if (sm_text or sm_summary) and 0 < tail_start < len(msgs):
-                used = mem_tokens + estimate_messages_tokens(msgs[tail_start:])
+                used_msgs = msgs[tail_start:]
                 folded = tail_start
+            used = fixed_tokens + estimate_messages_tokens(used_msgs)
+            if not has_snap_system:
+                used += mem_tokens
             pct = min(100, round(used / window * 100)) if window else 0
             result = {"before": raw, "used": used, "window": window, "pct": pct,
                       "folded": folded, "messages": len(msgs),
                       "trigger": trigger, "keep_turns": keep,
-                      "target": float(self._ctx.get("target", 0.20))}
+                      "target": float(self._ctx.get("target", 0.20)),
+                      "estimated": True, "overhead": fixed_tokens,
+                      "window_source": winfo.get("source", "manual"),
+                      "manual_window": int(winfo.get("manual_window", window) or window),
+                      "auto_window": bool(winfo.get("auto", True))}
             cached[sid] = result
             self._ctx_usage_cache_key = key
             return dict(result)
-        except Exception:
+        except Exception as e:
+            error_log.swallow("harness_core.Agent.context_usage", e)
             return {"before": 0, "used": 0, "window": 0, "pct": 0,
-                    "folded": 0, "messages": 0}
+                    "folded": 0, "messages": 0, "estimated": True,
+                    "window_source": "manual", "auto_window": True}
 
     def apply_context_settings(self, values: dict[str, str] | None = None):
         """设置页改了上下文窗口 / 自动压缩 / 历史回查后热更新。"""
@@ -5924,6 +6065,7 @@ class Agent:
         self._ctx = new
         self.allow_history = bool(new["history_tools"])
         self._ctx["target"] = float(new["target"])
+        self._ctx_usage_cache_key = None
         if history_changed:
             self._rebuild_tools()
 
@@ -6172,6 +6314,7 @@ class Agent:
             "paths in `[name](workspace/...)` form and http(s) URLs in `[label](url)` form. "
             "Do not repeat the user's message or the transcript's timeline prefixes.\n"
         )
+        self._system_prompt_base = prompt
         self.graph = create_agent(model=self.llm, tools=self._tools,
                                   system_prompt=prompt,
                                   middleware=[self.skills_mw, self.memory_mw,

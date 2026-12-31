@@ -4766,6 +4766,64 @@ class ContextHelperTests(unittest.TestCase):
         self.assertNotIn("\\u0000", text)
 
 
+class ContextWindowTests(Base):
+    """上下文窗口自动跟随、固定开销计入与参数规范化。"""
+
+    def test_context_settings_clamps_and_auto_flag(self):
+        d = hc.context_settings({"HARNESS_CTX_AUTO_WINDOW": "1"})
+        self.assertTrue(d["auto_window"])
+        d = hc.context_settings({
+            "HARNESS_CTX_AUTO_WINDOW": "0",
+            "HARNESS_CONTEXT_WINDOW": "2048",
+            "HARNESS_CTX_TRIGGER": "0.75",
+            "HARNESS_CTX_TARGET": "0.9",
+            "HARNESS_CTX_KEEP_TURNS": "8",
+        })
+        self.assertFalse(d["auto_window"])
+        self.assertEqual(d["window"], 2048)
+        self.assertEqual(d["trigger"], 0.80)
+        self.assertEqual(d["target"], 0.50)
+        self.assertEqual(d["keep_turns"], 3)
+
+    def test_context_usage_auto_window_and_fixed_overhead(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        sid = ag.active_session_id()
+        ag.apply_context_settings({
+            "HARNESS_CTX_AUTO_WINDOW": "1",
+            "HARNESS_CONTEXT_WINDOW": "16384",
+        })
+        st = ag.context_usage(sid)
+        self.assertEqual(st["window"], 16384)
+        self.assertEqual(st["window_source"], "manual")
+        self.assertTrue(st["estimated"])
+        self.assertGreater(st["overhead"], 0)
+        self.assertGreaterEqual(st["used"], st["overhead"])
+        ag.apply_detected_context_window(131072, "minicpm", "http://127.0.0.1:1235/v1")
+        info = ag.context_window_info()
+        self.assertEqual(info["window"], 131072)
+        self.assertEqual(info["source"], "detected")
+        self.assertEqual(info["manual_window"], 16384)
+        st2 = ag.context_usage(sid)
+        self.assertEqual(st2["window"], 131072)
+        self.assertEqual(st2["window_source"], "detected")
+        self.assertEqual(st2["manual_window"], 16384)
+        # 历史消息会增加估算；窗口仍跟随检测值
+        with ag._session_context(sid):
+            ag.history.append(HumanMessage(content="A" * 4000))
+        st3 = ag.context_usage(sid)
+        self.assertGreater(st3["used"], st2["used"] + 500)
+        self.assertEqual(st3["window"], 131072)
+        # 关闭自动跟随后回到手动值
+        ag.apply_context_settings({
+            "HARNESS_CTX_AUTO_WINDOW": "0",
+            "HARNESS_CONTEXT_WINDOW": "16384",
+        })
+        st4 = ag.context_usage(sid)
+        self.assertEqual(st4["window"], 16384)
+        self.assertEqual(st4["window_source"], "manual")
+
+
 class TaskRunnerTests(Base):
     """后台任务调度：持久化恢复、取消竞态、幂等、收件箱条件变量、退出收尾。"""
 

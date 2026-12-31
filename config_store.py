@@ -68,7 +68,8 @@ DEFAULTS = {
     # allow_all = 跳过普通确认（不推荐；沙箱/关键词等闸门仍生效，观察员高危/蜜罐仍弹窗暂停）
     "HARNESS_APPROVAL_MODE": "manual",
     # 上下文压缩（发送侧折叠旧消息；会话记录与 self.history 永不改动）+ 历史回查（只读）
-    "HARNESS_CONTEXT_WINDOW": "16384",  # 模型上下文窗口（token，按估算）
+    "HARNESS_CONTEXT_WINDOW": "16384",  # 手动回退值；自动跟随时以检测到的服务端上下文为准
+    "HARNESS_CTX_AUTO_WINDOW": "1",     # 1 = 自动跟随检测到的模型上下文；0 = 只用手动值
     "HARNESS_CTX_COMPACT": "auto",      # auto = 超阈值自动折叠；off = 关闭
     "HARNESS_CTX_TRIGGER": "0.80",      # 达到窗口该比例才允许自动压缩
     "HARNESS_CTX_TARGET": "0.20",       # 压缩目标：占窗口比例

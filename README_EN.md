@@ -168,7 +168,7 @@ Settings apply on save and are written to `.env` next to the scripts (0600, giti
 - Both are always injected into the system prompt; summarized old messages are cut from the current request by `upto` only, leaving `self.history`, the jsonl and graph state untouched.
 - Cuts align to tool groups: an AI message with `tool_calls` and its ToolMessages stay together; a cut inside a group backs up to the group start.
 - Legacy unreadable binary content read as text is replaced by a placeholder before reaching the model or summary; the original record is unchanged.
-- `HARNESS_CONTEXT_WINDOW` is an estimate and should be the model's actual context length; if it differs from the inference server's `contextLength`, the ratio and compaction size will be off.
+- The context window auto-follows the detected loaded context of the local model by default (reads LM Studio's `loaded_context_length` on launch or via local model Check); if unavailable it falls back to the manual `HARNESS_CONTEXT_WINDOW` value, and `HARNESS_CTX_AUTO_WINDOW=0` disables auto-follow. Sidebar usage is a conservative estimate (1 token per CJK char, ~1/3.5 per other char, ×1.15) and now includes the system prompt (with memory/summary/skills catalog/current instruction), session memory/summary and tool definitions; it is not exact server tokenizer usage. `HARNESS_CTX_TRIGGER` is clamped to 0.80–0.95 and `HARNESS_CTX_KEEP_TURNS` to 1–3; out-of-range values are normalized when the Settings page loads/saves.
 
 **History lookup (read-only)**: `search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`. Search uses an in-memory trigram index plus exact lookup, cached by `(sid, mtime, size)` and updated incrementally.
 
@@ -497,7 +497,7 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 | `LOCAL_TEMPERATURE` / `LOCAL_MAX_TOKENS` | `0.3` / blank (follow the server's actual limit; set a positive integer to cap one response) |
 | `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` | Empty disables `ask_cloud`; all three enable it |
 | `HARNESS_CLOUD_QUERY_LIMIT` | `20` (reject at this length, i.e. max 19 chars) |
-| `HARNESS_CONTEXT_WINDOW` | `16384` (estimate; set to the model's actual context length) |
+| `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_AUTO_WINDOW` | `16384` (manual fallback) / `1` (auto-follow detected local model context) |
 | `HARNESS_CTX_COMPACT` | `auto` (`auto` / `off`) |
 | `HARNESS_CTX_TRIGGER` / `TARGET` / `KEEP_TURNS` | `0.80` / `0.20` / `3` (ranges in Settings) |
 | `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX` | `1` / `2000` (0 = no truncation) |

@@ -27,7 +27,7 @@ from pathlib import Path
 
 from harness_core import (
     init_workspace, default_workspace, Agent, build_cloud_llm, runtime_config, SUBDIRS,
-    ChatCancelled, strip_timeline_prefix, _binary_format,
+    ChatCancelled, strip_timeline_prefix, _binary_format, context_settings,
 )
 import config_store
 import error_log
@@ -945,6 +945,11 @@ class HarnessGUI:
         self._load_settings()
         self._update_model_status()
         self._update_ctx_status()
+        if getattr(self, "_auto_ctx_probe", False):
+            try:
+                self._refresh_ctx_detection_async()
+            except Exception as e:
+                error_log.swallow("harness_gui._build_ui.ctx_detect", e)
         self._set_session_controls(not self._ui_no_session)
         self._show_tab(getattr(self, "current_tab", "chat"))
         self.root.after_idle(lambda: self._apply_responsive_sizes(settle=True))
@@ -3933,7 +3938,20 @@ class HarnessGUI:
         ttk.Checkbutton(hist_row, style="Settings.TCheckbutton", text=t("perm.history_tools"), variable=var,
                         onvalue="1", offvalue="0").pack(side="left")
         fldC(t("field.history_tool_max"), "HARNESS_HISTORY_TOOL_MAX")
+        auto_win_row = tk.Frame(lower_ctx, bg=CARD)
+        _grid_reg(auto_win_row, rC[0])
+        rC[0] += 1
+        var = tk.StringVar(value=self.setting_vars.get(
+            "HARNESS_CTX_AUTO_WINDOW", config_store.DEFAULTS["HARNESS_CTX_AUTO_WINDOW"]))
+        self.setting_vars["HARNESS_CTX_AUTO_WINDOW"] = var
+        ttk.Checkbutton(auto_win_row, style="Settings.TCheckbutton",
+                        text=t("perm.ctx_auto_window"), variable=var,
+                        onvalue="1", offvalue="0").pack(side="left")
         fldC(t("field.ctx_window"), "HARNESS_CONTEXT_WINDOW")
+        self._ctx_window_hint = tk.Label(
+            lower_ctx, text=t("ctx.window_hint"), bg=CARD, fg=MUTED,
+            font=(UI_FONT, 9), wraplength=900, justify="left")
+        fullC(self._ctx_window_hint, pady="hint_y")
         fldC(t("field.ctx_trigger"), "HARNESS_CTX_TRIGGER")
         fldC(t("field.ctx_target"), "HARNESS_CTX_TARGET")
         fldC(t("field.ctx_keep"), "HARNESS_CTX_KEEP_TURNS")
@@ -6723,7 +6741,7 @@ class HarnessGUI:
         self.q.put(("ctx_done", (sid, res)))
 
     def _update_ctx_status(self):
-        """侧栏显示当前查看会话的上下文占用百分比（从会话历史估算，空会话 0%）。"""
+        """侧栏显示当前查看会话的上下文占用估算百分比（含 system/tools 固定开销）。"""
         w = getattr(self, "ctx_status", None)
         if w is None:
             return
@@ -6731,6 +6749,10 @@ class HarnessGUI:
         if self._ui_no_session or not sid:
             w.set_text(t("ctx.usage", pct=0))
             w.set_colors(fg=SIDE_TEXT)
+            try:
+                self._update_ctx_window_hint()
+            except Exception as e:
+                error_log.swallow("harness_gui._update_ctx_status.hint", e)
             return
         try:
             st = self.agent.context_usage(sid)
@@ -6740,12 +6762,101 @@ class HarnessGUI:
         window = int(st.get("window", 0) or 0)
         pct = int(st.get("pct", 0) or 0)
         folded = int(st.get("folded", 0) or 0)
-        # 百分比为主；绝对 token 用折叠后的实际发送量（不是历史原始大小）
+        # 百分比为主；绝对 token 用折叠后的实际发送量（估算，不是服务端 usage）
         txt = t("ctx.usage", pct=pct)
         if used:
             txt += f" · {used / 1000:.1f}k/{window / 1000:.0f}k" if window else f" · {used / 1000:.1f}k"
         w.set_text(txt)
         w.set_colors(fg=WARN_FG if pct >= 90 else SIDE_TEXT)
+        try:
+            self._update_ctx_window_hint()
+        except Exception as e:
+            error_log.swallow("harness_gui._update_ctx_status.hint", e)
+
+    def _update_ctx_window_hint(self):
+        """上下文窗口生效值提示（自动检测/手动回退/自动关闭）。"""
+        lbl = getattr(self, "_ctx_window_hint", None)
+        if lbl is None:
+            return
+        try:
+            info = self.agent.context_window_info()
+        except Exception:
+            info = {}
+        try:
+            n = int(info.get("window", 0) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        auto = bool(info.get("auto", True))
+        src = str(info.get("source") or "manual")
+        model = str(info.get("model") or "-")
+        if not auto:
+            head = t("ctx.window_auto_off", n=n)
+        elif src == "detected":
+            head = t("ctx.window_detected", n=n, model=model)
+        else:
+            head = t("ctx.window_manual", n=n)
+        try:
+            lbl.configure(text=head + "\n" + t("ctx.window_hint"))
+        except Exception as e:
+            error_log.swallow("harness_gui._update_ctx_window_hint", e)
+
+    def _apply_ctx_detection(self, info, clear: bool = True):
+        """应用一次服务端上下文探测结果到 Agent 与界面提示。"""
+        ok = False
+        if isinstance(info, dict) and info.get("ok"):
+            try:
+                n = int(info.get("context") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                self.agent.apply_detected_context_window(
+                    n, model=str(info.get("model") or ""),
+                    base=str(info.get("base") or ""))
+                self._local_ctx_info = dict(info)
+                try:
+                    self._update_max_tokens_hint(info)
+                except Exception as e:
+                    error_log.swallow("harness_gui._apply_ctx_detection.max_hint", e)
+                ok = True
+        if not ok and clear:
+            self.agent.apply_detected_context_window(0)
+        try:
+            self._update_ctx_window_hint()
+            self._update_ctx_status()
+        except Exception as e:
+            error_log.swallow("harness_gui._apply_ctx_detection", e)
+
+    def _refresh_ctx_detection_async(self):
+        """后台只读探测当前本地模型加载上下文；结果走队列由主线程应用。"""
+        if not getattr(self, "_auto_ctx_probe", False):
+            return
+        try:
+            def gv(k):
+                var = self.setting_vars.get(k)
+                if var is None:
+                    return str(config_store.DEFAULTS.get(k, "") or "")
+                return str(var.get() or "").strip()
+            if gv("HARNESS_CTX_AUTO_WINDOW").strip().lower() in (
+                    "0", "off", "false", "no"):
+                return
+            base = gv("LOCAL_BASE_URL") or config_store.DEFAULTS["LOCAL_BASE_URL"]
+            model = gv("LOCAL_MODEL") or config_store.DEFAULTS["LOCAL_MODEL"]
+            key = gv("LOCAL_API_KEY") or config_store.DEFAULTS["LOCAL_API_KEY"]
+        except Exception as e:
+            error_log.swallow("harness_gui._refresh_ctx_detection_async.read", e)
+            return
+
+        def _bg():
+            try:
+                res = _backends.probe_local_context(base, model, key)
+            except Exception as e:
+                res = {"ok": False, "detail": f"{type(e).__name__}: {str(e)[:120]}"}
+            try:
+                self.q.put(("ctx_detected", res if isinstance(res, dict) else {}))
+            except Exception as e:
+                error_log.swallow("harness_gui._refresh_ctx_detection_async.q", e)
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_chat_click(self, event=None):
         """点对话区：若焦点在主输入框，自动取消其焦点。"""
@@ -9982,6 +10093,19 @@ class HarnessGUI:
         vals = config_store.read_values(self.env_path)
         for k, var in self.setting_vars.items():
             var.set(vals.get(k, config_store.DEFAULTS[k]))
+        # 上下文参数展示规范化后的生效值（例如旧配置 0.75 / 8 回合实际会钳到 0.80 / 3）
+        try:
+            _ctx_eff = context_settings(vals)
+            for _k, _v in (
+                    ("HARNESS_CONTEXT_WINDOW", str(_ctx_eff["window"])),
+                    ("HARNESS_CTX_TRIGGER", f"{_ctx_eff['trigger']:.2f}"),
+                    ("HARNESS_CTX_TARGET", f"{_ctx_eff['target']:.2f}"),
+                    ("HARNESS_CTX_KEEP_TURNS", str(_ctx_eff["keep_turns"]))):
+                _var = self.setting_vars.get(_k)
+                if _var is not None:
+                    _var.set(_v)
+        except Exception as e:
+            error_log.swallow("harness_gui._load_settings.context_norm", e)
         # 关窗行为留空 = 按平台默认；界面显示实际生效值，保存时写明确的 1/0
         cb = self.setting_vars.get("CLOSE_TO_BACKGROUND")
         if cb is not None:
@@ -10082,6 +10206,20 @@ class HarnessGUI:
         new["HARNESS_CLOUD_QUERY_LIMIT"] = str(
             config_store.cloud_query_limit(new))
         new["CLOUD_TIMEOUT"] = str(config_store.cloud_timeout(new))
+        # 上下文参数落盘前规范化到实际生效范围，界面也同步显示真实生效值
+        try:
+            _ctx_eff = context_settings(new)
+            new["HARNESS_CONTEXT_WINDOW"] = str(_ctx_eff["window"])
+            new["HARNESS_CTX_TRIGGER"] = f"{_ctx_eff['trigger']:.2f}"
+            new["HARNESS_CTX_TARGET"] = f"{_ctx_eff['target']:.2f}"
+            new["HARNESS_CTX_KEEP_TURNS"] = str(_ctx_eff["keep_turns"])
+            for _k in ("HARNESS_CONTEXT_WINDOW", "HARNESS_CTX_TRIGGER",
+                       "HARNESS_CTX_TARGET", "HARNESS_CTX_KEEP_TURNS"):
+                _var = self.setting_vars.get(_k)
+                if _var is not None:
+                    _var.set(new[_k])
+        except Exception as e:
+            error_log.swallow("harness_gui._save_settings.context_norm", e)
         try:
             path = config_store.save_values(new, self.env_path)
             self.agent.apply_local_config(config_store.local_config(new))
@@ -10119,6 +10257,11 @@ class HarnessGUI:
             self._update_sandbox_rows()
         except Exception as e:
             error_log.swallow("harness_gui._save_settings.sandbox_status", e)
+        try:
+            if getattr(self, "_auto_ctx_probe", False):
+                self._refresh_ctx_detection_async()
+        except Exception as e:
+            error_log.swallow("harness_gui._save_settings.ctx_detect", e)
         toast_text = t("toast.config_ok", p=path)
         toast_err = False
         mt_n = config_store.local_max_tokens(new)
@@ -11663,6 +11806,11 @@ class HarnessGUI:
                         self._start_auto_turn(sid)
                     if sid == viewed_now:
                         self._update_turn_controls()
+                elif kind == "ctx_detected":
+                    try:
+                        self._apply_ctx_detection(payload or {})
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.ctx_detected", e)
                 elif kind == "tts_probe":
                     try:
                         self._tts_probe_label.configure(text=str(payload or ""))
@@ -11718,11 +11866,11 @@ class HarnessGUI:
                                 if _which == "local":
                                     _ci = _res.get("context")
                                     if isinstance(_ci, dict) and _ci.get("ok"):
-                                        self._local_ctx_info = _ci
-                                        self._update_max_tokens_hint(_ci)
+                                        self._apply_ctx_detection(_ci)
                                     else:
                                         self._local_ctx_info = None
                                         self._update_max_tokens_hint()
+                                        self._apply_ctx_detection({}, clear=True)
                             else:
                                 _lbl.configure(text=t("media.probe.fail",
                                                       detail=str(_res.get("detail") or "")[:120]),
@@ -11730,6 +11878,7 @@ class HarnessGUI:
                                 if _which == "local":
                                     self._local_ctx_info = None
                                     self._update_max_tokens_hint()
+                                    self._apply_ctx_detection({}, clear=True)
                     except Exception as e:
                         error_log.swallow("harness_gui._poll.media_probe", e)
                 elif kind == "combo_values":
@@ -12174,7 +12323,12 @@ def main(splash=None):
     app = HarnessGUI(root, agent, ws, env_path=args.env)
     app.q = q
     app.instance_lock = inst_lock
+    app._auto_ctx_probe = True
     app_holder["app"] = app
+    try:
+        app._refresh_ctx_detection_async()
+    except Exception as e:
+        error_log.swallow("harness_gui.main.ctx_detect", e)
 
     # 关窗默认（macOS）：退到后台继续运行；显式退出走 request_quit
     root.protocol("WM_DELETE_WINDOW", app.on_window_close)

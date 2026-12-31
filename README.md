@@ -168,7 +168,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 - 两份产物始终注入 system；已总结旧消息按 `upto` 只在当次请求中切掉，`self.history`、jsonl、graph state 不动。
 - 切点按工具组对齐：带 `tool_calls` 的 AI 消息与对应 ToolMessage 同留，切点落在组内时回退到组起点。
 - 旧版误读入的不可读二进制在进入模型或摘要前替换为占位符，原记录不变。
-- `HARNESS_CONTEXT_WINDOW` 是估算参考值，应填模型实际加载的上下文长度；与推理端实际 `contextLength` 不一致时，占比和压缩块会偏。
+- 上下文窗口默认自动跟随检测到的本地模型上下文（启动或点本地模型「检测」时读取 LM Studio 的 `loaded_context_length`）；检测不到回退 `HARNESS_CONTEXT_WINDOW` 手动值，可用 `HARNESS_CTX_AUTO_WINDOW=0` 关闭自动跟随。侧栏占用是保守估算（CJK 1 token/字符、其他字符约 1/3.5、再乘 1.15），并计入 system prompt（含记忆/摘要/技能目录/当前指令）、会话记忆/摘要与工具定义；不是服务端 tokenizer 的精确 usage。`HARNESS_CTX_TRIGGER` 生效范围 0.80–0.95、`HARNESS_CTX_KEEP_TURNS` 1–3，越界值会在设置页加载/保存时规范化。
 
 **历史回查（只读）**：`search_history(query, session="current", limit=20)` / `read_history(seq_from, seq_to, session="current")`。检索使用内存 trigram 索引 + 精确回表，按 `(sid, mtime, size)` 缓存并增量更新。
 
@@ -497,7 +497,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `LOCAL_TEMPERATURE` / `LOCAL_MAX_TOKENS` | `0.3` / 留空（跟随服务端实际上限；填正整数才限制单次输出） |
 | `DATA_BASE_URL` / `DATA_MODEL` / `DASHSCOPE_API_KEY` | 留空则禁用 `ask_cloud`；三项填齐启用 |
 | `HARNESS_CLOUD_QUERY_LIMIT` | `20`（查询长度达到即拒，最多 19 字符） |
-| `HARNESS_CONTEXT_WINDOW` | `16384`（估算用，应填模型实际上下文长度） |
+| `HARNESS_CONTEXT_WINDOW` / `HARNESS_CTX_AUTO_WINDOW` | `16384`（手动回退）/ `1`（自动跟随检测到的本地模型上下文） |
 | `HARNESS_CTX_COMPACT` | `auto`（`auto` / `off`） |
 | `HARNESS_CTX_TRIGGER` / `TARGET` / `KEEP_TURNS` | `0.80` / `0.20` / `3`（范围见设置页） |
 | `HARNESS_HISTORY_TOOLS` / `HARNESS_HISTORY_TOOL_MAX` | `1` / `2000`（0=不截断） |
