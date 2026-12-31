@@ -2674,6 +2674,40 @@ class AuditConcurrencyTests(Base):
         v = verify_chain(self.ws)
         self.assertTrue(v["ok"], v)
 
+    def test_verify_chain_does_not_report_inflight_dual_write(self):
+        import audit_log
+        a = get_audit(self.ws)
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            try:
+                for i in range(120):
+                    a.log("test.race", data={"i": i})
+            except Exception as e:
+                errors.append(f"writer: {type(e).__name__}: {e}")
+            finally:
+                stop.set()
+
+        def reader():
+            while not stop.is_set():
+                v = verify_chain(self.ws)
+                err = str(v.get("error") or "")
+                if "sqlite/jsonl mismatch" in err:
+                    errors.append(f"reader: {err}")
+
+        tw = threading.Thread(target=writer)
+        tr = threading.Thread(target=reader)
+        tw.start()
+        tr.start()
+        tw.join(10)
+        tr.join(10)
+        self.assertFalse(tw.is_alive())
+        self.assertFalse(tr.is_alive())
+        self.assertEqual(errors, [])
+        v = verify_chain(self.ws)
+        self.assertTrue(v["ok"], v)
+
     def test_cross_process_concurrent_writes_preserve_chain(self):
         import audit_log
         ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_audit_mp_"))

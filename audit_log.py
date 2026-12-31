@@ -1495,10 +1495,42 @@ def read_events(ws: Path, limit: int = 200) -> list[dict]:
 def verify_chain(ws: Path) -> dict:
     """校验审计链：JSONL 与 SQLite 双写一致性 + HMAC + data/ 之外的外部锚点。
 
-    用户显式确认过历史异常时，锚点内会记录已确认基线（seq/hash）；基线及之前的
-    历史段落跳过强校验，之后的新增记录仍按完整哈希链/HMAC/双写一致性/锚点校验。
-    不修改任何文件；返回 {"ok", "count", "error", "anchored", "hmac", "anchor_seq"}。
+    与 AuditLogger.log() 共用审计文件锁，避免读到「JSONL 已写、SQLite 未提交」的
+    双写中间态而误报链损坏。不修改任何文件；返回
+    {"ok", "count", "error", "anchored", "hmac", "anchor_seq"}。
     """
+    ws = Path(ws).resolve()
+    lock = _verify_chain_lock(ws)
+    if lock is None:
+        return _verify_chain_body(ws)
+    try:
+        lock.__enter__()
+    except Exception as e:
+        error_log.swallow("audit_log.verify_chain.lock", e)
+        return _verify_chain_body(ws)
+    try:
+        return _verify_chain_body(ws)
+    finally:
+        try:
+            lock.__exit__(None, None, None)
+        except Exception as e:
+            error_log.swallow("audit_log.verify_chain.unlock", e)
+
+
+def _verify_chain_lock(ws: Path) -> Any:
+    """返回与写入端相同的审计文件锁；仅在锁文件已存在时加锁（只读不新建文件）。"""
+    jsonl_path = ws / "audit" / "events.jsonl"
+    lock_path = Path(str(jsonl_path.resolve()) + ".lock")
+    if not lock_path.is_file():
+        return None
+    try:
+        return _audit_file_lock(jsonl_path)
+    except Exception as e:
+        error_log.swallow("audit_log._verify_chain_lock", e)
+        return None
+
+
+def _verify_chain_body(ws: Path) -> dict:
     ws = Path(ws).resolve()
     result: dict[str, Any] = {"ok": False, "count": 0, "error": "",
                               "anchored": False, "hmac": False, "anchor_seq": 0,
