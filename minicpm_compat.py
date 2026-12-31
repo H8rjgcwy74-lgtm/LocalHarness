@@ -36,6 +36,7 @@ import error_log
 import asyncio
 import json
 import re
+import select
 import socket
 import threading
 import time
@@ -413,7 +414,32 @@ class _CancelableStream:
         with _HTTP_CANCEL_LOCK:
             _HTTP_CANCEL_STREAMS.setdefault(self._key, set()).add(self)
 
+    def _wait_readable(self) -> None:
+        """等待可读时每 0.2s 检查取消事件，避免 Windows 上关 socket 不唤醒阻塞 recv。"""
+        cancel = self._cancel
+        if cancel is None:
+            return
+        try:
+            sock = self._inner.get_extra_info("socket")
+        except Exception as e:
+            error_log.swallow("minicpm_compat._CancelableStream.socket", e)
+            sock = None
+        if sock is None:
+            return
+        while not getattr(cancel, "is_set", lambda: False)():
+            try:
+                pending = getattr(sock, "pending", None)
+                if callable(pending) and pending() > 0:
+                    return
+                ready, _, _ = select.select([sock], [], [], 0.2)
+            except (OSError, ValueError):
+                return
+            if ready:
+                return
+        raise OSError("request cancelled")
+
     def read(self, max_bytes: int, timeout: Any = None) -> bytes:
+        self._wait_readable()
         return self._inner.read(max_bytes, timeout)
 
     def write(self, buffer: bytes, timeout: Any = None) -> None:
@@ -453,6 +479,11 @@ class _CancelableStream:
             return False
         try:
             sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        # Windows 上仅 shutdown 不保证唤醒另一线程里阻塞的 recv，继续 close 强制中止。
+        try:
+            sock.close()
         except OSError:
             pass
         return True
