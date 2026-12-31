@@ -610,6 +610,25 @@ TEXT: dict[str, dict[str, str]] = {
     "chat.stop": {"zh": "停 止", "en": "STOP"},
     "chat.stopping": {"zh": "正在停止…", "en": "Stopping…"},
     "chat.stopped": {"zh": "已停止本轮生成。", "en": "Generation stopped."},
+    "chat.thinking": {"zh": "agent：思考中", "en": "agent: thinking…"},
+    "chat.retry": {"zh": "重试", "en": "Retry"},
+    "chat.no_content.title": {"zh": "未返回正文", "en": "No response content"},
+    "chat.no_content.reason_label": {"zh": "[原因]", "en": "[Reason]"},
+    "chat.no_content.reason_length": {
+        "zh": "模型达到了输出或上下文上限（finish_reason=length）。",
+        "en": "The model hit the output or context limit (finish_reason=length)."},
+    "chat.no_content.reason_finish": {
+        "zh": "模型返回了空内容（finish_reason={finish}）。",
+        "en": "The model returned empty content (finish_reason={finish})."},
+    "chat.no_content.reason_unknown": {
+        "zh": "模型返回了空内容（未提供 finish_reason）。",
+        "en": "The model returned empty content (no finish_reason)."},
+    "chat.no_content.reason_reasoning": {
+        "zh": "模型只返回了思考内容（{chars} 字符），没有返回正文。",
+        "en": "The model returned only reasoning ({chars} chars), with no visible body."},
+    "chat.no_content.reason_model": {
+        "zh": "模型：{model}",
+        "en": "Model: {model}"},
     "entry.placeholder": {"zh": "输入任务到 Local Harness…",
                           "en": "Type a task for Local Harness…"},
     "video.chip": {"zh": "▶ 视频 {name}（点击播放）",

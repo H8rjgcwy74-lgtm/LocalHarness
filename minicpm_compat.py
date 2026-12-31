@@ -36,9 +36,12 @@ import error_log
 import asyncio
 import json
 import re
+import socket
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional
 
 try:
@@ -382,13 +385,165 @@ def _is_retryable_stream_error(e: BaseException) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------
+# 可强杀 HTTP 流：用户点停止时 shutdown 底层 socket，阻塞中的读立即返回
+# --------------------------------------------------------------------------
+_HTTP_CANCEL_LOCK = threading.Lock()
+_HTTP_CANCEL_STREAMS: dict[int, set] = {}
+_CTX_HTTP_CANCEL: ContextVar[Any] = ContextVar("lh_http_cancel_event", default=None)
+
+
+@contextmanager
+def http_cancel_scope(cancel_event: Any):
+    """把本次模型请求绑定到会话的取消事件；连接创建时登记其 socket。"""
+    tok = _CTX_HTTP_CANCEL.set(cancel_event)
+    try:
+        yield
+    finally:
+        _CTX_HTTP_CANCEL.reset(tok)
+
+
+class _CancelableStream:
+    """包装 httpcore 网络流：停止时 shutdown 底层 socket 以打断阻塞 recv。"""
+
+    def __init__(self, inner: Any, cancel_event: Any):
+        self._inner = inner
+        self._cancel = cancel_event
+        self._key = id(cancel_event)
+        with _HTTP_CANCEL_LOCK:
+            _HTTP_CANCEL_STREAMS.setdefault(self._key, set()).add(self)
+
+    def read(self, max_bytes: int, timeout: Any = None) -> bytes:
+        return self._inner.read(max_bytes, timeout)
+
+    def write(self, buffer: bytes, timeout: Any = None) -> None:
+        return self._inner.write(buffer, timeout)
+
+    def start_tls(self, *args: Any, **kwargs: Any) -> Any:
+        self._unregister()
+        stream = self._inner.start_tls(*args, **kwargs)
+        return _CancelableStream(stream, self._cancel)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+    def close(self) -> None:
+        self._unregister()
+        try:
+            self._inner.close()
+        except Exception as e:
+            error_log.swallow("minicpm_compat._CancelableStream.close", e)
+
+    def _unregister(self) -> None:
+        with _HTTP_CANCEL_LOCK:
+            group = _HTTP_CANCEL_STREAMS.get(self._key)
+            if group is not None:
+                group.discard(self)
+                if not group:
+                    _HTTP_CANCEL_STREAMS.pop(self._key, None)
+
+    def abort(self) -> bool:
+        """强断连接：shutdown 唤醒对端/本端的阻塞读写，随后解除登记。"""
+        self._unregister()
+        try:
+            sock = self._inner.get_extra_info("socket")
+        except Exception:
+            sock = None
+        if sock is None:
+            return False
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return True
+
+
+def abort_http_for_event(cancel_event: Any) -> int:
+    """停止某会话时，强断它正在阻塞等待的模型 HTTP 流。"""
+    if cancel_event is None:
+        return 0
+    with _HTTP_CANCEL_LOCK:
+        streams = list(_HTTP_CANCEL_STREAMS.get(id(cancel_event), ()))
+    aborted = 0
+    for stream in streams:
+        try:
+            if stream.abort():
+                aborted += 1
+        except Exception as e:
+            error_log.swallow("minicpm_compat.abort_http_for_event", e)
+    return aborted
+
+
+def build_cancelable_http_client(timeout: Any = None) -> Any:
+    """构造可被 abort_http_for_event 打断的 httpx.Client；失败时退回默认客户端。"""
+    import httpx
+    import httpcore
+
+    try:
+        from httpcore._backends.sync import SyncBackend as _SyncBackend
+
+        class _CancelableBackend(_SyncBackend):
+            def _wrap(self, stream: Any) -> Any:
+                ev = _CTX_HTTP_CANCEL.get()
+                if ev is None:
+                    return stream
+                if getattr(ev, "is_set", lambda: False)():
+                    try:
+                        stream.close()
+                    except Exception as e:
+                        error_log.swallow("minicpm_compat._CancelableBackend.wrap.close", e)
+                    raise OSError("request cancelled")
+                return _CancelableStream(stream, ev)
+
+            def connect_tcp(self, host, port, timeout=None, local_address=None,
+                            socket_options=None):
+                ev = _CTX_HTTP_CANCEL.get()
+                if ev is not None and getattr(ev, "is_set", lambda: False)():
+                    raise OSError("request cancelled")
+                stream = super().connect_tcp(
+                    host, port, timeout=timeout,
+                    local_address=local_address, socket_options=socket_options)
+                return self._wrap(stream)
+
+            def connect_unix_socket(self, path, timeout=None, socket_options=None):
+                ev = _CTX_HTTP_CANCEL.get()
+                if ev is not None and getattr(ev, "is_set", lambda: False)():
+                    raise OSError("request cancelled")
+                stream = super().connect_unix_socket(
+                    path, timeout=timeout, socket_options=socket_options)
+                return self._wrap(stream)
+
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20,
+                              keepalive_expiry=5.0)
+        pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(),
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
+            http1=True, http2=False, retries=0,
+            network_backend=_CancelableBackend(),
+        )
+        transport = httpx.HTTPTransport(limits=limits)
+        try:
+            transport._pool.close()
+        except Exception as e:
+            error_log.swallow("minicpm_compat.build_cancelable_http_client.pool", e)
+        transport._pool = pool
+        return httpx.Client(transport=transport, timeout=timeout)
+    except Exception as e:
+        error_log.swallow("minicpm_compat.build_cancelable_http_client", e)
+        return httpx.Client(timeout=timeout)
+
+
 class ChatOpenAI(_BaseChatOpenAI):
     """ChatOpenAI 兼容子类：自动补 MiniCPM5 的 tool_calls，异常时降级并留痕。"""
 
     if PrivateAttr is not None:
         _retry_notify: Any = PrivateAttr(default=None)
+        _cancel_check: Any = PrivateAttr(default=None)
     else:  # pragma: no cover
         _retry_notify: Any = None
+        _cancel_check: Any = None
 
     def _notify_retry(self, attempt: int, max_attempts: int, err: BaseException) -> None:
         cb = getattr(self, "_retry_notify", None)
@@ -400,6 +555,31 @@ class ChatOpenAI(_BaseChatOpenAI):
         except Exception as e:
             error_log.swallow("minicpm_compat.retry_notify", e)
 
+    def _check_cancel(self) -> None:
+        """用户点了停止：重试前/等待中立刻抛出上层取消异常，不再发起新请求。"""
+        cb = getattr(self, "_cancel_check", None)
+        if cb is not None:
+            cb()
+
+    def _retry_wait(self, seconds: float) -> None:
+        """在两次重试之间分片等待，期间随时响应停止。"""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            self._check_cancel()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            time.sleep(min(0.05, rem))
+
+    async def _async_retry_wait(self, seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            self._check_cancel()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(0.05, rem))
+
     # ---------- 非流式 ----------
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         result = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
@@ -410,8 +590,10 @@ class ChatOpenAI(_BaseChatOpenAI):
         # MiniCPM 的 XML 工具调用会跨多个 chunk；不能逐块 _patch_chunk（那样永远
         # 拼不出完整 XML）。正文先透传，检测到大小写不敏感的 "<function" 后扣住，
         # 流结束再转成标准 tool_calls，并保留 XML 前后的普通文本。
-        # 后端在输出任何内容前报错/返回空流时自动重试，并把原始错误通过回调上报。
+        # 后端在输出任何内容前报错/返回空流时自动重试，并把原始错误通过回调上报；
+        # 每次重试前和等待中检查用户是否已点停止，停止后绝不再重试。
         for attempt in range(_STREAM_MAX_RETRIES + 1):
+            self._check_cancel()
             acc = _StreamAccumulator()
             last = None
             yielded = False
@@ -419,6 +601,7 @@ class ChatOpenAI(_BaseChatOpenAI):
             try:
                 stream = super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
                 for chunk in stream:
+                    self._check_cancel()
                     saw_chunk = True
                     last = chunk
                     text = _chunk_text(chunk)
@@ -451,6 +634,7 @@ class ChatOpenAI(_BaseChatOpenAI):
                 return
             except Exception as e:
                 _report_compat_issue("stream_failed", f"{type(e).__name__}: {e}")
+                self._check_cancel()
                 if (not yielded) and attempt < _STREAM_MAX_RETRIES \
                         and _is_retryable_stream_error(e):
                     self._notify_retry(attempt + 2, _STREAM_MAX_RETRIES + 1, e)
@@ -458,7 +642,7 @@ class ChatOpenAI(_BaseChatOpenAI):
                         "stream_retrying",
                         f"attempt {attempt + 2}: {type(e).__name__}",
                     )
-                    time.sleep(min(4.0, _STREAM_RETRY_DELAY * (attempt + 1)))
+                    self._retry_wait(min(4.0, _STREAM_RETRY_DELAY * (attempt + 1)))
                     continue
                 if yielded and acc.hold:
                     # 已经输出过部分内容：把扣住的内容交出去，再把真实错误抛给上层
@@ -476,6 +660,7 @@ class ChatOpenAI(_BaseChatOpenAI):
     # ---------- 异步流式 ----------
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         for attempt in range(_STREAM_MAX_RETRIES + 1):
+            self._check_cancel()
             acc = _StreamAccumulator()
             last = None
             yielded = False
@@ -483,6 +668,7 @@ class ChatOpenAI(_BaseChatOpenAI):
             try:
                 stream = super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
                 async for chunk in stream:
+                    self._check_cancel()
                     saw_chunk = True
                     last = chunk
                     text = _chunk_text(chunk)
@@ -515,6 +701,7 @@ class ChatOpenAI(_BaseChatOpenAI):
                 return
             except Exception as e:
                 _report_compat_issue("astream_failed", f"{type(e).__name__}: {e}")
+                self._check_cancel()
                 if (not yielded) and attempt < _STREAM_MAX_RETRIES \
                         and _is_retryable_stream_error(e):
                     self._notify_retry(attempt + 2, _STREAM_MAX_RETRIES + 1, e)
@@ -522,7 +709,8 @@ class ChatOpenAI(_BaseChatOpenAI):
                         "astream_retrying",
                         f"attempt {attempt + 2}: {type(e).__name__}",
                     )
-                    await asyncio.sleep(min(4.0, _STREAM_RETRY_DELAY * (attempt + 1)))
+                    await self._async_retry_wait(
+                        min(4.0, _STREAM_RETRY_DELAY * (attempt + 1)))
                     continue
                 if yielded and acc.hold:
                     try:

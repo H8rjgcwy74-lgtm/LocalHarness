@@ -53,7 +53,8 @@ from langchain_core.tools import tool, StructuredTool
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, AIMessageChunk
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from minicpm_compat import ChatOpenAI as LocalChatOpenAI
+from minicpm_compat import (ChatOpenAI as LocalChatOpenAI, http_cancel_scope,
+                            abort_http_for_event, build_cancelable_http_client)
 from skills_catalog import discover_skills, render_catalog
 from audit_log import (get_audit, install_log_capture, digest, summarize_args,
                        read_events, verify_chain)
@@ -486,10 +487,16 @@ Reply rules:
   the user's message before answering, and never begin with a timestamp or a role label.
 - The `[YYYY-MM-DD HH:MM:SS]` prefixes on user messages are metadata, not text to reproduce.
   Never output those prefixes.
-- You CAN write Markdown. In this GUI `[label](workspace/path)` becomes a clickable file chip and
-  http(s) URLs become clickable links. Never claim you cannot output links.
-- When the user asks for a path or URL, give a Markdown link such as
-  `[uploads](workspace/sessions/<sid>/uploads/)` instead of saying it is impossible.
+- You CAN write Markdown links. The syntax `[label](target)` is a real link: label is the
+  clickable text, target is the destination. In this GUI a local target such as
+  `[report](workspace/report.txt)` becomes a clickable file chip, and an http(s) target becomes
+  a clickable web link. The target does NOT have to be an http(s) URL — local workspace files
+  are valid link targets too. Never claim that a local file cannot be linked or has no URL.
+- When the user says "用 [name](URL) 即可" or asks for a link, emit an actual Markdown link:
+  `[filename](workspace/sessions/<sid>/uploads/file.txt)` for a workspace file, or
+  `[title](https://...)` for a web URL. Replace the placeholders with the real label and
+  target; never print the `[name](URL)` template literally, and never wrap the whole link in
+  backticks (backticked text is shown as code, not as a clickable link).
 - To use a tool, invoke it through the tool-calling interface. Never emit tool-call syntax
   (XML or JSON) as plain reply text — it will be shown to the user and will not run.
 - Call tools directly; tool calls are visible as collapsible blocks. Do not just describe a call
@@ -553,6 +560,36 @@ def _message_text(message: Any) -> str:
             if isinstance(b, dict) and b.get("type") in ("text", "text_delta")
         )
     return str(content or "")
+
+
+def _message_reasoning_text(message: Any) -> str:
+    """提取模型只放在 reasoning 字段、没有进入 content 的思考文本。"""
+    try:
+        kwargs = getattr(message, "additional_kwargs", None) or {}
+        if isinstance(kwargs, dict):
+            for key in ("reasoning_content", "reasoning"):
+                val = kwargs.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val
+        meta = getattr(message, "response_metadata", None) or {}
+        if isinstance(meta, dict):
+            for key in ("reasoning_content", "reasoning"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val
+        content = getattr(message, "content", "")
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in (
+                        "reasoning", "thinking"):
+                    parts.append(str(block.get("text") or
+                                     block.get("reasoning") or
+                                     block.get("thinking") or ""))
+            return "".join(parts)
+    except Exception as e:
+        error_log.swallow("harness_core._message_reasoning_text", e)
+    return ""
 
 
 # 兼容旧记录（[时间]role: 前缀）和新记录（只有用户消息带 [时间] 前缀）。
@@ -5501,8 +5538,10 @@ class Agent:
                 rt = self._runtimes.get(sid)
             if rt is not None:
                 rt.cancel_event.set()
+                abort_http_for_event(rt.cancel_event)
         else:
             self._cancel_event.set()
+            abort_http_for_event(self._cancel_event)
         try:
             if getattr(self, "dsh_plugins", None) is not None and self.allow_dsh_plugins:
                 self.dsh_plugins.cancel_active("user stop", session_id=sid)
@@ -5682,6 +5721,12 @@ class Agent:
             self.runner.shutdown_now(timeout=timeout)
         except Exception as e:
             error_log.swallow("harness_core.shutdown", e)
+        try:
+            http_client = getattr(self, "_http_client", None)
+            if http_client is not None:
+                http_client.close()
+        except Exception as e:
+            error_log.swallow("harness_core.shutdown.http", e)
 
     def set_permissions(self, full_access: bool, allow_exec: bool,
                         allow_skill_write: bool = False, allow_web_fetch: bool = False,
@@ -6144,9 +6189,29 @@ class Agent:
         old_llm = getattr(self, "llm", None)
         if old_llm is not None:
             vision_bridge.reset_capability(old_llm)
-        self.llm = LocalChatOpenAI(**local_llm_kwargs(self.cfg))
+        old_http = getattr(self, "_http_client", None)
+        if old_http is not None:
+            try:
+                old_http.close()
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._build_graph.close_http", e)
+        try:
+            self._http_client = build_cancelable_http_client(
+                timeout=getattr(self.cfg, "timeout", None) or None)
+        except Exception as e:
+            error_log.swallow("harness_core.Agent._build_graph.http_client", e)
+            self._http_client = None
+        llm_kw = local_llm_kwargs(self.cfg)
+        # 本地请求由 minicpm_compat 自己做流式重试；关掉 OpenAI SDK 内部重试，
+        # 避免用户点停止后 SDK 仍按退避再次连接模型。
+        llm_kw["max_retries"] = 0
+        llm_kw["http_socket_options"] = ()
+        if self._http_client is not None:
+            llm_kw["http_client"] = self._http_client
+        self.llm = LocalChatOpenAI(**llm_kw)
         try:
             self.llm._retry_notify = self._on_model_retry
+            self.llm._cancel_check = self._check_cancel
         except Exception as e:
             error_log.swallow("harness_core.Agent._build_graph.retry", e)
         prompt = SYSTEM_PROMPT
@@ -6310,8 +6375,11 @@ class Agent:
         )
         prompt += (
             "\n[CAPABILITY REMINDER]\n"
-            "You can output Markdown links. Never claim you cannot create links: put local "
-            "paths in `[name](workspace/...)` form and http(s) URLs in `[label](url)` form. "
+            "You can output Markdown links. `[name](target)` means a clickable label + target; "
+            "for local files use `[filename](workspace/...)` (a file chip in this GUI, no http "
+            "URL required), for web pages use `[title](https://...)`. Never claim you cannot "
+            "create links or that a local file has no link. Emit the real link with real values, "
+            "not the literal `[name](URL)` template, and do not put the link in backticks. "
             "Do not repeat the user's message or the transcript's timeline prefixes.\n"
         )
         self._system_prompt_base = prompt
@@ -8024,7 +8092,9 @@ class Agent:
                            on_token: Callable[[str], None] | None = None,
                            on_tool: Callable[[str, Any, str], None] | None = None,
                            on_tool_result: Callable[[str, str, str], None] | None = None,
-                           on_retry: Callable[[dict], None] | None = None) -> tuple[str, int]:
+                           on_retry: Callable[[dict], None] | None = None,
+                           on_empty_response: Callable[[dict], None] | None = None
+                           ) -> tuple[str, int]:
         """跑一轮模型推理，把新增消息写入会话记录，返回（答复文本, 新的 before）。
 
         有回调时走流式；否则保持原来的 invoke（CLI/后台汇总不受影响）。
@@ -8038,48 +8108,50 @@ class Agent:
         else:
             snapshot = list(self.history)
         snap_n = len(snapshot)
+        cancel_ev = rt.cancel_event if rt is not None else self._cancel_event
         _retry_tok = _CTX_RETRY.set(on_retry)
         try:
-            if on_token is None and on_tool is None and on_tool_result is None:
-                result = self.graph.invoke({"messages": snapshot})
-            else:
-                result = None
-                seen_calls: set[str] = set()
-                seen_results: set[str] = set()
-                for mode, chunk in self.graph.stream(
-                        {"messages": snapshot},
-                        stream_mode=["messages", "updates", "values"]):
-                    self._check_cancel()
-                    if mode == "messages":
-                        msg, _meta = chunk
-                        if isinstance(msg, AIMessageChunk):
-                            text = _message_text(msg)
-                            if text and on_token:
-                                on_token(text)
-                    elif mode == "updates" and isinstance(chunk, dict):
-                        for payload in chunk.values():
-                            if not isinstance(payload, dict):
-                                continue
-                            for msg in payload.get("messages") or []:
-                                if getattr(msg, "type", "") == "tool":
-                                    rid = str(getattr(msg, "tool_call_id", None) or
-                                              (getattr(msg, "name", ""), _message_text(msg)[:80]))
-                                    if rid not in seen_results:
-                                        seen_results.add(rid)
-                                        if on_tool_result:
-                                            on_tool_result(str(getattr(msg, "name", "") or "tool"),
-                                                           _message_text(msg), rid)
-                                for call in (getattr(msg, "tool_calls", None) or []):
-                                    cid = str(call.get("id") or
-                                              (call.get("name"), json.dumps(call.get("args"), sort_keys=True)))
-                                    if cid in seen_calls:
-                                        continue
-                                    seen_calls.add(cid)
-                                    if on_tool:
-                                        on_tool(str(call.get("name") or "?"),
-                                                call.get("args") or {}, cid)
-                    elif mode == "values":
-                        result = chunk
+            with http_cancel_scope(cancel_ev):
+                if on_token is None and on_tool is None and on_tool_result is None:
+                    result = self.graph.invoke({"messages": snapshot})
+                else:
+                    result = None
+                    seen_calls: set[str] = set()
+                    seen_results: set[str] = set()
+                    for mode, chunk in self.graph.stream(
+                            {"messages": snapshot},
+                            stream_mode=["messages", "updates", "values"]):
+                        self._check_cancel()
+                        if mode == "messages":
+                            msg, _meta = chunk
+                            if isinstance(msg, AIMessageChunk):
+                                text = _message_text(msg)
+                                if text and on_token:
+                                    on_token(text)
+                        elif mode == "updates" and isinstance(chunk, dict):
+                            for payload in chunk.values():
+                                if not isinstance(payload, dict):
+                                    continue
+                                for msg in payload.get("messages") or []:
+                                    if getattr(msg, "type", "") == "tool":
+                                        rid = str(getattr(msg, "tool_call_id", None) or
+                                                  (getattr(msg, "name", ""), _message_text(msg)[:80]))
+                                        if rid not in seen_results:
+                                            seen_results.add(rid)
+                                            if on_tool_result:
+                                                on_tool_result(str(getattr(msg, "name", "") or "tool"),
+                                                               _message_text(msg), rid)
+                                    for call in (getattr(msg, "tool_calls", None) or []):
+                                        cid = str(call.get("id") or
+                                                  (call.get("name"), json.dumps(call.get("args"), sort_keys=True)))
+                                        if cid in seen_calls:
+                                            continue
+                                        seen_calls.add(cid)
+                                        if on_tool:
+                                            on_tool(str(call.get("name") or "?"),
+                                                    call.get("args") or {}, cid)
+                        elif mode == "values":
+                            result = chunk
                 if not isinstance(result, dict) or "messages" not in result:
                     raise RuntimeError("stream ended without a final state")
         finally:
@@ -8087,6 +8159,31 @@ class Agent:
         res_msgs = list(result["messages"])
         for m in res_msgs:
             stamp_message(m)
+        final = res_msgs[-1] if res_msgs else None
+        content = getattr(final, "content", "") if final is not None else ""
+        if isinstance(content, list):
+            content = "".join(
+                b.get("text", "") for b in content if isinstance(b, dict)
+            )
+        answer = strip_timeline_prefix(str(content))
+        # 空答复不落盘、不返回静默空串：记下原因交给调用方提示，并去掉这条空
+        # 助手消息，历史保持以用户消息（或工具结果）结尾，用户可直接重试。
+        if (final is not None
+                and getattr(final, "type", "") == "ai"
+                and not answer.strip()
+                and not (getattr(final, "tool_calls", None) or [])):
+            info = self._empty_response_info(final)
+            try:
+                if on_empty_response is not None:
+                    on_empty_response(dict(info))
+            except Exception as e:
+                error_log.swallow("harness_core._invoke_and_append.on_empty", e)
+            try:
+                self.audit.log("chat.empty_response", session_id=sid,
+                               actor="agent", data=info)
+            except Exception as e:
+                error_log.swallow("harness_core._invoke_and_append.audit_empty", e)
+            res_msgs = res_msgs[:-1]
         # before = 本轮开始前已落盘的条数；快照里 before 之后的条目（收件箱注入）也要随本轮落盘
         base_idx = min(int(before), snap_n)
         if rt is not None:
@@ -8108,13 +8205,27 @@ class Agent:
             self.history[:] = res_msgs
             if hasattr(self, "_sync_seqs"):
                 self._sync_seqs(base_idx, new_seqs)
-        final = res_msgs[-1] if res_msgs else None
-        content = getattr(final, "content", "") if final is not None else ""
-        if isinstance(content, list):
-            content = "".join(
-                b.get("text", "") for b in content if isinstance(b, dict)
-            )
-        return strip_timeline_prefix(str(content)), len(self.history)
+        return answer, len(self.history)
+
+    def _empty_response_info(self, message: Any) -> dict:
+        """整理空答复的可读原因（finish_reason / 模型 / 是否只有思考文本）。"""
+        meta = {}
+        try:
+            raw_meta = getattr(message, "response_metadata", None) or {}
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+        except Exception:
+            meta = {}
+        finish = str(meta.get("finish_reason") or meta.get("finishReason") or "").strip()
+        model = str(meta.get("model_name") or meta.get("model") or
+                    getattr(self.cfg, "model", "") or "").strip()
+        reasoning = _message_reasoning_text(message).strip()
+        return {
+            "finish_reason": finish,
+            "model": model,
+            "reasoning": bool(reasoning),
+            "reasoning_chars": len(reasoning),
+        }
 
     def _run_rounds(self, sid: str, before: int, media_before: dict,
                     emit: Callable[[str], None],
@@ -8123,7 +8234,9 @@ class Agent:
                     on_tool: Callable[[str, Any, str], None] | None = None,
                     on_tool_result: Callable[[str, str, str], None] | None = None,
                     on_round: Callable[[], None] | None = None,
-                    on_retry: Callable[[dict], None] | None = None) -> str:
+                    on_retry: Callable[[dict], None] | None = None,
+                    on_empty_response: Callable[[dict], None] | None = None
+                    ) -> str:
         """同一回合内等**本会话**的后台任务：结果/用户插话一到就继续推理，任务全完才收尾。
 
         等待预算默认 3600s（HARNESS_TASK_WAIT 可配）。预算内不空转模型：
@@ -8154,7 +8267,8 @@ class Agent:
             try:
                 answer, before = self._invoke_and_append(
                     sid, before, on_token=on_token, on_tool=on_tool,
-                    on_tool_result=on_tool_result, on_retry=on_retry)
+                    on_tool_result=on_tool_result, on_retry=on_retry,
+                    on_empty_response=on_empty_response)
             except Exception:
                 self._persist_injected_tail(sid, before)
                 raise
@@ -8195,7 +8309,8 @@ class Agent:
                 try:
                     answer, before = self._invoke_and_append(
                         sid, before, on_token=on_token, on_tool=on_tool,
-                        on_tool_result=on_tool_result, on_retry=on_retry)
+                        on_tool_result=on_tool_result, on_retry=on_retry,
+                        on_empty_response=on_empty_response)
                 except Exception:
                     self._persist_injected_tail(sid, before)
                     raise
@@ -8272,7 +8387,9 @@ class Agent:
                           on_tool: Callable[[str, Any, str], None] | None = None,
                           on_tool_result: Callable[[str, str, str], None] | None = None,
                           session_id: str | None = None,
-                          on_round: Callable[[], None] | None = None) -> str:
+                          on_round: Callable[[], None] | None = None,
+                          on_empty_response: Callable[[dict], None] | None = None
+                          ) -> str:
         """后台任务完成后的自动续跑（按会话）：注入结果、再推理、给出汇总，无需用户输入。
 
         GUI 在“该会话空闲 + 收件箱有它的结果”时调用；该会话已在跑则返回空串，
@@ -8323,7 +8440,8 @@ class Agent:
                 return self._run_rounds(sid, before, media_before, emit,
                                         on_token=on_token, on_tool=on_tool,
                                         on_tool_result=on_tool_result,
-                                        on_round=on_round)
+                                        on_round=on_round,
+                                        on_empty_response=on_empty_response)
             finally:
                 self._clear_hook_turn(sid)
                 with self._sleep_lock:
@@ -8344,7 +8462,8 @@ class Agent:
                 answer = self._run_rounds(sid, before, media_before, emit,
                                           on_token=on_token, on_tool=on_tool,
                                           on_tool_result=on_tool_result,
-                                          on_round=on_round)
+                                          on_round=on_round,
+                                          on_empty_response=on_empty_response)
             finally:
                 self._clear_hook_turn(sid)
                 with self._sleep_lock:
@@ -8392,10 +8511,44 @@ class Agent:
              on_tool_result: Callable[[str, str, str], None] | None = None,
              session_id: str | None = None,
              on_round: Callable[[], None] | None = None,
-             on_retry: Callable[[dict], None] | None = None) -> str:
+             on_retry: Callable[[dict], None] | None = None,
+             on_empty_response: Callable[[dict], None] | None = None) -> str:
         """对话入口（按会话）：若本地模型正为媒体任务休眠，先提前结束休眠（按需重新加载，
         不打断 ComfyUI）；整个回合计入 _turn_active，期间媒体任务不会触发休眠。
         多会话并发：只绑定 session_id 对应会话的 runtime，不碰活动会话/其它会话。"""
+        return self._chat_entry(False, user_text, on_progress=on_progress,
+                                images=images, on_token=on_token, on_tool=on_tool,
+                                on_tool_result=on_tool_result,
+                                session_id=session_id, on_round=on_round,
+                                on_retry=on_retry,
+                                on_empty_response=on_empty_response)
+
+    def retry_last(self, on_progress: Callable[[str], None] | None = None,
+                   on_token: Callable[[str], None] | None = None,
+                   on_tool: Callable[[str, Any, str], None] | None = None,
+                   on_tool_result: Callable[[str, str, str], None] | None = None,
+                   session_id: str | None = None,
+                   on_round: Callable[[], None] | None = None,
+                   on_retry: Callable[[dict], None] | None = None,
+                   on_empty_response: Callable[[dict], None] | None = None) -> str:
+        """重试上一条未得到正文的用户消息：不重复追加用户消息，直接重新请求模型。"""
+        return self._chat_entry(True, "", on_progress=on_progress, images=None,
+                                on_token=on_token, on_tool=on_tool,
+                                on_tool_result=on_tool_result,
+                                session_id=session_id, on_round=on_round,
+                                on_retry=on_retry,
+                                on_empty_response=on_empty_response)
+
+    def _chat_entry(self, retry: bool, user_text: str,
+                    on_progress: Callable[[str], None] | None = None,
+                    images: list[Path] | None = None,
+                    on_token: Callable[[str], None] | None = None,
+                    on_tool: Callable[[str, Any, str], None] | None = None,
+                    on_tool_result: Callable[[str, str, str], None] | None = None,
+                    session_id: str | None = None,
+                    on_round: Callable[[], None] | None = None,
+                    on_retry: Callable[[dict], None] | None = None,
+                    on_empty_response: Callable[[dict], None] | None = None) -> str:
         if "_runtimes" not in self.__dict__:
             self._enter_chat_turn()
             try:
@@ -8403,7 +8556,9 @@ class Agent:
                                        on_token=on_token, on_tool=on_tool,
                                        on_tool_result=on_tool_result,
                                        session_id=session_id, on_round=on_round,
-                                       on_retry=on_retry)
+                                       on_retry=on_retry,
+                                       on_empty_response=on_empty_response,
+                                       retry=retry)
             finally:
                 with self._sleep_lock:
                     self._turn_active = max(0, self._turn_active - 1)
@@ -8426,7 +8581,9 @@ class Agent:
                                        on_token=on_token, on_tool=on_tool,
                                        on_tool_result=on_tool_result,
                                        session_id=sid, on_round=on_round,
-                                       on_retry=on_retry)
+                                       on_retry=on_retry,
+                                       on_empty_response=on_empty_response,
+                                       retry=retry)
             finally:
                 with self._sleep_lock:
                     self._turn_active = max(0, self._turn_active - 1)
@@ -8440,7 +8597,9 @@ class Agent:
                    on_tool_result: Callable[[str, str, str], None] | None = None,
                    session_id: str | None = None,
                    on_round: Callable[[], None] | None = None,
-                   on_retry: Callable[[dict], None] | None = None) -> str:
+                   on_retry: Callable[[dict], None] | None = None,
+                   on_empty_response: Callable[[dict], None] | None = None,
+                   retry: bool = False) -> str:
         def emit(s: str):
             for fn in (self._on_log, on_progress):
                 if fn:
@@ -8454,31 +8613,41 @@ class Agent:
                   or (self._current_session_id() if "_runtimes" in self.__dict__
                       else (self.sessions.active_id() or "")))
         is_first = not any(getattr(m, "type", "") == "human" for m in self.history)
-        # 图片/视频：原生多模态模型走媒体块，纯文本模型降级为路径文字
-        media = [p for p in (images or []) if p]
-        caps = self._media_capability(media) if media else {}
-        content = vision_bridge.build_content(
-            user_text, media, caps, ws=self.ws, on_progress=emit)
-        # 用户消息打上真实发生时间，先落盘再调用模型（崩溃后仍能还原用户输入）
-        user_msg = stamp_message(HumanMessage(content=content))
-        if rt is not None:
-            with rt.lock:
+        if retry:
+            # 重试：不追加重复的用户消息，也不重复触发用户提交钩子
+            before = len(self.history)
+            self._begin_hook_turn(sid)
+            try:
+                self.audit.log("chat.retry", session_id=sid, actor="user",
+                               data={"before": before})
+            except Exception as e:
+                error_log.swallow("harness_core.Agent._chat_impl.retry_audit", e)
+        else:
+            # 图片/视频：原生多模态模型走媒体块，纯文本模型降级为路径文字
+            media = [p for p in (images or []) if p]
+            caps = self._media_capability(media) if media else {}
+            content = vision_bridge.build_content(
+                user_text, media, caps, ws=self.ws, on_progress=emit)
+            # 用户消息打上真实发生时间，先落盘再调用模型（崩溃后仍能还原用户输入）
+            user_msg = stamp_message(HumanMessage(content=content))
+            if rt is not None:
+                with rt.lock:
+                    self.history.append(user_msg)
+                    self._seq_of.extend(self.sessions.append_messages([user_msg], sid))
+            else:
                 self.history.append(user_msg)
                 self._seq_of.extend(self.sessions.append_messages([user_msg], sid))
-        else:
-            self.history.append(user_msg)
-            self._seq_of.extend(self.sessions.append_messages([user_msg], sid))
-        self.audit.log("message.user", session_id=sid, actor="user",
-                       data=digest(user_text) | {"media": len(media),
-                                                "image": caps.get("image", False),
-                                                "video": caps.get("video", False)})
+            self.audit.log("message.user", session_id=sid, actor="user",
+                           data=digest(user_text) | {"media": len(media),
+                                                    "image": caps.get("image", False),
+                                                    "video": caps.get("video", False)})
 
-        before = len(self.history)
-        # 提醒钩子：新回合开始清掉上一轮提醒，再触发 SessionStart / UserPromptSubmit
-        self._begin_hook_turn(sid)
-        if is_first:
-            self._fire_hooks("SessionStart", sid=sid)
-        self._fire_hooks("UserPromptSubmit", sid=sid)
+            before = len(self.history)
+            # 提醒钩子：新回合开始清掉上一轮提醒，再触发 SessionStart / UserPromptSubmit
+            self._begin_hook_turn(sid)
+            if is_first:
+                self._fire_hooks("SessionStart", sid=sid)
+            self._fire_hooks("UserPromptSubmit", sid=sid)
         # 记录 workspace 媒体快照：本轮 agent 生成的图片/视频要靠它自动露出
         media_before = file_bridge.snapshot_media(self.ws)
         self._cancel_event.clear()
@@ -8486,11 +8655,13 @@ class Agent:
             answer = self._run_rounds(sid, before, media_before, emit,
                                       on_token=on_token, on_tool=on_tool,
                                       on_tool_result=on_tool_result,
-                                      on_round=on_round, on_retry=on_retry)
-            self.audit.log("message.assistant", session_id=sid, actor="agent",
-                           data=digest(answer))
-            if is_first:
-                self._auto_title(sid, user_text, answer)
+                                      on_round=on_round, on_retry=on_retry,
+                                      on_empty_response=on_empty_response)
+            if str(answer or "").strip():
+                self.audit.log("message.assistant", session_id=sid, actor="agent",
+                               data=digest(answer))
+                if is_first and not retry:
+                    self._auto_title(sid, user_text, answer)
             return answer
         except ChatCancelled:
             self.audit.log("chat.cancelled", session_id=sid, actor="user",

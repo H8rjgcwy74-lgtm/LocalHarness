@@ -731,6 +731,11 @@ class HarnessGUI:
         self._stream_pending = ""
         self._stream_cur: dict | None = None   # 当前流式气泡的增量渲染状态
         self._stream_states: list[dict] = []   # 本轮所有流式气泡状态（定稿/清理用）
+        self._thinking_sid: str | None = None  # “agent：思考中”占位的归属会话
+        self._empty_retry_seq = 0
+        self._empty_tokens: dict[str, int] = {}
+        self._empty_block_keys: dict[str, str] = {}
+        self._retry_notice_keys: dict[str, list[str]] = {}
         self._tool_seq = 0
         self._tool_blocks: dict[str, dict] = {}
         self._tool_result_pending: dict[str, str] = {}
@@ -7357,11 +7362,18 @@ class HarnessGUI:
         return list(getattr(self.agent, "history", []))
 
     def _reset_stream_state(self):
+        try:
+            self._clear_thinking_placeholder()
+        except Exception as e:
+            error_log.swallow("harness_gui._reset_stream_state.thinking", e)
         self._stream_tags = []
         self._stream_tag = None
         self._stream_pending = ""
         self._stream_cur = None
         self._stream_states = []
+        self._empty_tokens = {}
+        self._empty_block_keys = {}
+        self._retry_notice_keys = {}
 
     def _return_to_live_view(self, toast: bool = False):
         """兼容保留：不再有只读查看模式。"""
@@ -8026,11 +8038,8 @@ class HarnessGUI:
     def _insert_md(self, text: str, bubble_tag: str, base_font_tag: str,
                    bg_tag: str = "", lazy_media: bool = False):
         """把 markdown 片段渲染进 chat，应用文字级底色与内联样式。"""
-        # 兼容历史消息：把 `workspace/xxx` 行内代码转成可点击文件名链接
-        text = re.sub(
-            r"`((?:workspace/|[./])[^`\n]+)`",
-            lambda m: f"[{Path(m.group(1)).name}]({m.group(1)})",
-            text)
+        # 只渲染标准 Markdown 链接 [文字](目标)；反引号里的路径保留为行内代码，
+        # 不做“看到 /xxx 或 workspace/xxx 就当本地文件”的强行转换。
         # 裸 URL（如 http://127.0.0.1:8000/xxx.html）缩短成 [域名/文件名](url)，
         # 避免长 URL 在对话区按字符折行显示成一坨
         def _shorten_bare_url(m):
@@ -8967,7 +8976,182 @@ class HarnessGUI:
             pos = nl + 1
         return last
 
+    def _show_thinking_placeholder(self, sid=None):
+        """等待首个正文/工具/答复时，在对话末尾占一行“agent：思考中”。"""
+        sid = str(sid or self._viewed_sid())
+        if not sid or sid != self._viewed_sid():
+            return
+        if (getattr(self, "_thinking_sid", None) == sid
+                and self.chat.tag_ranges("thinking_ph")):
+            return
+        self._clear_thinking_placeholder()
+        try:
+            self._ensure_chat_visible()
+            self.chat.configure(state="normal")
+            try:
+                if self.chat.get("end-2c", "end-1c") != "\n":
+                    self.chat.insert("end", "\n")
+                self.chat.insert("end", t("chat.thinking") + "\n",
+                                 ("thinking_ph", "bubble_sys", "system", "msg_gap"))
+                self.chat.tag_configure("thinking_ph", foreground=MUTED,
+                                        font=(UI_FONT, 10, "italic"))
+            finally:
+                self.chat.configure(state="disabled")
+            self._thinking_sid = sid
+            self._chat_see_end()
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._show_thinking_placeholder", e)
+
+    def _clear_thinking_placeholder(self):
+        if getattr(self, "_thinking_sid", None) is None:
+            return
+        self._thinking_sid = None
+        try:
+            rng = self.chat.tag_ranges("thinking_ph")
+            if not rng:
+                return
+            self.chat.configure(state="normal")
+            try:
+                self.chat.delete(rng[0], rng[-1])
+            finally:
+                self.chat.configure(state="disabled")
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._clear_thinking_placeholder", e)
+
+    def _format_empty_reason(self, info: dict | None) -> str:
+        info = info if isinstance(info, dict) else {}
+        finish = str(info.get("finish_reason") or "").strip()
+        if finish == "length":
+            why = t("chat.no_content.reason_length")
+        elif finish:
+            why = t("chat.no_content.reason_finish", finish=finish)
+        else:
+            why = t("chat.no_content.reason_unknown")
+        lines = [f"{t('chat.no_content.reason_label')} {why}"]
+        if info.get("reasoning"):
+            lines.append(t("chat.no_content.reason_reasoning",
+                           chars=int(info.get("reasoning_chars") or 0)))
+        model = str(info.get("model") or "").strip()
+        if model:
+            lines.append(t("chat.no_content.reason_model", model=model))
+        return "\n".join(lines)
+
+    def _show_empty_answer_block(self, sid, info: dict | None = None):
+        """模型未返回正文：保留已有流式内容，给出默认折叠原因与重试按钮。"""
+        sid = str(sid or self._viewed_sid())
+        self._clear_thinking_placeholder()
+        # 已流出的正文不静默丢弃：定稿保留，并让 done 清理不再删除它
+        states = list(getattr(self, "_stream_states", []) or [])
+        last = states[-1] if states else None
+        if last is not None and last["raw"].strip():
+            self._stream_finish()
+            old_tags = list(self._stream_tags)
+            self.chat.configure(state="normal")
+            try:
+                for tag in old_tags:
+                    if tag == last["tag"]:
+                        continue
+                    rng = self.chat.tag_ranges(tag)
+                    if rng:
+                        self.chat.delete(rng[0], rng[-1])
+                self.chat.insert("end", "\n", ())
+                self._tool_group = None
+                self._append_agent_tail(last["raw"])
+                self._chat_see_end()
+            except Exception as e:
+                error_log.swallow("harness_gui._show_empty_answer_block.keep", e)
+            finally:
+                self.chat.configure(state="disabled")
+            self._stream_tags = []
+            self._stream_tag = None
+            self._stream_cur = None
+            self._stream_states = []
+            self._stream_pending = ""
+        else:
+            self._clear_stream_bubbles()
+        if not sid:
+            return
+        self._empty_retry_seq = getattr(self, "_empty_retry_seq", 0) + 1
+        token = self._empty_retry_seq
+        self._empty_tokens[sid] = token
+        old_key = self._empty_block_keys.pop(sid, None)
+        if old_key:
+            self._delete_notice_block(old_key)
+
+        def _retry():
+            self._retry_empty_turn(sid, token)
+
+        key = self._append_notice_block(
+            t("chat.no_content.title"),
+            self._format_empty_reason(info),
+            action_text=t("chat.retry"),
+            action_cb=_retry,
+        )
+        self._empty_block_keys[sid] = key
+
+    def _clear_retry_notices(self, sid):
+        keys = self._retry_notice_keys.pop(str(sid or ""), []) or []
+        for key in keys:
+            self._delete_notice_block(key)
+
+    def _delete_notice_block(self, key: str):
+        info = self._tool_blocks.get(key)
+        if not info:
+            return
+        self.chat.configure(state="normal")
+        try:
+            for tag in (info.get("action_tag"), info.get("hdr"), info.get("det")):
+                if not tag:
+                    continue
+                rng = self.chat.tag_ranges(tag)
+                if rng:
+                    self.chat.delete(rng[0], rng[-1])
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._delete_notice_block", e)
+        finally:
+            self.chat.configure(state="disabled")
+        frame = info.get("action_frame")
+        if frame is not None:
+            try:
+                frame.destroy()
+            except Exception as e:
+                error_log.swallow("harness_gui._delete_notice_block.destroy", e)
+        self._tool_blocks.pop(key, None)
+
+    def _retry_empty_turn(self, sid, token):
+        sid = str(sid or "")
+        if not sid or self._empty_tokens.get(sid) != token:
+            return
+        if sid != self._viewed_sid():
+            return
+        if sid in self.running_sids or sid in self._compressing_sids:
+            self._toast(t("busy"))
+            return
+        key = self._empty_block_keys.pop(sid, None)
+        self._empty_tokens.pop(sid, None)
+        if key:
+            self._delete_notice_block(key)
+        self._begin_retry(sid)
+
+    def _begin_retry(self, sid):
+        sid = str(sid or "")
+        if (not sid or sid in self.running_sids
+                or not self.agent.sessions.known(sid)):
+            return False
+        self.running_sids.add(sid)
+        self._stopping_sids.discard(sid)
+        self._live_buf[sid] = []
+        self._live_base.pop(sid, None)
+        self._sync_busy_flag()
+        if sid == self._viewed_sid():
+            self._show_thinking_placeholder(sid)
+            self._update_turn_controls()
+        self._refresh_sessions()
+        threading.Thread(target=self._retry_worker, args=(sid,), daemon=True).start()
+        return True
+
     def _stream_new_bubble(self):
+        self._clear_thinking_placeholder()
         self._stream_seq = getattr(self, "_stream_seq", 0) + 1
         n = self._stream_seq
         tag = f"streambub_{n}"
@@ -9108,7 +9292,11 @@ class HarnessGUI:
 
     def _stream_answer(self, ans: str):
         """收到最终答复：流式气泡与答复一致时原地定稿（不重建），否则回退重绘。"""
+        self._clear_thinking_placeholder()
         self._stream_finish()
+        if not str(ans or "").strip():
+            self._show_empty_answer_block(self._viewed_sid(), {})
+            return
         states = list(getattr(self, "_stream_states", []) or [])
         last = states[-1] if states else None
         old_tags = list(self._stream_tags)
@@ -9295,6 +9483,7 @@ class HarnessGUI:
     def _append_tool_block(self, name: str, args, result: str | None = None,
                            call_id: str = "", live: bool = True) -> str:
         """插入可折叠工具块：标题一行，参数/结果默认折叠。"""
+        self._clear_thinking_placeholder()
         key = str(call_id or f"tool_{self._tool_seq}_{name}")
         if key in self._tool_blocks:
             info = self._tool_blocks[key]
@@ -9384,8 +9573,10 @@ class HarnessGUI:
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._insert_tool_detail", e)
 
-    def _append_notice_block(self, title: str, detail: str) -> str:
+    def _append_notice_block(self, title: str, detail: str, *,
+                             action_text: str = "", action_cb=None) -> str:
         """插入独立可折叠提示块（默认折叠）：标题一行，详情展开后才显示。"""
+        self._clear_thinking_placeholder()
         self._stream_finish()
         self._ensure_chat_visible()
         self._stream_tag = None
@@ -9412,6 +9603,24 @@ class HarnessGUI:
                                lambda e: self.chat.configure(cursor="hand2"))
             self.chat.tag_bind(hdr, "<Leave>",
                                lambda e: self.chat.configure(cursor=""))
+            if action_cb is not None and action_text:
+                action_tag = f"noticeact_{n}"
+                frame = tk.Frame(self.chat, bg=CHAT_BG)
+                btn = RoundWidget(
+                    frame, action_text, fill=CYAN, fg=NAVY_DEEP,
+                    active_fill=CYAN_DARK, active_fg="#FFFFFF",
+                    parent_bg=CHAT_BG, radius=10, padx=12, pady=4,
+                    font=(UI_FONT, 9, "bold"), command=action_cb)
+                btn.pack(side="left")
+                start = self.chat.index("end-1c")
+                self.chat.window_create("end", window=frame, padx=16, pady=2)
+                self.chat.insert("end", "\n", (action_tag,))
+                end = self.chat.index("end-1c")
+                self.chat.tag_add(action_tag, start, end)
+                info["action_tag"] = action_tag
+                info["action_frame"] = frame
+                info["action_btn"] = btn
+                self._chat_tables.append(frame)
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._append_notice_block", e)
         self.chat.configure(state="disabled")
@@ -9465,6 +9674,7 @@ class HarnessGUI:
 
     def _clear_stream_bubbles(self):
         """删除流式临时气泡；工具块保留。"""
+        self._clear_thinking_placeholder()
         if not self._stream_tags:
             self._stream_tag = None
             self._stream_cur = None
@@ -10948,8 +11158,9 @@ class HarnessGUI:
                                    max_attempts=info.get("max_attempts")))
                 lines.append(t("retry.backend.detail_label"))
                 lines.append(str(info.get("error") or "")[:2000])
-                self._append_notice_block(t("retry.backend.title"),
-                                          "\n".join(lines))
+                key = self._append_notice_block(t("retry.backend.title"),
+                                                "\n".join(lines))
+                self._retry_notice_keys.setdefault(str(sid), []).append(key)
             elif kind == "you":
                 self._append_chat_msg(t("you"), str(data or ""))
             elif kind == "answer":
@@ -10961,6 +11172,8 @@ class HarnessGUI:
                         self._speak_async(str(data))
                 except Exception as e:
                     error_log.swallow("harness_gui.HarnessGUI._apply_view_event", e)
+            elif kind == "empty_answer":
+                self._show_empty_answer_block(sid, data if isinstance(data, dict) else {})
         except Exception as e:
             error_log.swallow("harness_gui.HarnessGUI._apply_view_event", e)
 
@@ -10995,6 +11208,16 @@ class HarnessGUI:
                             error_log.swallow(
                                 "harness_gui.HarnessGUI._replay_live_for_view", e)
                 return
+            empty_info = None
+            for k, d in buf:
+                if k == "empty_answer":
+                    empty_info = d if isinstance(d, dict) else {}
+            if empty_info is not None:
+                for k, d in list(buf):
+                    if k in ("stream", "tool_call", "tool_result"):
+                        self._apply_view_event(sid, k, d)
+                self._apply_view_event(sid, "empty_answer", empty_info)
+                return
             base = self._live_base.get(sid)
             msgs = getattr(self, "_chat_msgs", []) or []
             if base is not None and len(msgs) > int(base):
@@ -11014,9 +11237,15 @@ class HarnessGUI:
         self._stopping_sids.discard(sid)
         self._live_buf[sid] = []
         self._live_base.pop(sid, None)
+        # 新回合开始：上一轮“未返回正文”的重试按钮失效并收起
+        self._empty_tokens.pop(sid, None)
+        old_key = self._empty_block_keys.pop(sid, None)
+        if old_key:
+            self._delete_notice_block(old_key)
         if sid == self._viewed_sid():
             self._chat_follow = True
             self._append_chat_msg(t("you"), text)
+            self._show_thinking_placeholder(sid)
         else:
             self._live_record(sid, "you", text)
         self._sync_busy_flag()
@@ -11096,6 +11325,7 @@ class HarnessGUI:
         self._pending_auto_sids.discard(sid)
         self.agent.request_stop(sid)
         try:
+            self._clear_retry_notices(sid)
             self.stop_btn.set_text(t("chat.stopping"))
             self.stop_btn.set_enabled(False)
         except Exception as e:
@@ -11507,18 +11737,70 @@ class HarnessGUI:
             self.q.put(("round", (sid, int(base) if base is not None else 0)))
         def on_retry(info):
             put("backend_retry", info or {})
+        empty_info = {}
+        def on_empty_response(info):
+            empty_info.clear()
+            empty_info.update(info or {})
         try:
             ans = self.agent.chat(text, on_progress=progress, images=images,
                                   on_token=on_token, on_tool=on_tool,
                                   on_tool_result=on_tool_result,
                                   session_id=sid, on_round=on_round,
-                                  on_retry=on_retry)
-            put("answer", ans)
+                                  on_retry=on_retry,
+                                  on_empty_response=on_empty_response)
+            if str(ans or "").strip():
+                put("answer", ans)
+            else:
+                put("empty_answer", dict(empty_info))
         except ChatCancelled:
             put("answer", t("chat.stopped"))
         except Exception as e:
             error_log.report_error(
                 "chat", "run", e, level="error",
+                session_id=sid,
+                user_visible=True)
+            put("answer", f"[error] {type(e).__name__}: {str(e)[:200]}")
+        finally:
+            self.q.put(("done", sid))
+
+    def _retry_worker(self, sid=None):
+        sid = str(sid or self._viewed_sid())
+        def progress(s):
+            self.q.put(("log", s))
+        def put(kind, data):
+            self.q.put((kind, (sid, data)))
+        def on_token(s):
+            put("stream", s)
+        def on_tool(name, args, call_id=""):
+            put("tool_call", (name, args, call_id))
+        def on_tool_result(name, content, call_id=""):
+            put("tool_result", (name, content, call_id))
+        def on_round(base=None):
+            self.q.put(("round", (sid, int(base) if base is not None else 0)))
+        def on_retry(info):
+            put("backend_retry", info or {})
+        empty_info = {}
+        def on_empty_response(info):
+            empty_info.clear()
+            empty_info.update(info or {})
+        try:
+            retry_fn = getattr(self.agent, "retry_last", None)
+            if retry_fn is None:
+                raise RuntimeError("retry_last unavailable")
+            ans = retry_fn(on_progress=progress, on_token=on_token,
+                           on_tool=on_tool, on_tool_result=on_tool_result,
+                           session_id=sid, on_round=on_round,
+                           on_retry=on_retry,
+                           on_empty_response=on_empty_response)
+            if str(ans or "").strip():
+                put("answer", ans)
+            else:
+                put("empty_answer", dict(empty_info))
+        except ChatCancelled:
+            put("answer", t("chat.stopped"))
+        except Exception as e:
+            error_log.report_error(
+                "chat", "retry", e, level="error",
                 session_id=sid,
                 user_visible=True)
             put("answer", f"[error] {type(e).__name__}: {str(e)[:200]}")
@@ -11582,13 +11864,20 @@ class HarnessGUI:
             put("tool_result", (name, content, call_id))
         def on_round(base=None):
             self.q.put(("round", (sid, int(base) if base is not None else 0)))
+        empty_info = {}
+        def on_empty_response(info):
+            empty_info.clear()
+            empty_info.update(info or {})
         try:
             ans = self.agent.resume_from_inbox(
                 on_progress=progress, on_token=on_token, on_tool=on_tool,
                 on_tool_result=on_tool_result, session_id=sid,
-                on_round=on_round)
-            if ans:
+                on_round=on_round,
+                on_empty_response=on_empty_response)
+            if str(ans or "").strip():
                 put("answer", ans)
+            elif empty_info:
+                put("empty_answer", dict(empty_info))
         except ChatCancelled:
             put("answer", t("chat.stopped"))
         except Exception as e:
@@ -11747,7 +12036,7 @@ class HarnessGUI:
                 if kind == "log":
                     self._on_log_line(str(payload or ""))
                 elif kind in ("stream", "tool_call", "tool_result", "answer",
-                              "backend_retry"):
+                              "empty_answer", "backend_retry"):
                     # 多会话并发：事件带会话 id；当前查看的会话实时上屏，其它会话进缓冲
                     try:
                         sid, data = payload
@@ -11759,7 +12048,7 @@ class HarnessGUI:
                         # 历史分批渲染期间先缓冲，渲染完成由 _replay_live_for_view 统一补画
                         if not getattr(self, "_chat_loading", False):
                             self._apply_view_event(sid, kind, data)
-                    elif kind == "answer":
+                    elif kind in ("answer", "empty_answer"):
                         self._unread_sids.add(sid)
                 elif kind == "round":
                     try:

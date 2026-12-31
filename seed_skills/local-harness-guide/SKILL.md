@@ -47,10 +47,18 @@ author: System Origin
   hooks and the built-in safety hook) / Monitoring (监控: poison observer, review timeout
   default 120 s (1–600 adjustable), and canary decoys) /
   Logs (日志: audit log viewer, verification and export) / Updates & maintenance (更新与维护).
-- Chat: Enter sends, Shift+Enter newline; Stop interrupts the current turn; tick
+- Chat: Enter sends, Shift+Enter newline; Stop interrupts the current turn (aborting
+  an in-flight model request and cancelling pending automatic backend retries); Markdown
+  links use `[name](target)` — a local workspace path target becomes a file chip, an
+  http(s) target becomes a web link; backticked paths stay inline code; tick
   "直接生成媒体" (direct media) to skip the model and submit a media task (the type menu
   disables 图生图 unless a Chroma model is configured); the sidebar has long-term memory
-  (长期记忆). Long chats page in; tool blocks collapse to save memory.
+  (长期记忆). Long chats page in; tool blocks collapse to save memory. While waiting for
+  the model, a muted "agent：思考中" placeholder shows at the end of the chat and is
+  replaced by streamed text, tool calls or the final answer. If the model returns no
+  body, a collapsed "未返回正文" block shows its reason (finish_reason, model, whether
+  only reasoning was returned) and a Retry button; Retry re-asks without adding a
+  duplicate user message, and an empty assistant reply is not stored as a blank message.
 - Tasks (任务) cancels background tasks, jobs and alarms. Skills (技能) manages trust,
   import, delete (archived, recoverable) and shows each skill's preview.
 

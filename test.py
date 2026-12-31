@@ -13341,6 +13341,136 @@ class MediaVoiceSmartTests(Base):
         self.assertEqual(notes[0]["max_attempts"], 3)
         self.assertIn("Internal Server Error", notes[0]["error"])
 
+    def test_minicpm_retries_stop_when_user_cancels(self):
+        import minicpm_compat as mc
+
+        class Cancelled(Exception):
+            pass
+
+        calls = {"n": 0}
+
+        def fail_stream(self, messages, stop=None, run_manager=None, **kwargs):
+            calls["n"] += 1
+            def gen():
+                raise RuntimeError("Model unloaded.")
+                yield  # pragma: no cover
+            return gen()
+
+        m = self._mk_minicpm()
+        stopped = {"v": False}
+        notes = []
+
+        def check():
+            if stopped["v"]:
+                raise Cancelled()
+
+        def notify(info):
+            notes.append(info)
+            stopped["v"] = True   # 用户看到第 2/3 次重试提示时点了停止
+
+        m._retry_notify = notify
+        m._cancel_check = check
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", fail_stream), \
+                mock.patch.object(mc, "_STREAM_RETRY_DELAY", 0.5), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            with self.assertRaises(Cancelled):
+                list(m._stream([]))
+        self.assertEqual(calls["n"], 1)          # 停止后绝不发起下一次重试
+        self.assertEqual(len(notes), 1)
+
+        # 已停止时连第一次请求也不再发起
+        calls["n"] = 0
+        m2 = self._mk_minicpm()
+        m2._cancel_check = check
+        with mock.patch.object(mc._BaseChatOpenAI, "_stream", fail_stream), \
+                mock.patch.object(mc, "_report_compat_issue", lambda *a, **k: None):
+            with self.assertRaises(Cancelled):
+                list(m2._stream([]))
+        self.assertEqual(calls["n"], 0)
+
+    def test_request_stop_aborts_blocking_model_http_stream_immediately(self):
+        serv = socket.socket()
+        serv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        serv.bind(("127.0.0.1", 0))
+        port = serv.getsockname()[1]
+        serv.listen(1)
+        accepted = threading.Event()
+        release = threading.Event()
+
+        def serve():
+            conn = None
+            try:
+                conn, _ = serv.accept()
+                accepted.set()
+                try:
+                    conn.recv(65536)
+                except Exception as e:
+                    error_log.swallow("test.blocking_server.recv", e)
+                release.wait(5)
+            except Exception as e:
+                error_log.swallow("test.blocking_server.accept", e)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception as e:
+                        error_log.swallow("test.blocking_server.close", e)
+
+        threading.Thread(target=serve, daemon=True).start()
+        ag = hc.Agent(self.ws, hc.LocalConfig(
+            base_url=f"http://127.0.0.1:{port}/v1", timeout=30))
+        self.addCleanup(ag.shutdown)
+        sid = ag.active_session_id()
+        res = {}
+
+        def run():
+            try:
+                with ag._session_context(sid):
+                    with hc.http_cancel_scope(ag._runtime(sid).cancel_event):
+                        for _ in ag.llm._stream([HumanMessage(content="hi")]):
+                            pass
+                res["ok"] = True
+            except Exception as e:
+                res["err"] = e
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        try:
+            self.assertTrue(accepted.wait(3))
+            time.sleep(0.2)             # 让请求进入阻塞读
+            t0 = time.monotonic()
+            ag.request_stop(sid)
+            th.join(2)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(th.is_alive(), "stop did not unblock model stream")
+            self.assertIsInstance(res.get("err"), hc.ChatCancelled)
+            self.assertLess(elapsed, 1.5)
+        finally:
+            release.set()
+            try:
+                serv.close()
+            except Exception as e:
+                error_log.swallow("test.blocking_server.close_listen", e)
+
+    def test_system_prompt_explains_markdown_link_syntax_for_local_files(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        prompt = str(getattr(ag, "_system_prompt_base", "") or "")
+        self.assertIn("[label](target)", prompt)
+        self.assertIn("local workspace files", prompt)
+        self.assertIn("用 [name](URL) 即可", prompt)
+        self.assertIn("backticks", prompt)
+
+    def test_agent_build_graph_wires_cancel_check_into_model(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        sid = ag.active_session_id()
+        with ag._session_context(sid):
+            ag.llm._cancel_check()              # 未停止：不抛异常
+            ag.request_stop(sid)
+            with self.assertRaises(hc.ChatCancelled):
+                ag.llm._cancel_check()
+
     def test_minicpm_stream_non_retryable_and_exhausted_and_empty(self):
         import minicpm_compat as mc
 
@@ -13788,6 +13918,76 @@ class RichRenderTests(unittest.TestCase):
         self.assertTrue(i18n.TEXT["toast.table_copied"]["en"])
 
 
+class EmptyResponseTests(Base):
+    def test_empty_response_not_persisted_and_retry_reuses_history(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        sid = ag.active_session_id()
+        calls = []
+
+        class _Graph:
+            def __init__(self, replies):
+                self.replies = list(replies)
+
+            def invoke(self, inputs):
+                msgs = list(inputs.get("messages") or [])
+                calls.append([getattr(m, "type", "") for m in msgs])
+                out = self.replies.pop(0)
+                return {"messages": msgs + [out]}
+
+        empty = AIMessage(
+            content="",
+            additional_kwargs={"reasoning_content": "thinking about the answer"},
+            response_metadata={"finish_reason": "length",
+                               "model_name": "minicpm-test"},
+        )
+        ag.graph = _Graph([empty])
+        infos = []
+        ans = ag.chat("请续写", session_id=sid, on_empty_response=infos.append)
+        self.assertEqual(ans, "")
+        self.assertEqual(len(infos), 1)
+        self.assertEqual(infos[0]["finish_reason"], "length")
+        self.assertEqual(infos[0]["model"], "minicpm-test")
+        self.assertTrue(infos[0]["reasoning"])
+        self.assertEqual(infos[0]["reasoning_chars"], len("thinking about the answer"))
+        # 空助手消息不落盘：历史仍以用户消息结尾，可直接重试
+        hist, _seqs = ag.sessions.load_messages_seq(sid)
+        self.assertEqual([getattr(m, "type", "") for m in hist], ["human"])
+        evs = [e["event"] for e in read_events(self.ws, 200)]
+        self.assertIn("chat.empty_response", evs)
+        self.assertNotIn("message.assistant", evs)
+        # 重试不重复追加用户消息，直接用同一份历史重新请求
+        ag.graph = _Graph([AIMessage(content="续写完成")])
+        ans = ag.retry_last(session_id=sid)
+        self.assertEqual(ans, "续写完成")
+        self.assertEqual(calls[-1].count("human"), 1)
+        hist, _seqs = ag.sessions.load_messages_seq(sid)
+        self.assertEqual([getattr(m, "type", "") for m in hist], ["human", "ai"])
+        self.assertEqual(str(hist[-1].content), "续写完成")
+
+    def test_empty_response_stream_path_also_reports_and_drops_blank(self):
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        sid = ag.active_session_id()
+
+        class _StreamGraph:
+            def stream(self, inputs, stream_mode=None):
+                msgs = list(inputs.get("messages") or [])
+                empty = AIMessage(
+                    content="", response_metadata={"finish_reason": "stop"})
+                yield ("values", {"messages": msgs + [empty]})
+
+        ag.graph = _StreamGraph()
+        infos = []
+        ans = ag.chat("hello", session_id=sid, on_token=lambda s: None,
+                      on_empty_response=infos.append)
+        self.assertEqual(ans, "")
+        self.assertEqual(infos[0]["finish_reason"], "stop")
+        self.assertFalse(infos[0]["reasoning"])
+        hist, _seqs = ag.sessions.load_messages_seq(sid)
+        self.assertEqual([getattr(m, "type", "") for m in hist], ["human"])
+
+
 class ChatRenderPerfTests(unittest.TestCase):
     """对话区渲染：原生文本表格、流式增量定稿不重建、缩略图后台解码、表格复制清洗。"""
 
@@ -14074,6 +14274,98 @@ class ChatRenderPerfTests(unittest.TestCase):
             self.assertNotIn("旧片段", txt)
             self.assertIn("新答复", txt)
             self.assertNotIn("**重点**", txt)
+        finally:
+            self._teardown(root, ws)
+
+    def test_thinking_placeholder_clears_on_stream(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            sid = gui._viewed_sid()
+            gui._show_thinking_placeholder(sid)
+            root.update()
+            self.assertIn("agent：思考中", gui.chat.get("1.0", "end"))
+            gui._apply_view_event(sid, "stream", "正文开始")
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertNotIn("agent：思考中", txt)
+            self.assertIn("正文开始", txt)
+            gui._apply_view_event(sid, "answer", "正文开始")
+            root.update()
+        finally:
+            self._teardown(root, ws)
+
+    def test_empty_answer_block_reason_collapsed_and_retry(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            sid = gui._viewed_sid()
+            gui._show_thinking_placeholder(sid)
+            gui._apply_view_event(sid, "empty_answer", {
+                "finish_reason": "length", "model": "test-model",
+                "reasoning": True, "reasoning_chars": 15})
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertIn("未返回正文", txt)
+            self.assertNotIn("agent：思考中", txt)
+            self.assertNotIn("[原因]", txt)       # 原因默认折叠
+            self.assertEqual(len(gui.chat.window_names()), 1)  # 重试按钮
+            key = gui._empty_block_keys.get(sid)
+            self.assertTrue(key in gui._tool_blocks)
+            info = gui._tool_blocks[key]
+            self.assertEqual(info["action_btn"]._text, "重试")
+            # 点标题展开原因
+            gui._toggle_tool_block(key)
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertIn("[原因]", txt)
+            self.assertIn("finish_reason=length", txt)
+            self.assertIn("思考内容", txt)
+            self.assertIn("test-model", txt)
+            # 点重试：收起提示块并进入重试回合
+            called = []
+            gui._begin_retry = lambda s: called.append(s) or True
+            info["action_btn"]._invoke()
+            root.update()
+            self.assertEqual(called, [sid])
+            self.assertNotIn(key, gui._tool_blocks)
+            self.assertNotIn("未返回正文", gui.chat.get("1.0", "end"))
+        finally:
+            self._teardown(root, ws)
+
+    def test_inline_code_paths_stay_code_only_markdown_links_become_chips(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            root, gui, ws = self._make_gui()
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            text = ("状态 `/system/status/魏苏东`，文件 `workspace/foo.txt`，"
+                    "真正链接 [真文件](workspace/real.txt)")
+            gui._append_chat_msg("agent", text)
+            root.update()
+            txt = gui.chat.get("1.0", "end")
+            self.assertIn("/system/status/魏苏东", txt)
+            self.assertIn("workspace/foo.txt", txt)
+            # 只有标准 Markdown 链接会生成文件胶囊；行内代码保持代码样式
+            self.assertEqual(len(gui._chip_img_refs), 1)
+            self.assertEqual(txt.count("魏苏东"), 1)
+            code_parts = []
+            rngs = gui.chat.tag_ranges("md_code")
+            for i in range(0, len(rngs), 2):
+                code_parts.append(gui.chat.get(rngs[i], rngs[i + 1]))
+            code_text = "".join(code_parts)
+            self.assertIn("/system/status/魏苏东", code_text)
+            self.assertIn("workspace/foo.txt", code_text)
         finally:
             self._teardown(root, ws)
 
