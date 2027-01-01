@@ -703,6 +703,7 @@ TEXT: dict[str, dict[str, str]] = {
     "backend.start": {"zh": "启动", "en": "Start"},
     "backend.stop": {"zh": "停止", "en": "Stop"},
     "backend.log": {"zh": "日志", "en": "Logs"},
+    "backend.open": {"zh": "打开界面", "en": "Open UI"},
     "backend.free": {"zh": "释放内存", "en": "Free memory"},
     "backend.status.running": {"zh": "运行中", "en": "Running"},
     "backend.status.stopped": {"zh": "未运行", "en": "Stopped"},
@@ -1037,6 +1038,18 @@ TEXT: dict[str, dict[str, str]] = {
     "field.media_model": {"zh": "模型（ComfyUI 文件名 / OpenAI 模型名）",
                           "en": "Model (ComfyUI file name / OpenAI model)"},
     "field.media_key": {"zh": "API key", "en": "API key"},
+    "field.media_image_width": {"zh": "图片宽度（像素）", "en": "Image width (px)"},
+    "field.media_image_height": {"zh": "图片高度（像素）", "en": "Image height (px)"},
+    "field.media_video_width": {"zh": "视频宽度（像素）", "en": "Video width (px)"},
+    "field.media_video_height": {"zh": "视频高度（像素）", "en": "Video height (px)"},
+    "field.media_video_duration": {"zh": "视频时长（秒，16fps，自动换算 4n+1 帧）",
+                                   "en": "Video duration (seconds; 16fps, auto 4n+1 frames)"},
+    "media.params_hint": {"zh": "图片默认 1024×1024；视频默认 832×480、2 秒（33 帧，16fps）。"
+                               "Wan 2.1 常用 2–5 秒（5 秒=81 帧，生成更慢）；帧数自动取最近的 4n+1。"
+                               "直接生成使用这里的默认值；agent 可按次覆盖尺寸与时长。",
+                         "en": "Image defaults to 1024×1024; video defaults to 832×480 for 2 s (33 frames, 16fps). "
+                               "Wan 2.1 commonly uses 2–5 s (5 s = 81 frames, slower); frames snap to the nearest 4n+1. "
+                               "Direct media uses these defaults; the agent can override size and duration per task."},
     "media.cfg_hint": {"zh": "协议自动识别（能应答 /system_stats 的按 ComfyUI，否则按 OpenAI 兼容接口）。"
                              "模型名都按 ComfyUI models 目录里的文件名填；模型名含 Chroma 时自动走 Chroma 工作流，并启用图生图。",
                        "en": "The protocol is detected automatically (ComfyUI if /system_stats "

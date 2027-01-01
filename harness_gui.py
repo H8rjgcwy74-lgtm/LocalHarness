@@ -3589,6 +3589,8 @@ class HarnessGUI:
         fldM(t("field.media_base"), "MEDIA_BASE_URL")
         _probe_row(media_card, "media", fullM)
         fldM(t("field.media_model"), "MEDIA_MODEL", combo=True)
+        fldM(t("field.media_image_width"), "MEDIA_IMAGE_WIDTH")
+        fldM(t("field.media_image_height"), "MEDIA_IMAGE_HEIGHT")
         fldM(t("field.media_key"), "MEDIA_API_KEY", secret=True)
         # 视频工作流：URL 可独立填，模型名全部按 ComfyUI 文件名
         secM(t("section.media_video"))
@@ -3598,6 +3600,12 @@ class HarnessGUI:
         fldM(t("field.media_i2v_model"), "MEDIA_I2V_MODEL", combo=True)
         fldM(t("field.media_video_clip"), "MEDIA_VIDEO_CLIP", combo=True)
         fldM(t("field.media_video_vae"), "MEDIA_VIDEO_VAE", combo=True)
+        fldM(t("field.media_video_width"), "MEDIA_VIDEO_WIDTH")
+        fldM(t("field.media_video_height"), "MEDIA_VIDEO_HEIGHT")
+        fldM(t("field.media_video_duration"), "MEDIA_VIDEO_DURATION")
+        fullM(tk.Label(media_card, text=t("media.params_hint"), bg=CARD, fg=MUTED,
+                       font=(UI_FONT, 9), wraplength=900, justify="left"),
+              pady="hint_y")
         # 音乐生成（ACE-Step 1.5 REST API）
         secM(t("section.media_audio"))
         fldM(t("field.media_audio_base"), "MEDIA_AUDIO_BASE_URL")
@@ -4990,6 +4998,10 @@ class HarnessGUI:
                           parent_bg=CARD, radius=8, padx=10,
                           pady=4).pack(side="right", padx=(6, 0))
         if name == "comfyui" and running:
+            self._btn(head, t("backend.open"),
+                      lambda: self._open_backend_ui("comfyui"),
+                      parent_bg=CARD, radius=8, padx=10,
+                      pady=4).pack(side="right", padx=(6, 0))
             self._btn(head, t("backend.free"),
                       lambda: self._backend_action("free", "comfyui"),
                       parent_bg=CARD, radius=8, padx=10,
@@ -5175,6 +5187,21 @@ class HarnessGUI:
             self.q.put(("backend_ui", ("done", action, name, res)))
 
         threading.Thread(target=_run, daemon=True, name="backend-action").start()
+
+    def _open_backend_ui(self, name: str):
+        """在系统浏览器打开支持 Web UI 的本机后端（如 ComfyUI）。"""
+        try:
+            import backends
+            vals = config_store.read_values(self.env_path)
+            b = backends.get(name, vals)
+            base = str(getattr(b, "base", "") or "").strip()
+            if not base:
+                return False
+            webbrowser.open(base)
+            return True
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._open_backend_ui", e)
+            return False
 
     def _open_backend_log(self, name: str):
         try:
@@ -12265,6 +12292,8 @@ class HarnessGUI:
                                         error=True)
                         elif action == "start":
                             self._toast(t("backend.started"))
+                            if name == "comfyui":
+                                self._open_backend_ui("comfyui")
                         elif action == "stop":
                             self._toast(t("backend.stopped"))
                         else:

@@ -114,6 +114,9 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
   (`/release_task` → `/query_result` → `/v1/audio`, WAV, always the `acestep` protocol,
   default `http://127.0.0.1:8001`, model `acestep-v15-turbo`); configured in Settings → Media
   (ACE-Step API URL / model / duration / `MEDIA_AUDIO_TIMEOUT`, default 1200 s). Settings →
+  Media also sets default image width/height (1024×1024) and video width/height/duration
+  (832×480, 2 s = 33 frames at 16fps; duration snaps to 4n+1 frames, 5 s = 81 frames);
+  `generate_media` accepts per-call width/height/duration overrides. Settings →
   Media has a "Check" (检测) button next to the image, video and ACE-Step URLs, and the model
   fields suggest scanned ComfyUI checkpoints / diffusion models / CLIP / VAE files and the
   official video model names. It needs a running ACE-Step REST service; a
@@ -128,7 +131,9 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
 - **Backends**: Settings → Backends shows detected local engines and models, including
   ACE-Step 1.5 for music (`BACKEND_ACESTEP_ROOT` / `BACKEND_ACESTEP_START` /
   `BACKEND_ACESTEP_STOP`); "Get a local backend" (获取本地后端) lists ComfyUI and ACE-Step
-  with one-click URL fill; `backend_status` is read-only and always available;
+  with one-click URL fill; starting ComfyUI from the GUI opens its web UI in the
+  browser (and a running ComfyUI row has an Open UI button); `backend_status` is
+  read-only and always available;
   `backend_control` needs `HARNESS_ALLOW_BACKEND`. TTS rows with mode=ondemand
   (say / speech / piper / sapi / espeak) synthesize per call: running=false and
   can_start=false are normal there — check `ready` instead; backend_control on

@@ -271,7 +271,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 | VAE | `vae/` | `wan_2.1_vae.safetensors` | 约 247 MB |
 
 - 可选 **Chroma1-HD**（约 14.4 GB，不需要额外插件）：`Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`。把「设置 → 媒体 → 模型」改成 Chroma 文件名后，图片与图生图自动走 Chroma 工作流（24G Mac 上 512² 约 4–5 分钟、1024² 约 15–20 分钟，超时至少 1800 秒）。SDXL checkpoint 只能文生图；OpenAI 兼容协议无此限制。
-- 视频预设是官方 Wan 2.1 1.3B 两套工作流；换其它模型族需修改 `media_gen.py` 的工作流。视频固定 832×480、33 帧（16fps，约 2 秒）。
+- 视频预设是官方 Wan 2.1 1.3B 两套工作流；换其它模型族需修改 `media_gen.py` 的工作流。设置 → 媒体可配图片宽高（默认 1024×1024）与视频宽高/时长（默认 832×480、2 秒 = 33 帧 @16fps；时长自动换算为最近的 4n+1 帧，5 秒=81 帧，生成更慢）；agent 的 `generate_media` 也可按次传 `width`/`height`/`duration` 覆盖。
 
 **音乐生成（ACE-Step 1.5）**：另需启动官方 REST 运行器（`ACE-Step/ACE-Step-1.5` 仓库，`uv sync --frozen` 后在 `.env` 设 `ACESTEP_CHECKPOINTS_DIR` 指向已下载权重目录，再 `uv run acestep-api`，默认监听 `127.0.0.1:8001`）。把「设置 → 媒体 → ACE-Step 接口地址」填为该地址（点旁边的「检测」确认在监听）即可；选「音乐」类型或 `generate_media(kind="audio")` 走 `/release_task` → `/query_result` → `/v1/audio`，固定使用 acestep 协议，不受 `MEDIA_PROTOCOL` 影响；输出 WAV（不依赖系统 ffmpeg），提示词发往该本地服务；超时用 `MEDIA_AUDIO_TIMEOUT`（默认 1200 秒）。ACE-Step 也列在「设置 → 后端 → 获取本地后端」（探测 8001、可一键填入 `MEDIA_AUDIO_BASE_URL`）与后端页（音乐生成 · ACE-Step 1.5）；`BACKEND_ACESTEP_ROOT` 默认自动探测 `~/ACE-Step-1.5`，找到 `uv` 且目录含 `pyproject.toml`/`uv.lock` 时给出默认启动命令 `uv run acestep-api`，也可用 `BACKEND_ACESTEP_START` / `BACKEND_ACESTEP_STOP` 自定义。
 
@@ -316,7 +316,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；应用负责探活、查看库存、按声明好的 argv 启停（不经 shell）：
 
-- 「设置 → 后端」：显示运行状态、ComfyUI 队列、可用内存与 PID；可启动/停止/释放内存/查看日志；应用启动的进程记录 PID，可直接停止。
+- 「设置 → 后端」：显示运行状态、ComfyUI 队列、可用内存与 PID；可启动/停止/释放内存/查看日志；应用启动的进程记录 PID，可直接停止。ComfyUI 启动成功后自动在浏览器打开其界面，运行中也可点「打开界面」。
 - 「获取本地后端」：列出常见本地后端及本机端口/安装路径探测结果（运行中 / 已安装未运行 / 未安装）；运行中的可一键填入 `LOCAL_BASE_URL`（ComfyUI 填入 `MEDIA_BASE_URL`，ACE-Step 填入 `MEDIA_AUDIO_BASE_URL`）；未安装的提供官方链接、可复制安装命令，以及把安装请求预填到对话框的「让助手帮我装」。应用本身不下载或安装后端。
 - 每行「查看模型…」只列需要填写的模型，并标出对应字段（如 `媒体·模型`、`媒体·视频 CLIP`）；双击复制模型名。页面高度固定，无需滚动。
 - 外部启动且没配停止命令的进程只能看不能停；要接管就在 `.env` 配 `BACKEND_COMFY_STOP`。状态靠探活，「进程活着」与「模型已加载」分开显示。
@@ -542,6 +542,8 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 |---|---|
 | `MEDIA_PROTOCOL` | `auto`（`auto`/`comfyui`/`openai`/`acestep`；`kind=audio` 固定 `acestep`） |
 | `MEDIA_BASE_URL` / `MEDIA_MODEL` / `MEDIA_API_KEY` | `http://127.0.0.1:8188` / `sdxl_lightning_4step.safetensors` / `local` |
+| `MEDIA_IMAGE_WIDTH` / `MEDIA_IMAGE_HEIGHT` | `1024` / `1024`（图片 / 图生图默认尺寸） |
+| `MEDIA_VIDEO_WIDTH` / `MEDIA_VIDEO_HEIGHT` / `MEDIA_VIDEO_DURATION` | `832` / `480` / `2` 秒（16fps，帧数自动 4n+1） |
 | `MEDIA_VIDEO_BASE_URL` / `MEDIA_VIDEO_MODEL` / `MEDIA_I2V_MODEL` | `http://127.0.0.1:8188` / `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B` |
 | `MEDIA_AUDIO_BASE_URL` / `MEDIA_AUDIO_MODEL` / `MEDIA_AUDIO_DURATION` | `http://127.0.0.1:8001` / `acestep-v15-turbo` / 空（ACE-Step 1.5 音乐生成） |
 | `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |

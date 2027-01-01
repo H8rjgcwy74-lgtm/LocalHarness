@@ -258,7 +258,7 @@ With "Generate media directly" checked, the input **bypasses the language model*
 | VAE | `vae/` | `wan_2.1_vae.safetensors` | ~247 MB |
 
 - Optional **Chroma1-HD** (~14.4 GB total, no extra plugins): `Chroma1-HD-fp8mixed.safetensors` + `t5xxl_fp8_e4m3fn_scaled.safetensors` + `ae.safetensors`. Set "Settings → Media → Model" to the Chroma filename and image / image-to-image use the Chroma workflow automatically (on a 24G Mac, 512² takes ~4–5 min and 1024² ~15–20 min; timeout at least 1800 s). SDXL checkpoints are text-to-image only; the OpenAI-compatible protocol has no such limit.
-- Video presets use the official Wan 2.1 1.3B workflows; other model families require editing the workflow in `media_gen.py`. Video is fixed at 832×480, 33 frames (16fps, ~2 seconds).
+- Video presets use the official Wan 2.1 1.3B workflows; other model families require editing the workflow in `media_gen.py`. Settings → Media configures image width/height (default 1024×1024) and video width/height/duration (default 832×480, 2 s = 33 frames at 16fps; duration snaps to the nearest 4n+1 frames, 5 s = 81 frames, slower). The agent's `generate_media` can also override `width`/`height`/`duration` per task.
 
 **Music generation (ACE-Step 1.5)**: requires the official REST runner (`ACE-Step/ACE-Step-1.5`; set `ACESTEP_CHECKPOINTS_DIR` in its `.env` to the weights directory, then `uv run acestep-api` on port 8001). Point "Settings → Media → ACE-Step API URL" to it (use Check to confirm); Music kind / `generate_media(kind="audio")` always uses the `acestep` protocol, timeout `MEDIA_AUDIO_TIMEOUT` (default 1200 s). ACE-Step is also listed under Get a local backend and the Backends page; `BACKEND_ACESTEP_ROOT/START/STOP` set its folder and start/stop commands.
 
@@ -303,7 +303,7 @@ Optional `.env` overrides: `TTS_AUTO_PREFER` / `TTS_AUTO_ORDER` / `TTS_CLI` / `T
 
 ComfyUI, LM Studio, Ollama, llama.cpp, vLLM and TTS do not run inside the app; the app probes them, lists inventory and starts/stops them with declared argv (no shell):
 
-- "Settings → Backends": shows running state, ComfyUI queue, available memory and PID; start / stop / free memory / view log. Processes started by the app record their PID and can be stopped directly.
+- "Settings → Backends": shows running state, ComfyUI queue, available memory and PID; start / stop / free memory / view log. Processes started by the app record their PID and can be stopped directly. After ComfyUI starts, its web UI opens automatically in the browser; a running ComfyUI row also has an Open UI button.
 - "Get local backends": lists common local backends with localhost-port / install-path probing (running / installed not running / not installed). Running ones can fill `LOCAL_BASE_URL` (or `MEDIA_BASE_URL` for ComfyUI, `MEDIA_AUDIO_BASE_URL` for ACE-Step) with one click; missing ones offer official links, copyable install commands, and "Ask the assistant to install" (prefills the request in the chat for you to review and send). The app never downloads or installs backends itself.
 - "View models…" on each row lists only models you need to fill and labels the matching field (e.g. `Media · model`, `Media · video CLIP`); double-click copies the model name. The page height is fixed with no scrolling.
 - Externally started processes without a stop command can only be watched, not stopped; set `BACKEND_COMFY_STOP` in `.env` to take control. Liveness is probed separately from "model loaded".
@@ -529,6 +529,8 @@ All fields can be set in Settings or `.env`; defaults follow code and `.env.exam
 |---|---|
 | `MEDIA_PROTOCOL` | `auto` (`auto`/`comfyui`/`openai`/`acestep`; `kind=audio` always uses `acestep`) |
 | `MEDIA_BASE_URL` / `MEDIA_MODEL` / `MEDIA_API_KEY` | `http://127.0.0.1:8188` / `sdxl_lightning_4step.safetensors` / `local` |
+| `MEDIA_IMAGE_WIDTH` / `MEDIA_IMAGE_HEIGHT` | `1024` / `1024` (image / image-to-image defaults) |
+| `MEDIA_VIDEO_WIDTH` / `MEDIA_VIDEO_HEIGHT` / `MEDIA_VIDEO_DURATION` | `832` / `480` / `2` s (16fps, frames snap to 4n+1) |
 | `MEDIA_VIDEO_BASE_URL` / `MEDIA_VIDEO_MODEL` / `MEDIA_I2V_MODEL` | `http://127.0.0.1:8188` / `Wan2.1-T2V-1.3B` / `Wan2.1-VACE-1.3B` |
 | `MEDIA_AUDIO_BASE_URL` / `MEDIA_AUDIO_MODEL` / `MEDIA_AUDIO_DURATION` | `http://127.0.0.1:8001` / `acestep-v15-turbo` / empty (ACE-Step 1.5 music) |
 | `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |

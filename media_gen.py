@@ -37,6 +37,19 @@ DEFAULT_VIDEO_VAE = "wan_2.1_vae.safetensors"
 DEFAULT_IMAGE_TIMEOUT = 600
 DEFAULT_VIDEO_TIMEOUT = 3600
 DEFAULT_AUDIO_TIMEOUT = 1200
+VIDEO_FPS = 16
+
+
+def video_frames_for_duration(seconds: float, default_frames: int = 33) -> int:
+    """把视频时长（秒）换算为 ComfyUI Wan 需要的 4n+1 帧数（16fps）。"""
+    try:
+        sec = float(seconds or 0)
+    except (TypeError, ValueError):
+        sec = 0.0
+    if sec <= 0:
+        return int(default_frames)
+    frames = int(round(sec * VIDEO_FPS / 4.0)) * 4 + 1
+    return max(5, frames)
 
 
 class MediaError(RuntimeError):
@@ -296,7 +309,7 @@ def _comfy_t2v(base, prompt, *, model, clip, vae, width, height, length,
         "9": {"class_type": "VAEDecode",
               "inputs": {"samples": ["7", 0], "vae": ["8", 0]}},
         "10": {"class_type": "CreateVideo",
-               "inputs": {"images": ["9", 0], "fps": 16.0}},
+               "inputs": {"images": ["9", 0], "fps": float(VIDEO_FPS)}},
         "11": {"class_type": "SaveVideo",
                "inputs": {"video": ["10", 0],
                           "filename_prefix": "generated/wan_t2v",
@@ -339,7 +352,7 @@ def _comfy_i2v(base, image: Path, prompt, *, model, clip, vae, width, height,
         "10": {"class_type": "VAEDecode",
                "inputs": {"samples": ["9", 0], "vae": ["7", 0]}},
         "11": {"class_type": "CreateVideo",
-               "inputs": {"images": ["10", 0], "fps": 16.0}},
+               "inputs": {"images": ["10", 0], "fps": float(VIDEO_FPS)}},
         "12": {"class_type": "SaveVideo",
                "inputs": {"video": ["11", 0],
                           "filename_prefix": "generated/wan_i2v",
@@ -857,6 +870,7 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              openai_video_path: str = "/videos/generations",
              openai_status_path: str = "/videos",
              audio_base: str = "", audio_model: str = "", audio_duration: float = 0,
+             video_duration: float = 0,
              cancel=None, timeout: float | None = None) -> Path:
     """统一入口。kind ∈ image / i2i / video / i2v / audio；返回产出文件路径（在 out_dir 下）。
 
@@ -912,12 +926,14 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         if chroma and steps < 10:
             steps = 26          # Chroma 是未蒸馏模型，4 步会糊
     else:
-        width = width or 832
-        height = height or 480
+        width = width or (832 if kind in ("video", "i2v") else 1024)
+        height = height or (480 if kind in ("video", "i2v") else 1024)
         steps = steps or 12
+        if kind in ("video", "i2v") and video_duration and video_duration > 0:
+            length = video_frames_for_duration(video_duration)
         if kind in ("video", "i2v") and length < 5:
             length = 33
-        if length and (length - 1) % 4:
+        if kind in ("video", "i2v") and length and (length - 1) % 4:
             raise MediaError("media.err.frames")
     if on_progress:
         on_progress(f"提交 {kind} 任务：{prompt[:60]}")

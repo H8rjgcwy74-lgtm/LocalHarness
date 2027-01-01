@@ -18,10 +18,13 @@ from win_text import decode_output
 
 import json
 import os
+import platform
 import shlex
 import shutil
 import signal
 import socket
+import struct
+import sys
 import subprocess
 import threading
 import time
@@ -42,6 +45,82 @@ STATE_NAME = "backend_sleep.json"
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_TTL = 6.0
+_MACHO_ARCH_CACHE: dict[tuple, set[str]] = {}
+
+
+def _macho_arches(path: Path) -> set[str]:
+    """读取 Mach-O 文件支持的 CPU 架构（arm64 / x86_64）；非 Mach-O 返回空集。"""
+    try:
+        st = path.stat()
+    except OSError as e:
+        error_log.swallow("backends._macho_arches.stat", e)
+        return set()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        hit = _MACHO_ARCH_CACHE.get(key)
+    if hit is not None:
+        return set(hit)
+    arches: set[str] = set()
+    try:
+        with path.open("rb") as f:
+            head = f.read(8192)
+        if len(head) >= 8:
+            magic = head[:4]
+            names = {0x0100000C: "arm64", 0x01000007: "x86_64"}
+            if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+                cpu = struct.unpack("<I", head[4:8])[0]
+                if cpu in names:
+                    arches.add(names[cpu])
+            elif magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+                endian = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+                n = struct.unpack(endian + "I", head[4:8])[0]
+                for i in range(min(int(n), 32)):
+                    off = 8 + i * 20
+                    if off + 4 > len(head):
+                        break
+                    cpu = struct.unpack(endian + "I", head[off:off + 4])[0]
+                    if cpu in names:
+                        arches.add(names[cpu])
+    except OSError as e:
+        error_log.swallow("backends._macho_arches.read", e)
+    with _CACHE_LOCK:
+        if len(_MACHO_ARCH_CACHE) > 64:
+            _MACHO_ARCH_CACHE.clear()
+        _MACHO_ARCH_CACHE[key] = set(arches)
+    return arches
+
+
+def _prefer_native_argv(argv: list[str]) -> list[str]:
+    """macOS 上让通用二进制（如 Python framework）显式使用本机架构 slice。
+
+    某些启动路径下（如从 GUI 应用经 posix_spawn 拉起）Universal Python 会选中
+    x86_64 slice，而 ComfyUI venv 里的 torch/PIL 是 arm64 wheel，导入即失败。
+    给通用可执行文件加 `arch -<host_arch>` 可稳定选中本机 slice；单架构或脚本不变。
+    """
+    if sys.platform != "darwin" or not argv:
+        return list(argv)
+    try:
+        host = platform.machine().lower()
+        if host not in ("arm64", "x86_64"):
+            return list(argv)
+        first = str(argv[0] or "")
+        if not first or os.path.basename(first) == "arch":
+            return list(argv)
+        p = Path(first).expanduser()
+        if not p.is_absolute():
+            found = shutil.which(first)
+            if not found:
+                return list(argv)
+            p = Path(found)
+        if not p.is_file():
+            return list(argv)
+        arches = _macho_arches(p)
+        arch_bin = "/usr/bin/arch"
+        if len(arches) > 1 and host in arches and os.path.exists(arch_bin):
+            return [arch_bin, f"-{host}", *[str(x) for x in argv]]
+    except Exception as e:
+        error_log.swallow("backends._prefer_native_argv", e)
+    return list(argv)
 
 
 def clear_cache() -> None:
@@ -223,6 +302,13 @@ def _win_process_path(pid: int) -> str:
         return ""
 
 
+def basename_or_empty(path: Any) -> str:
+    try:
+        return os.path.basename(str(path or ""))
+    except Exception:
+        return ""
+
+
 def _pid_identity(pid: int, start: list[str]) -> str:
     """返回 "match" / "mismatch" / "unknown"（防 PID 复用误杀）。
 
@@ -256,6 +342,15 @@ def _pid_identity(pid: int, start: list[str]) -> str:
         first = out.split(",")[0].strip().strip('"')
         got = ntpath.splitext(first)[0].lower()
         return "match" if got == want else "mismatch"
+    eff = list(start)
+    # macOS 的 `arch -<arch> <cmd>` 包装：按真实目标进程核对身份
+    if basename_or_empty(eff[0]) == "arch":
+        eff = eff[1:]
+        if eff and str(eff[0]).startswith("-"):
+            eff = eff[1:]
+    if not eff:
+        eff = list(start)
+    raw = str(eff[0] or "")
     want = os.path.basename(raw)
     if not want:
         return "match"
@@ -271,8 +366,17 @@ def _pid_identity(pid: int, start: list[str]) -> str:
     out = decode_output(getattr(r, "stdout", b"")).strip()
     if not out:
         return "mismatch"
-    first = out.split()[0] if out.split() else ""
-    return "match" if (os.path.basename(first) == want or want in out.split(" ")[0]) else "mismatch"
+    parts = out.split()
+    first = parts[0] if parts else ""
+    if (os.path.basename(first) == want
+            or want.lower() in out.lower()):
+        return "match"
+    # macOS framework Python 的 ps 首项会变成 Python.app/.../Python，此时用脚本路径核对
+    for tok in eff[1:]:
+        tok = str(tok or "")
+        if len(tok) >= 4 and (tok.startswith("/") or tok.endswith(".py")) and tok in out:
+            return "match"
+    return "mismatch"
 
 
 def _pid_matches(pid: int, start: list[str]) -> bool:
@@ -343,6 +447,7 @@ def build(vals: dict) -> list[Backend]:
             host, _, port = hp.partition(":")
             start = [str(py), str(Path(root) / "main.py"),
                      "--listen", host or "127.0.0.1", "--port", port or "8188"]
+    start = _prefer_native_argv(start)
     models = []
     if root:
         for sub in ("models/checkpoints", "models/diffusion_models", "models/vae",
@@ -369,6 +474,7 @@ def build(vals: dict) -> list[Backend]:
             has_proj = False
         if uv and has_proj:
             ace_start = [uv, "run", "acestep-api"]
+    ace_start = _prefer_native_argv(ace_start)
     out.append(Backend(
         name="acestep", kind="http", base=ace_url, start=ace_start,
         stop=_split(vals.get("BACKEND_ACESTEP_STOP") or ""),
@@ -379,10 +485,12 @@ def build(vals: dict) -> list[Backend]:
     # 本地模型服务（LM Studio 等）
     llm_url = vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1"
     lms = _lms_bin()
+    llm_start = _prefer_native_argv(
+        _split(vals.get("BACKEND_LLM_START") or "")
+        or ([lms, "server", "start"] if lms else []))
     out.append(Backend(
         name="llm", kind="openai", base=llm_url,
-        start=_split(vals.get("BACKEND_LLM_START") or "")
-        or ([lms, "server", "start"] if lms else []),
+        start=llm_start,
         stop=_split(vals.get("BACKEND_LLM_STOP") or "")
         or ([lms, "server", "stop"] if lms else []),
         log=str(Path.home() / ".lmstudio" / "server-logs") if lms else "",
@@ -425,9 +533,10 @@ def build(vals: dict) -> list[Backend]:
     else:
         tts_mode = "off"
         tts_model = ""
+    tts_start = _prefer_native_argv(_split(vals.get("BACKEND_TTS_START") or ""))
     out.append(Backend(
         name="tts", kind="http", base=tts_url,
-        start=_split(vals.get("BACKEND_TTS_START") or ""),
+        start=tts_start,
         stop=_split(vals.get("BACKEND_TTS_STOP") or ""),
         model=str(tts_model or ""), mode=tts_mode, engine=tts_engine))
     return out

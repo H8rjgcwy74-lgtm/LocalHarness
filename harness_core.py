@@ -4285,7 +4285,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
         @tool
         def generate_media(kind: str = "image", prompt: str = "",
                            input_image: str = "", steps: int = 0,
-                           seed: int = 0) -> dict:
+                           seed: int = 0, width: int = 0, height: int = 0,
+                           duration: float = 0) -> dict:
             """Submit an IMAGE, VIDEO or MUSIC generation task in the BACKGROUND.
 
             kind: image (text-to-image), i2i (image-to-image), video (text-to-video),
@@ -4293,6 +4294,11 @@ def build_tools(ws: Path, bridge: CloudBridge,
             input_image is required for i2i/i2v and may be a
             workspace path (or an accessible path when full access is enabled).
             steps=0 uses the configured/default step count; seed=0 means random.
+            width=0 / height=0 use the configured defaults (Settings → Media: image
+            1024×1024, video 832×480). duration=0 uses the configured default:
+            seconds for video/i2v (16fps; frames snap to 4n+1, default 2s=33 frames,
+            5s=81 frames) or audio duration. Pass explicit width/height/duration to
+            override per task (e.g. a 5-second video or a square image).
             Returns a run_id immediately; the result arrives in your inbox as a
             [MEDIA_RESULT_*] block. You may submit several tasks or refine the prompt
             and generate again after seeing a result. Every call needs GUI confirmation.
@@ -4327,6 +4333,19 @@ def build_tools(ws: Path, bridge: CloudBridge,
             if sd_raw < 0:
                 return {"ok": False, "error": "seed must be >= 0"}
             sd = sd_raw or None
+            try:
+                wi = int(width or 0)
+                he = int(height or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "width/height must be integers"}
+            if wi < 0 or he < 0:
+                return {"ok": False, "error": "width/height must be >= 0"}
+            try:
+                dur = float(duration or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "duration must be a number"}
+            if dur < 0:
+                return {"ok": False, "error": "duration must be >= 0"}
             img = str(input_image or "").strip()
             image_path = None
             if img:
@@ -4391,24 +4410,45 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     host = u.hostname + (f":{u.port}" if u.port else "")
             except Exception as e:
                 error_log.swallow("harness_core.generate_media.host", e)
+            def _cfg_num(key: str, default: float) -> float:
+                try:
+                    raw = str(vals.get(key) or "").strip()
+                    return float(raw) if raw else float(default)
+                except Exception:
+                    return float(default)
             detail = (f"kind={k} | protocol={proto} | model={model or '?'} | "
                       f"backend={host or '?'} | "
                       f"steps={st or 'default'} | seed={'random' if sd is None else sd} | "
                       f"prompt={' '.join(p_text.split())[:160]!r}")
+            if k in ("image", "i2i"):
+                w_eff = wi or int(_cfg_num("MEDIA_IMAGE_WIDTH", 1024))
+                h_eff = he or int(_cfg_num("MEDIA_IMAGE_HEIGHT", 1024))
+                detail += f" | size={w_eff}x{h_eff}"
+            elif k in ("video", "i2v"):
+                w_eff = wi or int(_cfg_num("MEDIA_VIDEO_WIDTH", 832))
+                h_eff = he or int(_cfg_num("MEDIA_VIDEO_HEIGHT", 480))
+                d_eff = dur if dur > 0 else _cfg_num("MEDIA_VIDEO_DURATION", 2.0)
+                detail += f" | size={w_eff}x{h_eff} | duration={d_eff:g}s"
+            elif k == "audio":
+                d_eff = dur if dur > 0 else _cfg_num("MEDIA_AUDIO_DURATION", 0.0)
+                if d_eff > 0:
+                    detail += f" | duration={d_eff:g}s"
             if image_path is not None:
                 try:
                     detail += f" | input={image_path.relative_to(ws)}"
                 except ValueError:
                     detail += f" | input={image_path}"
             args_box = {"kind": k, "prompt": p_text, "input_image": img,
-                        "steps": st, "seed": sd}
+                        "steps": st, "seed": sd, "width": wi, "height": he,
+                        "duration": dur}
             if confirm_fn is None or not _poison_confirm(
                     "media", detail, "generate_media", args_box):
                 return {"ok": False, "cancelled": True,
                         "error": "user declined or no confirmation"}
             try:
                 rec = media_fn(p_text, kind=k, steps=st, seed=sd,
-                               image=str(image_path or ""), origin="agent")
+                               image=str(image_path or ""), origin="agent",
+                               width=wi, height=he, duration=dur)
             except Exception as e:
                 return {"ok": False,
                         "error": f"{type(e).__name__}: {str(e)[:200]}"}
@@ -7123,7 +7163,8 @@ class Agent:
     def submit_media(self, prompt: str, *, kind: str = "image", steps: int = 0,
                      seed: int | None = None, image: str = "",
                      timeout: int | None = None, sleep: bool | None = None,
-                     origin: str = "user") -> dict:
+                     origin: str = "user", width: int = 0, height: int = 0,
+                     duration: float = 0) -> dict:
         """提交一个 media 后台任务，立即返回（任务页可取消）。
 
         origin="user" 是 GUI「直接生成媒体」入口（完成直接上屏）；
@@ -7145,6 +7186,8 @@ class Agent:
         payload = {"kind": kind, "steps": int(steps or 0),
                    "seed": int(seed) if seed is not None else None,
                    "image": str(image or ""),
+                   "width": int(width or 0), "height": int(height or 0),
+                   "duration": float(duration or 0),
                    "timeout": int(timeout) if timeout else 0,
                    "origin": origin}
         # 用户媒体在提交前卸载；agent 媒体要等 ReAct 回合结束、真正开始等结果时
@@ -7383,7 +7426,9 @@ class Agent:
 
     def _submit_agent_media(self, prompt: str, *, kind: str = "image",
                             steps: int = 0, seed: int | None = None,
-                            image: str = "", origin: str = "agent") -> dict:
+                            image: str = "", origin: str = "agent",
+                            width: int = 0, height: int = 0,
+                            duration: float = 0) -> dict:
         """generate_media 工具入口：补全媒体超时/Chroma 步数后提交后台任务。"""
         try:
             vals = config_store.read_values()
@@ -7401,7 +7446,8 @@ class Agent:
         except Exception:
             timeout = 0
         return self.submit_media(prompt, kind=k, steps=st, seed=seed, image=image,
-                                 timeout=timeout, sleep=None, origin="agent")
+                                 timeout=timeout, sleep=None, origin="agent",
+                                 width=width, height=height, duration=duration)
 
     def _speak_agent(self, text: str, *, play: bool = False) -> dict:
         """speak_text 工具入口：按次合成音频并返回路径，可选播放；记审计。"""
@@ -7486,7 +7532,41 @@ class Agent:
                 error_log.swallow("harness_core.Agent._run_media", e)
         try:
             vals = config_store.read_values()
-            is_audio = str(kind or "").strip().lower() == "audio"
+            kind_l = str(kind or "").strip().lower()
+            is_audio = kind_l == "audio"
+
+            def _cfg_num(key: str, default: float) -> float:
+                try:
+                    raw = str(vals.get(key) or "").strip()
+                    return float(raw) if raw else float(default)
+                except Exception:
+                    return float(default)
+
+            try:
+                req_w = int(payload.get("width") or 0)
+                req_h = int(payload.get("height") or 0)
+            except (TypeError, ValueError):
+                req_w = req_h = 0
+            try:
+                req_dur = float(payload.get("duration") or 0)
+            except (TypeError, ValueError):
+                req_dur = 0.0
+            if kind_l in ("image", "i2i"):
+                width = req_w or int(_cfg_num("MEDIA_IMAGE_WIDTH", 1024))
+                height = req_h or int(_cfg_num("MEDIA_IMAGE_HEIGHT", 1024))
+                video_duration = 0.0
+                audio_duration = 0.0
+            elif kind_l in ("video", "i2v"):
+                width = req_w or int(_cfg_num("MEDIA_VIDEO_WIDTH", 832))
+                height = req_h or int(_cfg_num("MEDIA_VIDEO_HEIGHT", 480))
+                video_duration = req_dur if req_dur > 0 else _cfg_num(
+                    "MEDIA_VIDEO_DURATION", 2.0)
+                audio_duration = 0.0
+            else:
+                width = height = 0
+                video_duration = 0.0
+                audio_duration = (req_dur if req_dur > 0
+                                  else _cfg_num("MEDIA_AUDIO_DURATION", 0.0))
             path = media_gen.generate(
                 protocol="acestep" if is_audio else (vals.get("MEDIA_PROTOCOL") or "comfyui"),
                 base=vals.get("MEDIA_BASE_URL") or "http://127.0.0.1:8188",
@@ -7503,8 +7583,10 @@ class Agent:
                 audio_base=(vals.get("MEDIA_AUDIO_BASE_URL") or "").strip()
                            or media_gen.ACESTEP_DEFAULT_BASE,
                 audio_model=vals.get("MEDIA_AUDIO_MODEL") or "",
-                audio_duration=vals.get("MEDIA_AUDIO_DURATION") or 0,
+                audio_duration=audio_duration,
+                video_duration=video_duration,
                 kind=kind, prompt=prompt, image=image,
+                width=width, height=height,
                 steps=int(payload.get("steps") or 0),
                 seed=payload.get("seed"),
                 cancel=cancel_event, timeout=timeout,
@@ -7555,6 +7637,9 @@ class Agent:
                     self.audit.log("media.generate", session_id=sid, actor="user",
                                    data={"kind": payload.get("kind"), "source": "user",
                                          "path": rel, "steps": payload.get("steps"),
+                                         "width": payload.get("width"),
+                                         "height": payload.get("height"),
+                                         "duration": payload.get("duration"),
                                          "chars": len(prompt)})
                 except Exception as e:
                     error_log.swallow("harness_core.Agent._finish_media", e)
@@ -7618,6 +7703,9 @@ class Agent:
                                data={"kind": payload.get("kind"),
                                      "source": "agent", "path": rel,
                                      "steps": payload.get("steps"),
+                                     "width": payload.get("width"),
+                                     "height": payload.get("height"),
+                                     "duration": payload.get("duration"),
                                      "chars": len(prompt)})
             elif status == "cancelled":
                 self.audit.log("media.cancel", session_id=sid, actor="agent",

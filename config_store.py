@@ -115,6 +115,8 @@ DEFAULTS = {
     "MEDIA_PROTOCOL": "auto",                         # auto | comfyui | openai | acestep
     "MEDIA_BASE_URL": "http://127.0.0.1:8188",
     "MEDIA_MODEL": "sdxl_lightning_4step.safetensors",  # ComfyUI checkpoint / OpenAI 模型名
+    "MEDIA_IMAGE_WIDTH": "1024",        # 图片 / 图生图宽度（像素）
+    "MEDIA_IMAGE_HEIGHT": "1024",       # 图片 / 图生图高度（像素）
     "MEDIA_API_KEY": "local",
     # 音乐生成（ACE-Step 1.5 REST API，acestep-api 默认 8001；也复用 MEDIA_API_KEY 作可选 Bearer）
     "MEDIA_AUDIO_BASE_URL": "http://127.0.0.1:8001",
@@ -126,6 +128,9 @@ DEFAULTS = {
     "MEDIA_I2V_MODEL": "Wan2.1-VACE-1.3B",                # 官方名；保存时映射到 ComfyUI 文件名
     "MEDIA_VIDEO_CLIP": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
     "MEDIA_VIDEO_VAE": "wan_2.1_vae.safetensors",
+    "MEDIA_VIDEO_WIDTH": "832",         # 视频 / 图生视频宽度（像素）
+    "MEDIA_VIDEO_HEIGHT": "480",        # 视频 / 图生视频高度（像素）
+    "MEDIA_VIDEO_DURATION": "2",        # 视频时长（秒，16fps；帧数自动按 4n+1 换算）
     # OpenAI 兼容协议的可选路径（服务商不一致时可改 .env）
     "MEDIA_OPENAI_EDIT_PATH": "/images/edits",
     "MEDIA_OPENAI_VIDEO_PATH": "/videos/generations",

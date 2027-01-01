@@ -3796,6 +3796,33 @@ class BackendTests(Base):
         names = [pathlib.Path(p).name for p in backends.models(specs["comfyui"])]
         self.assertIn("a.safetensors", names)
 
+    def test_macho_arch_detection_and_native_wrap(self):
+        import backends
+        import struct
+        d = pathlib.Path(tempfile.mkdtemp(prefix="lh_macho_"))
+        self.addCleanup(shutil.rmtree, d, True)
+        thin = d / "thin"
+        thin.write_bytes(b"\xcf\xfa\xed\xfe" + struct.pack("<I", 0x01000007) + b"\x00" * 16)
+        fat = d / "fat"
+        fat.write_bytes(
+            b"\xca\xfe\xba\xbe" + struct.pack(">I", 2)
+            + struct.pack(">I", 0x01000007) + b"\x00" * 16
+            + struct.pack(">I", 0x0100000C) + b"\x00" * 16)
+        self.assertEqual(backends._macho_arches(thin), {"x86_64"})
+        self.assertEqual(backends._macho_arches(fat), {"x86_64", "arm64"})
+        with mock.patch.object(backends.sys, "platform", "darwin"), \
+                mock.patch.object(backends.platform, "machine", return_value="arm64"), \
+                mock.patch.object(backends.os.path, "exists",
+                                  side_effect=lambda p: p == "/usr/bin/arch"):
+            wrapped = backends._prefer_native_argv([str(fat), "main.py"])
+            self.assertEqual(wrapped[:2], ["/usr/bin/arch", "-arm64"])
+            self.assertEqual(wrapped[2:], [str(fat), "main.py"])
+            self.assertEqual(backends._prefer_native_argv([str(thin), "x"]),
+                             [str(thin), "x"])
+            self.assertEqual(
+                backends._prefer_native_argv(["/usr/bin/arch", "-x86_64", "x"]),
+                ["/usr/bin/arch", "-x86_64", "x"])
+
     def test_status_probes_comfy_and_openai(self):
         import backends
 
@@ -8412,6 +8439,38 @@ class AgentMediaToolTests(Base):
             self.assertIn(expected_rel, getattr(last, "content", ""))
             self.assertFalse(ag.runner.running_count(sid))
 
+    def test_media_tool_forwards_size_and_duration(self):
+        seen = []
+        calls = {}
+
+        def media(prompt, **kw):
+            calls.clear(); calls.update(kw); calls["prompt"] = prompt
+            return {"id": "rid-size"}
+
+        tools = {t.name: t for t in hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_media=True, media_fn=media,
+            confirm_fn=lambda k, d: seen.append(d) or True)}
+        vals = {"MEDIA_PROTOCOL": "comfyui", "MEDIA_BASE_URL": "http://127.0.0.1:8188",
+                "MEDIA_MODEL": "m", "MEDIA_VIDEO_WIDTH": "832",
+                "MEDIA_VIDEO_HEIGHT": "480", "MEDIA_VIDEO_DURATION": "2",
+                "MEDIA_IMAGE_WIDTH": "1024", "MEDIA_IMAGE_HEIGHT": "1024"}
+        with mock.patch.object(hc.config_store, "read_values", return_value=vals):
+            r = tools["generate_media"].invoke(
+                {"kind": "video", "prompt": "cat", "width": 640, "height": 360,
+                 "duration": 5})
+            self.assertTrue(r.get("ok"), r)
+            self.assertIn("size=640x360", seen[-1])
+            self.assertIn("duration=5s", seen[-1])
+            self.assertEqual(calls["width"], 640)
+            self.assertEqual(calls["height"], 360)
+            self.assertEqual(calls["duration"], 5.0)
+            r2 = tools["generate_media"].invoke({"kind": "video", "prompt": "dog"})
+            self.assertTrue(r2.get("ok"), r2)
+            self.assertIn("size=832x480", seen[-1])
+            self.assertIn("duration=2s", seen[-1])
+            self.assertEqual(calls["width"], 0)
+            self.assertEqual(calls["duration"], 0.0)
+
     def test_media_tool_cancel_and_failure_delivery(self):
         # 用户拒绝确认：不创建任务
         ag = self._agent(confirm_fn=lambda k, d: False)
@@ -12979,6 +13038,58 @@ class MediaVoiceSmartTests(Base):
         self.assertEqual(mg.DEFAULT_AUDIO_TIMEOUT, 1200)
         import config_store
         self.assertEqual(config_store.DEFAULTS["MEDIA_AUDIO_TIMEOUT"], "1200")
+
+    def test_video_duration_frames_and_runner_config_params(self):
+        import media_gen as mg
+        self.assertEqual(mg.video_frames_for_duration(0), 33)
+        self.assertEqual(mg.video_frames_for_duration(2), 33)
+        self.assertEqual(mg.video_frames_for_duration(5), 81)
+        self.assertEqual(mg.video_frames_for_duration(1), 17)
+        self.assertEqual(mg.video_frames_for_duration(3), 49)
+        out = self.ws / "generated"
+        out.mkdir(parents=True, exist_ok=True)
+        seen = {}
+
+        def fake_t2v(base, prompt, **kw):
+            seen.update(kw)
+            return out / "v.mp4"
+
+        with mock.patch.object(mg, "_comfy_t2v", side_effect=fake_t2v):
+            p = mg.generate(protocol="comfyui", base="http://127.0.0.1:8188",
+                            api_key="", model="m", kind="video", prompt="p",
+                            width=640, height=360, video_duration=5, steps=8,
+                            seed=1, out_dir=out)
+        self.assertEqual(p.name, "v.mp4")
+        self.assertEqual((seen["width"], seen["height"], seen["length"]), (640, 360, 81))
+
+        ag = hc.Agent(self.ws, hc.LocalConfig())
+        self.addCleanup(ag.shutdown)
+        got = []
+
+        def fake_gen(**kw):
+            got.append(kw)
+            return out / "x.mp4"
+
+        vals = {"MEDIA_PROTOCOL": "comfyui", "MEDIA_BASE_URL": "http://127.0.0.1:8188",
+                "MEDIA_MODEL": "m", "MEDIA_VIDEO_BASE_URL": "",
+                "MEDIA_VIDEO_MODEL": "", "MEDIA_I2V_MODEL": "", "MEDIA_VIDEO_CLIP": "",
+                "MEDIA_VIDEO_VAE": "", "MEDIA_OPENAI_EDIT_PATH": "",
+                "MEDIA_OPENAI_VIDEO_PATH": "", "MEDIA_OPENAI_STATUS_PATH": "",
+                "MEDIA_AUDIO_BASE_URL": "", "MEDIA_AUDIO_MODEL": "",
+                "MEDIA_AUDIO_DURATION": "", "MEDIA_IMAGE_WIDTH": "768",
+                "MEDIA_IMAGE_HEIGHT": "512", "MEDIA_VIDEO_WIDTH": "640",
+                "MEDIA_VIDEO_HEIGHT": "360", "MEDIA_VIDEO_DURATION": "5"}
+        with mock.patch.object(hc.config_store, "read_values", return_value=vals), \
+                mock.patch.object(mg, "generate", side_effect=fake_gen):
+            ag._run_media("p", "r1", None, {"kind": "video"})
+            ag._run_media("p", "r2", None, {"kind": "image"})
+            ag._run_media("p", "r3", None, {"kind": "video", "width": 1024,
+                                            "height": 576, "duration": 3})
+        self.assertEqual((got[0]["width"], got[0]["height"], got[0]["video_duration"]),
+                         (640, 360, 5.0))
+        self.assertEqual((got[1]["width"], got[1]["height"]), (768, 512))
+        self.assertEqual((got[2]["width"], got[2]["height"], got[2]["video_duration"]),
+                         (1024, 576, 3.0))
 
     def test_media_error_messages_point_to_next_step(self):
         import i18n
