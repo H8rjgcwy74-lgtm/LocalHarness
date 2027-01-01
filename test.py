@@ -9391,10 +9391,11 @@ class MediaSleepTests(Base):
         self.assertTrue(ag._free_comfy_pending)
         gate_for("u").set()
         deadline = time.time() + 3
-        while time.time() < deadline and ag._free_comfy_pending:
+        # 异步释放线程可能晚于 _free_comfy_pending 清零执行；等真正调用到 free 再断言
+        while time.time() < deadline and calls["free"] < 1:
             time.sleep(0.02)
-        self.assertFalse(ag._free_comfy_pending)
         self.assertEqual(calls["free"], 1)
+        self.assertFalse(ag._free_comfy_pending)
         self.assertEqual(ag._free_comfy_runs, set())
         st = (ag.runner.detail(r["id"]) or {}).get("status")
         self.assertEqual(st, "failed")
