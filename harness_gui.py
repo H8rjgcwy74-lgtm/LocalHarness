@@ -5769,8 +5769,8 @@ class HarnessGUI:
         pane.pack(fill="both", expand=True)
         top = tk.Frame(pane, bg=CARD)
         bottom = tk.Frame(pane, bg=CARD)
-        pane.add(top, minsize=140)
-        pane.add(bottom, minsize=220)
+        pane.add(top, minsize=70)
+        pane.add(bottom, minsize=130)
         self._hooks_pane = pane
         self._hooks_sash_init = False
         top.columnconfigure(0, weight=1)
@@ -5810,8 +5810,8 @@ class HarnessGUI:
         self._hook_actions = tk.Frame(prev_head, bg=CARD)
         self._hook_actions.pack(side="right")
         self._hook_view = scrolledtext.ScrolledText(
-            bottom, wrap="word", font=(UI_FONT, 10), bg=CARD, fg=TEXT,
-            relief="flat", borderwidth=0, padx=14, pady=6, takefocus=0)
+            bottom, wrap="word", font=(UI_FONT, 9), bg=CARD, fg=TEXT,
+            relief="flat", borderwidth=0, padx=14, pady=2, takefocus=0)
         self._hook_view.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self._hook_view.configure(selectbackground=SELECT_BG,
                                   selectforeground=SELECT_FG,
@@ -5831,10 +5831,15 @@ class HarnessGUI:
             if pane is None:
                 return
             h = int(getattr(event, "height", 0) or 0) or pane.winfo_height()
-            if h > 200:
+            if h > 120:
                 self._hooks_sash_busy = True
                 try:
-                    pane.sash_place(0, 0, max(140, min(int(h * 0.38), h - 220)))
+                    top_min, bottom_min = 70, 130
+                    # 矮窗口（如 1280x720 下的 600 高）优先保证下方详情预览可见
+                    ratio = 0.38 if h >= 360 else 0.31
+                    target = max(top_min, min(int(h * ratio),
+                                              max(top_min, h - bottom_min - 6)))
+                    pane.sash_place(0, 0, target)
                     self._hooks_sash_init = True
                 finally:
                     self._hooks_sash_busy = False

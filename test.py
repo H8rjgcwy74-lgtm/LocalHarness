@@ -6421,7 +6421,7 @@ class UpdaterTests(unittest.TestCase):
 
         def ft(url):
             if self.SHA_B in url:
-                return 'APP_VERSION = "1.0.6-BETA"\n'
+                return f'APP_VERSION = "{app_meta.APP_VERSION}"\n'
             return 'APP_VERSION = "1.0.5"\n'
 
         res = updater.check_all(info, fetch_json=fj, fetch_text=ft)
@@ -6430,7 +6430,7 @@ class UpdaterTests(unittest.TestCase):
         main = res["channels"]["main"]
         self.assertEqual(beta["sha"], self.SHA_B)
         self.assertEqual(beta["short_sha"], self.SHA_B[:7])
-        self.assertEqual(beta["version"], "1.0.6-BETA")
+        self.assertEqual(beta["version"], app_meta.APP_VERSION)
         self.assertEqual(beta["message"], "beta fix")
         self.assertEqual(beta["relation"], "newer")
         self.assertEqual(main["version"], "1.0.5")
