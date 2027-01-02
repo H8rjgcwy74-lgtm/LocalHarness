@@ -342,30 +342,49 @@ class _ComfyProgressWatcher:
         data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
         mid = str(data.get("prompt_id") or msg.get("prompt_id") or "")
         with self._lock:
+            cur_pid = str(self.state.get("prompt_id") or "")
+
+            def _ours() -> bool:
+                # 同实例可能并行其他任务：带不匹配 prompt_id 的事件（包括错误/中断）一律忽略；
+                # 当前 prompt_id 尚未由 execution_start 确定时，也不采纳带 id 的事件。
+                if not mid:
+                    return True
+                return bool(cur_pid) and mid == cur_pid
+
             if typ == "execution_start" and mid:
                 self.state["prompt_id"] = mid
             elif typ == "progress":
-                if not mid or not self.state.get("prompt_id") or mid == self.state["prompt_id"]:
+                if _ours():
                     self.state["progress"] = (data.get("value"), data.get("max"))
                     self.state["node"] = str(data.get("node") or "")
             elif typ == "executing":
-                if not mid or not self.state.get("prompt_id") or mid == self.state["prompt_id"]:
+                if _ours():
                     node = data.get("node")
                     self.state["node"] = str(node or "")
                     if node in (None, ""):
                         self.state["done"] = True
             elif typ == "execution_error":
-                self.state["error"] = {
-                    "node": str(data.get("node_type") or data.get("node_id") or ""),
-                    "message": str(data.get("exception_message")
-                                   or data.get("exception_type") or "").strip(),
-                }
+                if _ours():
+                    self.state["error"] = {
+                        "node": str(data.get("node_type") or data.get("node_id") or ""),
+                        "message": str(data.get("exception_message")
+                                       or data.get("exception_type") or "").strip(),
+                    }
             elif typ == "execution_interrupted":
-                self.state["interrupted"] = True
+                if _ours():
+                    self.state["interrupted"] = True
 
     def snapshot(self) -> dict:
         with self._lock:
             return dict(self.state)
+
+    def expect(self, prompt_id: str) -> None:
+        """POST /prompt 成功后就锁定目标任务，避免其他并发任务的 WS 事件干扰。"""
+        pid = str(prompt_id or "")
+        if not pid:
+            return
+        with self._lock:
+            self.state["prompt_id"] = pid
 
     def close(self) -> None:
         """幂等关闭：通知线程退出、关闭连接并短暂等待线程收尾。"""
@@ -431,6 +450,7 @@ def _run_graph(base: str, graph: dict, out_dir: Path, timeout: float,
         watcher.close()
         detail = _prompt_error_text(resp)
         raise MediaError("media.err.prompt", detail=detail)
+    watcher.expect(pid)
     t0 = time.time()
     last = 0
     last_prog = None

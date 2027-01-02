@@ -4109,6 +4109,30 @@ class BackendTests(Base):
             except OSError:
                 pass
 
+    def test_pid_identity_unix_rejects_cmdline_substring_match(self):
+        import backends
+        good = mock.Mock(returncode=0, stdout=b"sh -c sleep 30 # python3\n", stderr=b"")
+        with mock.patch.object(backends, "_is_windows", return_value=False), \
+                mock.patch.object(backends.subprocess, "run", return_value=good):
+            self.assertEqual(backends._pid_identity(
+                123, ["/usr/bin/python3", "/some/main.py"]), "mismatch")
+        real = mock.Mock(returncode=0, stdout=b"/usr/bin/python3 /some/main.py\n", stderr=b"")
+        with mock.patch.object(backends, "_is_windows", return_value=False), \
+                mock.patch.object(backends.subprocess, "run", return_value=real):
+            self.assertEqual(backends._pid_identity(
+                123, ["/usr/bin/python3", "/some/main.py"]), "match")
+        # macOS framework Python：ps 命令名变成 Python.app/.../Python，用脚本路径核对
+        fw = mock.Mock(
+            returncode=0,
+            stdout=b"/Library/Frameworks/Python.framework/Versions/3.13/Resources/"
+                   b"Python.app/Contents/MacOS/Python /some/main.py\n",
+            stderr=b"")
+        with mock.patch.object(backends, "_is_windows", return_value=False), \
+                mock.patch.object(backends.subprocess, "run", return_value=fw):
+            self.assertEqual(backends._pid_identity(
+                123, ["/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+                      "/some/main.py"]), "match")
+
     def test_pid_identity_win_tasklist_failure_is_unknown(self):
         import backends
         bad = mock.Mock(returncode=1, stdout="", stderr="ERROR: user name or password is incorrect")
@@ -13659,6 +13683,26 @@ class MediaVoiceSmartTests(Base):
                             "exception_message": "boom"}})
         self.assertEqual(w.snapshot()["error"]["node"], "KSampler")
         self.assertEqual(w.snapshot()["error"]["message"], "boom")
+
+        # 同实例其他任务的错误/中断事件不得污染当前任务
+        w2 = mg._ComfyProgressWatcher("http://127.0.0.1:8188", "cid2")
+        w2._handle({"type": "execution_start", "data": {"prompt_id": "p1"}})
+        w2._handle({"type": "execution_error",
+                    "data": {"prompt_id": "other", "node_type": "OtherNode",
+                             "exception_message": "other user job failed"}})
+        w2._handle({"type": "execution_interrupted",
+                    "data": {"prompt_id": "other"}})
+        self.assertIsNone(w2.snapshot().get("error"))
+        self.assertFalse(w2.snapshot().get("interrupted"))
+        # execution_start 之前带其他 id 的进度/错误同样忽略；锁定 expect 后正常采纳
+        w2._handle({"type": "progress",
+                    "data": {"prompt_id": "other", "value": 1, "max": 2}})
+        self.assertIsNone(w2.snapshot().get("progress"))
+        w2.expect("p1")
+        w2._handle({"type": "execution_error",
+                    "data": {"prompt_id": "p1", "node_type": "KSampler",
+                             "exception_message": "ours failed"}})
+        self.assertEqual(w2.snapshot()["error"]["message"], "ours failed")
 
     def test_comfy_dir_names_merges_api_models(self):
         import backends

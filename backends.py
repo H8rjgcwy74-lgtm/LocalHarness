@@ -370,8 +370,7 @@ def _pid_identity(pid: int, start: list[str]) -> str:
         return "mismatch"
     parts = out.split()
     first = parts[0] if parts else ""
-    if (os.path.basename(first) == want
-            or want.lower() in out.lower()):
+    if os.path.basename(first) == want:
         return "match"
     # macOS framework Python 的 ps 首项会变成 Python.app/.../Python，此时用脚本路径核对
     for tok in eff[1:]:
