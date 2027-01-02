@@ -370,3 +370,15 @@ def all_audit(conn: sqlite3.Connection) -> list[dict]:
         return [x for x in (_audit_row_rec(r) for r in rows) if x]
     except Exception:
         return []
+
+
+def audit_mirror_columns(conn: sqlite3.Connection) -> list[tuple[int, str, str]]:
+    """审计镜像的派生列（供 verify_chain 核对 data_json 与权威 raw_json 一致）。"""
+    try:
+        rows = conn.execute(
+            "SELECT seq, data_json, raw_json FROM audit_events ORDER BY seq"
+        ).fetchall()
+        return [(int(r["seq"]), r["data_json"] or "", r["raw_json"] or "")
+                for r in rows]
+    except Exception:
+        return []

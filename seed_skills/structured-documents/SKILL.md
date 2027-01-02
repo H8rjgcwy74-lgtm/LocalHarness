@@ -37,13 +37,14 @@ Non-dict blocks are skipped. `title` renders as a level-0 heading.
 - Sheet name is truncated to 31 chars. No sheet given → a default `Sheet` is created.
 - Write then verify with `read_spreadsheet(path, sheet="...")` — the two are symmetric.
 
-**pdf** — `{"title": str?, "lines": ["line", {"text":"line"}, ...], "font_size": 11, "title_size": 18?}`.
+**pdf** — `{"title": str?, "lines"?: ["line", {"text":"line"}, ...], "blocks"?: [same block schema as docx], "font_size": 11, "title_size": 18?}`.
 - Built-in Chinese CID font (`STSong-Light`), falls back to Helvetica. Lines auto-wrap; new page when full.
+- Either `lines` or `blocks` (or both) is accepted; `blocks` supports paragraph/heading/bullet/number/table exactly like docx. Empty content returns `ok:false`.
 - A line may be a string or `{"text": ...}` — both work. Long text wraps automatically; do NOT pre-wrap.
 
 ## Rules
 
-1. **Match keys exactly.** `blocks`/`slides`/`sheets`/`rows`/`lines` are the container keys. `bullets`, not `points`. `rows`, not `data`. Wrong key = silent drop.
+1. **Match keys exactly.** `blocks`/`slides`/`sheets`/`rows`/`lines` are the container keys. `bullets`, not `points`. `rows`, not `data`. Unknown fields come back in `warnings`; empty/mistyped key fields return `ok:false`.
 2. **Build the whole spec as one JSON value** in the tool call. Do not split content across calls — `write_document` replaces the file.
 3. **Strings for cells and body text.** Numbers are fine in xlsx rows; everywhere else stringify before placing.
 4. **Verify after writing.** `write_document` returns `{ok, bytes, kind}` — check `ok`. For xlsx call `read_spreadsheet`; for docx/pptx/pdf call `read_document` to confirm content landed. One verification pass, not a loop (see efficient-reasoning).
@@ -56,4 +57,4 @@ Non-dict blocks are skipped. `title` renders as a level-0 heading.
 - docx: `{"title":"报告","blocks":[{"type":"heading","text":"摘要","level":1},{"type":"paragraph","text":"正文"},{"type":"bullet","text":"要点一"},{"type":"table","rows":[["列A","列B"],["1","2"]]}]}`
 - pptx: `{"slides":[{"title":"封面"},{"title":"要点","bullets":["第一","第二"]}]}`
 - xlsx: `{"sheets":[{"name":"数据","rows":[["名称","数量"],["甲",3],["乙",5]]}]}`
-- pdf: `{"title":"说明","lines":["第一行","第二行"],"font_size":11}`
+- pdf: `{"title":"说明","lines":["第一行","第二行"],"font_size":11}` 或 `{"title":"说明","blocks":[{"type":"paragraph","text":"正文"}]}`

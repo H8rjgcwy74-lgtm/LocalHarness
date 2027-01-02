@@ -206,7 +206,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；Linux 若缺 `
 
 ## 办公文件、哈希与比对
 
-**读取文档**：`read_document(path, offset=0)` 用 `markitdown` 把 `.pdf/.docx/.pptx/.xlsx/.html/.csv/.json/.xml/.epub/.rtf/.zip` 等转为文本，并当作不可信外部数据：
+**读取文档**：`read_document(path, offset=0)` 把 `.pdf/.docx/.pptx/.xlsx/.xlsm/.html/.csv/.json/.xml/.epub/.rtf/.zip` 等转为文本，并当作不可信外部数据（`.xlsx/.xlsm` 直接用 openpyxl 读取，不依赖 pandas）：
 
 - 分页读取，每段默认 12000 字符；响应带 `[PAGE offset=… end=… total=… has_more=… next_offset=…]`，首次解析后缓存到 `doc_cache/`，文件变动自动失效。
 - 上限：`HARNESS_DOC_MAX_BYTES`（默认 500MB）、`HARNESS_DOC_MAX_CHARS`（默认 0=不截断）、`HARNESS_DOC_CHUNK_CHARS`（默认 12000，范围 500–100000）。PDF 用 `PdfLimits` 限制解析开销。
@@ -219,9 +219,9 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；Linux 若缺 `
   - `docx`: `{"title": "...", "blocks": [{"type":"paragraph/heading/bullet/number/table", "text":"...", "rows":[[...]]}]}`
   - `pptx`: `{"slides": [{"title":"...", "bullets":["..."]}]}`
   - `xlsx`: `{"sheets": [{"name":"...", "rows":[["单元格",123], ...]}]}`
-  - `pdf`: `{"title":"...", "lines":["行",{"text":"行"}], "font_size":11}`（内置中文字体）
+  - `pdf`: `{"title":"...", "lines":["行",{"text":"行"}], "blocks":[与 docx 相同的块结构], "font_size":11}`（内置中文字体；`lines` 与 `blocks` 均可，至少提供一种正文，空内容返回 `ok:false`）
 - Excel 读写对称：`read_spreadsheet(path, sheet, offset, limit)` 用 openpyxl 结构化读回（sheets + 分页行数据）；写出的 xlsx 可原样读回。docx / pptx / pdf 也可用 `read_document` 读回验证。
-- 渲染失败返回 `{"ok": false, "error": ...}`，不中断 agent。依赖：`python-docx` / `python-pptx` / `openpyxl` / `reportlab`。
+- 渲染失败返回 `{"ok": false, "error": ...}`，不中断 agent；未知字段写入 `warnings`，关键字段为空/类型错误返回失败（PDF 只有标题没有正文也会失败）。依赖：`python-docx` / `python-pptx` / `openpyxl` / `reportlab`。
 
 **哈希与比对**（常驻工具，不需执行权限）：
 
@@ -427,7 +427,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 
 **统一关键词闸门**覆盖所有可带数据出去或落盘的工具输入，在确认前硬检查（大小写不敏感），命中直接拒绝、不进确认流，统一记 `keyword.blocked`（带 tool/kind）。关键词由 `HARNESS_BLOCK_KEYWORDS` 配置，默认 `.env,sk-`，可在设置页「拦截关键词」修改（逗号分隔，留空恢复默认）。覆盖 `run_bash/run_cmd` 命令、`run_python` 代码、`web_fetch` URL、`write_file/append_to_file` 内容、`edit_file` 新内容、`write_document` spec、`load_skill` 名称、`ask_cloud` 查询、`create_skill` 名称/内容、MCP/DSH 工具入参，以及后续新增工具。
 
-对 `run_bash/run_cmd/run_python/spawn_job`，原文未命中时再做无副作用归一化（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）后匹配，拦截 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 等词法拼接/编码。运行时求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍拦不住，逐条确认始终是兜底。`sk-` 是子串匹配，可能误伤 `disk-` / `task-` 等普通词，可按需删掉。
+对 `run_bash/run_cmd/run_python/spawn_job`，原文未命中时再做无副作用归一化（去引号、折叠 `+` 拼接、简单变量 `$f` / `%f%`、`chr(N)`、`\xNN` / `\NNN` 转义、base64 解码）后匹配，拦截 `cat .'env'`、`open('.'+'env')`、`f=.env; cat $f`、`echo … | base64 -d` 等词法拼接/编码。运行时求值的间接引用（`$(cat frag)`、`$SECRET_PATH`、`curl … | sh`）仍拦不住，逐条确认始终是兜底。默认词 `sk-` 按密钥形态匹配（要求左侧非字母数字，且 `sk-` 后至少 8 位密钥字符，支持 `sk-proj-…` 等写法），不会误伤 `risk-taking`、`task-list`、`disk-usage`、`ask_user` 等正常英文；其它自定义关键词仍按原文子串匹配。
 
 **源码篡改闸门**：shell / Python / 后台任务 / MCP / DSH 入参里的路径解析后落在程序源码目录时直接拒绝（记 `source.blocked`），补上 shell 不走 `write_allowed` 的缺口；workspace 内路径不受影响；读源码请用 `read_file`。
 

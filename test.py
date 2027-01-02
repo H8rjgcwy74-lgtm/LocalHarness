@@ -428,12 +428,165 @@ class ToolPolicyTests(Base):
         self.assertTrue(by["write_file"].invoke(
             {"path": "workspace/a.txt", "content": "token=.env"})["blocked"])
         self.assertTrue(by["append_to_file"].invoke(
-            {"path": "workspace/a.txt", "content": "sk-secret"})["blocked"])
+            {"path": "workspace/a.txt", "content": "sk-abcdef0123456789"})["blocked"])
         self.assertTrue(by["write_document"].invoke(
             {"path": "workspace/a.docx", "kind": "docx",
              "spec": {"title": ".env"}})["blocked"])
         self.assertTrue(by["edit_file"].invoke(
-            {"path": "workspace/a.txt", "old": "x", "new": "sk-secret"})["blocked"])
+            {"path": "workspace/a.txt", "old": "x",
+             "new": "sk-abcdef0123456789"})["blocked"])
+
+    def test_keyword_gate_sk_prefix_does_not_hit_normal_words(self):
+        tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws),
+                               block_keywords=".env,sk-")
+        by = {t.name: t for t in tools}
+        for word in ("risk-taking is normal", "task-list", "disk-usage",
+                     "ask_user", "desk-"):
+            r = by["write_file"].invoke(
+                {"path": "workspace/normal.txt", "content": word})
+            self.assertTrue(r.get("ok"), (word, r))
+        for key in ("sk-abcdef0123456789", "key: sk-proj-abcdef0123456789"):
+            r = by["write_file"].invoke(
+                {"path": "workspace/key.txt", "content": key})
+            self.assertTrue(r.get("blocked"), (key, r))
+        # 历史回查脱敏同样不误伤普通英文
+        red, n = hc.redact_secrets("risk-taking sk-abcdefgh12345678", (".env", "sk-"))
+        self.assertIn("risk-taking", red)
+        self.assertNotIn("sk-abcdefgh12345678", red)
+        self.assertEqual(n, 1)
+
+
+class DocumentRenderTests(Base):
+    """办公文档渲染/读取：PDF blocks、xlsx 专用读取、未知字段 warning。"""
+
+    def test_pdf_accepts_blocks_and_rejects_empty(self):
+        out = self.ws / "workspace" / "r.pdf"
+        res = hc.render_document("pdf", {
+            "title": "报告",
+            "blocks": [
+                {"type": "heading", "text": "小节", "level": 1},
+                {"type": "paragraph", "text": "正文 ABC 123"},
+                {"type": "bullet", "text": "条目 one"},
+                {"type": "table", "rows": [["列1", "列2"], ["a", "b"]]},
+            ]}, out)
+        self.assertTrue(res["ok"], res)
+        self.assertNotIn("warnings", res)
+        text, note = hc.extract_document(out)
+        self.assertIsNotNone(text, note)
+        self.assertIn("ABC 123", text)
+        self.assertIn("小节", text)
+        self.assertIn("列1", text)
+        # lines 旧写法继续可用；未知字段给 warning
+        out2 = self.ws / "workspace" / "l.pdf"
+        res2 = hc.render_document("pdf", {"lines": ["line one", "line two"],
+                                          "slides": []}, out2)
+        self.assertTrue(res2["ok"], res2)
+        self.assertTrue(res2.get("warnings"))
+        text2, _ = hc.extract_document(out2)
+        self.assertIn("line one", text2 or "")
+        # 只有标题、没有正文：必须失败，不能返回“成功的空壳”
+        res3 = hc.render_document("pdf", {"title": "only"}, self.ws / "workspace" / "e.pdf")
+        self.assertFalse(res3["ok"])
+        self.assertIn("no content", res3["error"])
+        # 关键字段类型错误
+        res4 = hc.render_document("pdf", {"blocks": "not-a-list"},
+                                  self.ws / "workspace" / "bad.pdf")
+        self.assertFalse(res4["ok"])
+        self.assertIn("blocks", res4["error"])
+
+    def test_extract_document_reads_xlsx_via_openpyxl(self):
+        out = self.ws / "workspace" / "t.xlsx"
+        res = hc.render_document("xlsx", {"sheets": [
+            {"name": "数据", "rows": [["名称", "值"], ["甲", 42]]}]}, out)
+        self.assertTrue(res["ok"], res)
+        text, note = hc.extract_document(out)
+        self.assertIsNotNone(text, note)
+        self.assertIn("数据", text)
+        self.assertIn("名称", text)
+        self.assertIn("42", text)
+        tools = hc.build_tools(self.ws, hc.CloudBridge(self.ws))
+        read_doc = next(t for t in tools if getattr(t, "name", "") == "read_document")
+        got = read_doc.invoke({"path": "workspace/t.xlsx"})
+        self.assertIn("42", got)
+        self.assertIn("DOC_DATA_", got)
+
+
+class WebFetchGuardTests(Base):
+    """web_fetch 的 SSRF / 协议 / 凭据 / 关键词 / 重定向与不可信包装回归。"""
+
+    def _tool(self):
+        calls = []
+        tools = hc.build_tools(
+            self.ws, hc.CloudBridge(self.ws), allow_web_fetch=True,
+            confirm_fn=lambda kind, detail: (calls.append(kind), True)[1])
+        core = next(t for t in tools if getattr(t, "name", "") == "web_fetch")
+        return core, calls
+
+    def test_webfetch_blocks_ssrf_and_obfuscated_hosts(self):
+        tool, calls = self._tool()
+        blocked = [
+            "http://127.0.0.1/", "http://localhost/", "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://10.0.0.5/", "http://192.168.1.2/",
+            "http://user:pass@example.com/", "file:///etc/passwd",
+            "gopher://example.com/", "ftp://example.com/",
+        ]
+        for u in blocked:
+            r = tool.invoke({"url": u})
+            self.assertFalse(r.get("ok"), (u, r))
+            self.assertTrue(r.get("error"), (u, r))
+        self.assertEqual(calls, [])
+        # 十进制/十六进制/缩写 host 即使过了字面量检查，DNS 解析到回环/私网也拒绝
+        lo = [(2, 1, 6, "", ("127.0.0.1", 0))]
+        for u in ("http://2130706433/", "http://0x7f000001/",
+                  "http://127.1/", "http://0x7f.0.0.1/"):
+            with mock.patch("socket.getaddrinfo", return_value=lo):
+                r = tool.invoke({"url": u})
+            self.assertFalse(r.get("ok"), (u, r))
+            self.assertIn("non-public", r.get("error", ""))
+        with mock.patch("socket.getaddrinfo", return_value=lo):
+            r = tool.invoke({"url": "https://example.com/"})
+        self.assertFalse(r.get("ok"), r)
+        self.assertIn("non-public", r.get("error", ""))
+        r = tool.invoke({"url": "http://example.com/?q=sk-abcdef0123456789"})
+        self.assertTrue(r.get("blocked"), r)
+        self.assertEqual(calls, [])
+
+    def test_webfetch_blocks_redirect_and_wraps_public_content(self):
+        import io
+        import urllib.error
+        import urllib.request
+        tool, calls = self._tool()
+        pub = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        err = urllib.error.HTTPError("http://example.com/", 302, "Found", {},
+                                     io.BytesIO(b""))
+        with mock.patch("socket.getaddrinfo", return_value=pub), \
+                mock.patch.object(urllib.request.OpenerDirector, "open",
+                                  side_effect=err):
+            r = tool.invoke({"url": "http://example.com/"})
+        self.assertFalse(r.get("ok"), r)
+        self.assertIn("redirect", r.get("error", ""))
+        self.assertEqual(calls, ["web"])
+
+        class Resp:
+            status = 200
+            def read(self, n=-1):
+                return b"<html>hello</html>"
+            def geturl(self):
+                return "http://example.com/"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        calls.clear()
+        with mock.patch("socket.getaddrinfo", return_value=pub), \
+                mock.patch.object(urllib.request.OpenerDirector, "open",
+                                  return_value=Resp()):
+            r = tool.invoke({"url": "http://example.com/"})
+        self.assertTrue(r.get("ok"), r)
+        self.assertIn("[WEB_DATA_", r.get("content", ""))
 
 
 class KeywordNormalizeTests(Base):
@@ -463,6 +616,10 @@ class KeywordNormalizeTests(Base):
         self.assertTrue(sh.invoke({"command": "cat .'env'"}).get("blocked"))
         self.assertTrue(
             by["run_python"].invoke({"code": "open('.'+'env').read()"}).get("blocked"))
+        import base64
+        enc = base64.b64encode(b"sk-abcdef0123456789").decode()
+        self.assertTrue(
+            sh.invoke({"command": f"echo {enc} | base64 -d"}).get("blocked"))
         self.assertEqual(calls, [])   # 命中闸门时不应进入确认流
 
     def test_exec_gate_keeps_runtime_indirection(self):
@@ -517,6 +674,11 @@ class SandboxTests(Base):
             {"SSH_AUTH_SOCK": "/tmp/s", "PATH": "/bin"}, ["SSH_AUTH_SOCK"])
         self.assertIn("SSH_AUTH_SOCK", env2)
         self.assertEqual(removed2, 0)
+        # 变量名无害但值形如密钥：sk-proj-... 也要剔除
+        env3, removed3 = sandbox.sanitize_env({
+            "GREETING": "sk-proj-abcdef0123456789", "PATH": "/bin"})
+        self.assertNotIn("GREETING", env3)
+        self.assertEqual(removed3, 1)
 
     def test_protected_paths_exclude_workspace_from_source_rule(self):
         import sandbox
@@ -2340,8 +2502,6 @@ class I18nTests(unittest.TestCase):
         import i18n
         bad = []
         for k, v in i18n.TEXT.items():
-            if k == "backend.target.auto":
-                continue      # 空占位：表示“不指定目标”
             if not isinstance(v, dict) or not v.get("zh") or not v.get("en"):
                 bad.append(k)
         self.assertEqual(bad, [])
@@ -2534,6 +2694,25 @@ class DenyDirTests(Base):
                 error_log.swallow("test.safe_resolve_link_cleanup", e)
             shutil.rmtree(outside, ignore_errors=True)
 
+    def test_write_allowed_resolves_unresolved_symlink_itself(self):
+        """纵深防御：调用方传未 resolve 的软链路径，write_allowed 也必须按真实路径拒绝。"""
+        if os.name == "nt":
+            self.skipTest("symlink test is POSIX-only")
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="lh_outside_write_"))
+        link = self.ws / "workspace" / "esc"
+        (self.ws / "workspace").mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(outside, link)
+            ok, why = hc.write_allowed(
+                self.ws, self.ws / "workspace" / "esc" / "pwn.txt")
+            self.assertFalse(ok, why)
+        finally:
+            try:
+                link.unlink()
+            except OSError as e:
+                error_log.swallow("test.write_allowed_link_cleanup", e)
+            shutil.rmtree(outside, ignore_errors=True)
+
     def test_exec_gate_blocks_command_paths(self):
         if os.name == "nt":
             self.skipTest("run_bash is POSIX-only")
@@ -2645,6 +2824,32 @@ class AuditTests(Base):
         a2 = get_audit(self.ws)
         self.assertTrue(verify_chain(self.ws)["ok"])
         self.assertEqual(len(read_events(self.ws, 5)), 1)
+
+    def test_verify_chain_detects_sqlite_data_json_tamper(self):
+        a = get_audit(self.ws)
+        a.log("test.one", data={"n": 1})
+        self.assertTrue(verify_chain(self.ws)["ok"])
+        conn = lh_db.connect(self.ws)
+        try:
+            conn.execute("UPDATE audit_events SET data_json=? WHERE seq=1",
+                         ('{"n":999}',))
+            conn.commit()
+        finally:
+            conn.close()
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"], v)
+        self.assertIn("data_json", v["error"])
+
+    def test_verify_chain_fails_closed_when_state_removed_in_process(self):
+        import audit_integrity
+        a = get_audit(self.ws)
+        a.log("test.one")
+        self.assertTrue(verify_chain(self.ws)["anchored"])
+        sd = audit_integrity.state_dir(self.ws)
+        shutil.rmtree(sd, ignore_errors=True)
+        v = verify_chain(self.ws)
+        self.assertFalse(v["ok"], v)
+        self.assertFalse(v["anchored"], v)
 
 
 class AuditConcurrencyTests(Base):

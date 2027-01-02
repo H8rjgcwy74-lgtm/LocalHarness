@@ -1605,11 +1605,13 @@ def _verify_chain_body(ws: Path) -> dict:
 
         # 2) SQLite 镜像自身的链（已确认基线之前跳过）
         db_records: list[dict] = []
+        db_columns: list[tuple[int, str, str]] = []
         if lh_db.db_path(ws).exists():
             try:
                 conn = lh_db.connect(ws)
                 try:
                     db_records = lh_db.all_audit(conn)
+                    db_columns = lh_db.audit_mirror_columns(conn)
                 finally:
                     try:
                         conn.close()
@@ -1618,6 +1620,35 @@ def _verify_chain_body(ws: Path) -> dict:
             except Exception as e:
                 error_log.report_error("audit", "verify_db", e, level="error")
                 result["error"] = f"sqlite read failed: {type(e).__name__}: {str(e)[:120]}"
+                return result
+        # 2b) data_json 是镜像的派生列：必须与权威 raw_json 的 data 字段一致，
+        # 篡改 data_json（即使 raw/哈希未变）也要报出来。
+        for _seq, _dj, _raw in db_columns:
+            if not _raw:
+                continue
+            try:
+                _rec = json.loads(_raw)
+            except Exception:
+                continue
+            if not isinstance(_rec, dict):
+                continue
+            try:
+                _got_data = json.loads(_dj) if _dj else {}
+            except Exception:
+                result["error"] = f"sqlite data_json invalid at seq {_seq}"
+                return result
+            _exp_data = _rec.get("data")
+            if _exp_data is None:
+                _exp_data = {}
+            try:
+                _exp_s = json.dumps(_exp_data, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":"), default=str)
+                _got_s = json.dumps(_got_data, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":"), default=str)
+            except Exception:
+                continue
+            if _exp_s != _got_s:
+                result["error"] = f"sqlite data_json mismatch at seq {_seq}"
                 return result
         if accepted is not None:
             try:

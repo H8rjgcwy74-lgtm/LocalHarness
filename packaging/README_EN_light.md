@@ -206,7 +206,7 @@ Entry: Settings → "Data…" in the title bar; GUI-only, not an agent tool.
 
 ## Office documents, hashing and comparison
 
-**Reading documents**: `read_document(path, offset=0)` converts `.pdf/.docx/.pptx/.xlsx/.html/.csv/.json/.xml/.epub/.rtf/.zip` etc. to text with `markitdown` and treats the content as untrusted external data:
+**Reading documents**: `read_document(path, offset=0)` converts `.pdf/.docx/.pptx/.xlsx/.xlsm/.html/.csv/.json/.xml/.epub/.rtf/.zip` etc. to text (`markitdown`, except `.xlsx/.xlsm` which are read directly with openpyxl so pandas is not required) and treats the content as untrusted external data:
 
 - Paged reads, 12000 chars per page by default; responses carry `[PAGE offset=… end=… total=… has_more=… next_offset=…]`. The first parse is cached in `doc_cache/` and invalidated when the file changes.
 - Limits: `HARNESS_DOC_MAX_BYTES` (default 500MB), `HARNESS_DOC_MAX_CHARS` (default 0 = no truncation), `HARNESS_DOC_CHUNK_CHARS` (default 12000, range 500–100000). PDF parsing cost is bounded with `PdfLimits`.
@@ -219,9 +219,9 @@ Entry: Settings → "Data…" in the title bar; GUI-only, not an agent tool.
   - `docx`: `{"title": "...", "blocks": [{"type":"paragraph/heading/bullet/number/table", "text":"...", "rows":[[...]]}]}`
   - `pptx`: `{"slides": [{"title":"...", "bullets":["..."]}]}`
   - `xlsx`: `{"sheets": [{"name":"...", "rows":[["cell",123], ...]}]}`
-  - `pdf`: `{"title":"...", "lines":["line",{"text":"line"}], "font_size":11}` (bundled CJK font)
+  - `pdf`: `{"title":"...", "lines":["line",{"text":"line"}], "blocks":[same block schema as docx], "font_size":11}` (bundled CJK font; use `lines` and/or `blocks`; empty content returns `ok:false`)
 - Excel is symmetric: `read_spreadsheet(path, sheet, offset, limit)` reads structured sheets plus paged rows via openpyxl; written xlsx reads back unchanged, and docx / pptx / pdf can be verified with `read_document`.
-- Rendering failures return `{"ok": false, "error": ...}` without aborting the agent. Dependencies: `python-docx` / `python-pptx` / `openpyxl` / `reportlab`.
+- Rendering failures return `{"ok": false, "error": ...}` without aborting the agent; unknown fields are reported in `warnings`, and empty/mistyped key fields fail (a PDF with only a title and no body also fails). Dependencies: `python-docx` / `python-pptx` / `openpyxl` / `reportlab`.
 
 **Hashing and comparison** (always-on tools, no exec permission needed):
 
@@ -427,7 +427,7 @@ Inject **pre-confirmed reminders** into the system prompt's `[HOOK_REMINDERS]` b
 
 **Unified keyword gate** covers all tool inputs that could send data out or write to disk. It hard-checks (case-insensitive) before confirmation and rejects on a hit without entering the confirmation flow, recording `keyword.blocked` with tool/kind. Keywords come from `HARNESS_BLOCK_KEYWORDS` (default `.env,sk-`), editable in Settings → "Blocked keywords" (comma-separated; empty restores default). It covers `run_bash/run_cmd` commands, `run_python` code, `web_fetch` URLs, `write_file/append_to_file` content, `edit_file` new content, `write_document` specs, `load_skill` names, `ask_cloud` queries, `create_skill` name/content, MCP/DSH tool arguments, and future tools.
 
-For `run_bash/run_cmd/run_python/spawn_job`, when the raw text misses, a side-effect-free normalization (unquoting, folding `+` concatenation, simple variables `$f` / `%f%`, `chr(N)`, `\xNN` / `\NNN` escapes, base64 decoding) is matched too, blocking lexical tricks like `cat .'env'`, `open('.'+'env')`, `f=.env; cat $f`, `echo … | base64 -d`. Runtime-evaluated indirection (`$(cat frag)`, `$SECRET_PATH`, `curl … | sh`) still cannot be caught; per-call confirmation remains the backstop. `sk-` is a substring match and may hit ordinary words like `disk-` / `task-`; remove it if needed.
+For `run_bash/run_cmd/run_python/spawn_job`, when the raw text misses, a side-effect-free normalization (unquoting, folding `+` concatenation, simple variables `$f` / `%f%`, `chr(N)`, `\xNN` / `\NNN` escapes, base64 decoding) is matched too, blocking lexical tricks like `cat .'env'`, `open('.'+'env')`, `f=.env; cat $f`, `echo … | base64 -d`. Runtime-evaluated indirection (`$(cat frag)`, `$SECRET_PATH`, `curl … | sh`) still cannot be caught; per-call confirmation remains the backstop. The default `sk-` keyword matches key shapes (not preceded by a letter/digit and followed by at least 8 key characters, including `sk-proj-…`), so ordinary words such as `risk-taking`, `task-list`, `disk-usage` or `ask_user` are not blocked; other custom keywords remain plain substring matches.
 
 **Source-tamper gate**: shell / Python / background / MCP / DSH arguments whose resolved paths fall inside the program source directory are rejected directly (`source.blocked`), closing the gap where shell bypasses `write_allowed`; workspace paths are unaffected; use `read_file` to read source.
 

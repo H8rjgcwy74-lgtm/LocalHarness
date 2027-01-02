@@ -4,7 +4,7 @@ harness_cli.py — 命令行入口（无图形界面时用）
     python harness_cli.py            # 默认用脚本同级的 data/
     python harness_cli.py --workspace /path/to/other
 
-会话命令：:sessions / :new [标题] / :switch <id> / :delete <id> / :clear / :log [n] / :verify / :help
+会话命令：:sessions / :new [标题] / :switch <id> / :delete <id> / :clear / :log [n] / :verify / :help / :quit
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def _print_help():
   :log [n]           显示最近 n 条审计事件（默认 20）
   :verify            校验 events.jsonl 哈希链
   :help              显示本帮助
-  exit / quit / q    退出""")
+  :quit / exit / quit / q    退出""")
 
 
 def main():
@@ -86,6 +86,8 @@ def main():
 
             if cmd == "help":
                 _print_help()
+            elif cmd in ("quit", "exit", "q"):
+                break
             elif cmd == "sessions":
                 _print_sessions(agent)
             elif cmd == "new":

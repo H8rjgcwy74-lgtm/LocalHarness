@@ -195,7 +195,8 @@ _SECRET_VALUE_RE = re.compile(
     r"(?i)(?:[a-z][a-z0-9+.-]*://[^/\s@]*:[^/\s@]+@"
     r"|\bbearer\s+\S+"
     r"|(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|"
-    r"accountkey|auth(?:orization)?)\s*=\s*\S+)")
+    r"accountkey|auth(?:orization)?)\s*=\s*\S+"
+    r"|(?<![a-z0-9])sk-[a-z0-9_-]{12,})")
 _SECRET_EXACT = {
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DASHSCOPE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",

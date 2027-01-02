@@ -174,6 +174,30 @@ def parse_block_keywords(raw: str | None) -> tuple[str, ...]:
     return tuple(parts) if parts else (".env", "sk-")
 
 
+# 默认拦截词 sk- 按密钥形态匹配（带左边界，要求 sk- 后有足够长度的密钥字符），
+# 避免 risk-taking / task-list / disk-usage / ask_user 这类正常英文被误伤；
+# 其他自定义关键词仍按原文子串匹配。
+_SECRET_KEYWORD_PATTERNS = {
+    "sk-": re.compile(r"(?<![a-z0-9])sk-[a-z0-9_-]{8,}", re.IGNORECASE),
+}
+
+
+def keyword_match_hit(text: Any, keywords: tuple[str, ...] | list[str]) -> str | None:
+    """返回 text 命中的第一个拦截关键词（未命中返回 None）。"""
+    low = str(text or "").lower()
+    for kw in keywords or ():
+        k = str(kw or "")
+        if not k:
+            continue
+        pat = _SECRET_KEYWORD_PATTERNS.get(k.lower())
+        if pat is not None:
+            if pat.search(low):
+                return k
+        elif k.lower() in low:
+            return k
+    return None
+
+
 _KW_NORM_LIMIT = 20000
 
 
@@ -346,7 +370,14 @@ def is_program_source(ws: Path, p: Path) -> bool:
 
 def write_allowed(ws: Path, p: Path, full_access: bool = False) -> tuple[bool, str]:
     """写操作许可：默认仅 workspace/ 且非保护目录；全访问模式放宽到账户范围，
-    但硬禁区（audit/sessions/.env）与程序源码永远拒绝。返回 (是否允许, 拒绝原因)。"""
+    但硬禁区（audit/sessions/.env）与程序源码永远拒绝。返回 (是否允许, 拒绝原因)。
+
+    内部先 resolve()（幂等），不依赖调用方预先解析——即使调用方传入未解析的
+    符号链接路径（如 workspace/esc/pwn.txt），也按真实路径判定，防止一处忘解析就破防。"""
+    try:
+        p = Path(p).expanduser().resolve()
+    except Exception as e:
+        return False, f"invalid path: {type(e).__name__}: {str(e)[:120]}"
     if is_forbidden(ws, p):
         return False, "forbidden path (audit/sessions/.env are off-limits)"
     hit = deny_dir_hit(p)
@@ -895,7 +926,11 @@ def redact_secrets(text: str, extra_keywords: tuple[str, ...] = ()) -> tuple[str
         k = str(kw or "").strip()
         if not k:
             continue
-        out, n = re.subn(re.escape(k), "[REDACTED]", out, flags=re.IGNORECASE)
+        pat = _SECRET_KEYWORD_PATTERNS.get(k.lower())
+        if pat is not None:
+            out, n = pat.subn("[REDACTED]", out)
+        else:
+            out, n = re.subn(re.escape(k), "[REDACTED]", out, flags=re.IGNORECASE)
         hits += n
     return out, hits
 
@@ -1070,7 +1105,7 @@ SENSITIVE_PATTERNS = [
 #   HARNESS_DOC_MAX_BYTES    单文件大小上限（默认 500MB）
 #   HARNESS_DOC_MAX_CHARS    全文提取上限，0=不限制（默认 0；靠分页控制上下文）
 #   HARNESS_DOC_CHUNK_CHARS  单次分页返回的字符数（默认 12000）
-DOC_EXTS = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+DOC_EXTS = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xlsm", ".xls",
             ".html", ".htm", ".csv", ".tsv", ".json", ".xml", ".epub", ".rtf", ".zip"}
 # 文档正文里常见的"注入/隐藏指令"模式，命中只做标注，不删正文（保留信息价值）
 DOC_SUSPICIOUS = [
@@ -1194,6 +1229,41 @@ def scan_doc_suspicious(text: str) -> list[dict]:
     return hits
 
 
+def _extract_xlsx_text(path: Path) -> tuple[str | None, str]:
+    """直接用 openpyxl 把 .xlsx/.xlsm 转成纯文本（不依赖 markitdown 的 pandas extra）。"""
+    try:
+        from openpyxl import load_workbook
+    except Exception as e:
+        return None, f"openpyxl not installed: {str(e)[:100]}"
+    try:
+        wb = load_workbook(str(path), read_only=True, data_only=True)
+    except Exception as e:
+        return None, (f"xlsx extract failed: {type(e).__name__}: {str(e)[:150]} "
+                      f"(use read_spreadsheet for structured rows)")
+    parts: list[str] = []
+    note = ""
+    try:
+        for ws in wb.worksheets:
+            parts.append(f"## Sheet: {ws.title}")
+            for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+                if i > 5000:
+                    note = " [truncated to 5000 rows per sheet]"
+                    break
+                cells = ["" if v is None else str(v) for v in row]
+                if not any(c.strip() for c in cells):
+                    continue
+                parts.append("\t".join(cells))
+    except Exception as e:
+        return None, (f"xlsx extract failed: {type(e).__name__}: {str(e)[:150]} "
+                      f"(use read_spreadsheet for structured rows)")
+    finally:
+        try:
+            wb.close()
+        except Exception as e:
+            error_log.swallow("harness_core._extract_xlsx_text.close", e)
+    return "\n".join(parts), note
+
+
 def extract_document(path: Path, limits: DocLimits | None = None) -> tuple[str | None, str]:
     """用 markitdown 把文档整篇转成纯文本。返回 (text, note)。失败返回 (None, error)。
     只做提取，不截断、不判断内容——截断分页在 read_document 层，注入防护在 nonce 包裹层。"""
@@ -1206,6 +1276,16 @@ def extract_document(path: Path, limits: DocLimits | None = None) -> tuple[str |
         return None, (f"file too large ({size / 1024 / 1024:.1f}MB > "
                       f"{limits.max_bytes / 1024 / 1024:.1f}MB). "
                       f"Raise HARNESS_DOC_MAX_BYTES if you really need it.")
+    # xlsx/xlsm 直接走 openpyxl：markitdown 的 xlsx 转换依赖 pandas，未安装时会直接报
+    # MissingDependencyException；openpyxl 已是声明依赖且与 read_spreadsheet 对称。
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
+        text, note = _extract_xlsx_text(path)
+        if text is None:
+            return None, note
+        if limits.max_chars and len(text) > limits.max_chars:
+            note += f" [truncated to {limits.max_chars} chars by HARNESS_DOC_MAX_CHARS]"
+            text = text[:limits.max_chars]
+        return text, note
     try:
         from markitdown import MarkItDown, PdfLimits
     except Exception as e:
@@ -1225,7 +1305,10 @@ def extract_document(path: Path, limits: DocLimits | None = None) -> tuple[str |
         result = md.convert(str(path))
         text = result.text_content if hasattr(result, "text_content") else str(result)
     except Exception as e:
-        return None, f"extract failed: {type(e).__name__}: {str(e)[:150]}"
+        hint = ""
+        if path.suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+            hint = " — use read_spreadsheet for .xlsx/.xlsm, or convert legacy .xls to .xlsx"
+        return None, f"extract failed: {type(e).__name__}: {str(e)[:150]}{hint}"
     if not isinstance(text, str):
         text = str(text)
     if limits.max_chars and len(text) > limits.max_chars:
@@ -1250,17 +1333,45 @@ def _as_spec(spec: Any) -> dict:
 
 
 def render_document(kind: str, spec: Any, out_path: Path) -> dict:
-    """把结构化 spec 渲染成办公文档。kind ∈ docx/pptx/xlsx/pdf。"""
-    kind = kind.lower().lstrip(".")
-    s = _as_spec(spec)
+    """把结构化 spec 渲染成办公文档。kind ∈ docx/pptx/xlsx/pdf。
+
+    返回 {"ok", ...}；未知字段写入 warnings，关键字段为空/类型错误时返回 ok=False。
+    PDF 同时支持 lines 与 docx 风格的 blocks（paragraph/heading/bullet/number/table）。
+    """
+    kind = str(kind or "").lower().lstrip(".")
+    if kind not in ("docx", "pptx", "xlsx", "pdf"):
+        return {"ok": False, "error": f"unsupported kind: {kind}"}
+    try:
+        s = _as_spec(spec)
+    except Exception as e:
+        return {"ok": False, "error": f"invalid spec: {type(e).__name__}: {str(e)[:120]}"}
+    if not isinstance(s, dict):
+        return {"ok": False, "error": "spec must be a JSON object/dict"}
+    warnings: list[str] = []
+    allowed = {
+        "docx": {"title", "blocks"},
+        "pptx": {"slides"},
+        "xlsx": {"sheets"},
+        "pdf": {"title", "font_size", "title_size", "lines", "blocks"},
+    }[kind]
+    unknown = sorted(str(k) for k in s.keys() if k not in allowed)
+    if unknown:
+        warnings.append("ignored unknown field(s): " + ", ".join(unknown))
+    for field in ("blocks", "lines", "slides", "sheets"):
+        if field in s and not isinstance(s.get(field), list):
+            return {"ok": False, "error": f"spec.{field} must be a list"}
+    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if kind == "docx":
         from docx import Document
         d = Document()
+        blocks = s.get("blocks") or []
+        if not s.get("title") and not blocks:
+            warnings.append("docx spec has no title or blocks")
         if s.get("title"):
             d.add_heading(str(s["title"]), 0)
-        for block in s.get("blocks", []):
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
             t = block.get("type", "paragraph")
@@ -1287,8 +1398,11 @@ def render_document(kind: str, spec: Any, out_path: Path) -> dict:
     elif kind == "pptx":
         from pptx import Presentation
         from pptx.util import Inches, Pt
+        slides = s.get("slides") or []
+        if not slides:
+            return {"ok": False, "error": "pptx spec has no slides"}
         prs = Presentation()
-        for slide_spec in s.get("slides", []):
+        for slide_spec in slides:
             if not isinstance(slide_spec, dict):
                 continue
             title = str(slide_spec.get("title", ""))
@@ -1329,6 +1443,59 @@ def render_document(kind: str, spec: Any, out_path: Path) -> dict:
         wb.save(str(out_path))
 
     elif kind == "pdf":
+        base_size = float(s.get("font_size", 11) or 11)
+        title_size = float(s.get("title_size", 18) or 18)
+        # 先把 lines / blocks 统一成 (text, font_size) 列表；没有任何正文就直接失败，
+        # 避免“返回成功却只有标题”的空壳 PDF。
+        items: list[tuple[str, float]] = []
+        num = 0
+        for block in s.get("blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type", "paragraph") or "paragraph").lower()
+            if btype == "heading":
+                txt = str(block.get("text", ""))
+                if txt.strip():
+                    try:
+                        lvl = int(block.get("level", 1))
+                    except (TypeError, ValueError):
+                        lvl = 1
+                    items.append((txt, max(base_size, base_size * (1.45 if lvl <= 1 else 1.25))))
+                num = 0
+            elif btype == "bullet":
+                txt = str(block.get("text", ""))
+                if txt.strip():
+                    items.append((f"- {txt}", base_size))
+                num = 0
+            elif btype == "number":
+                txt = str(block.get("text", ""))
+                if txt.strip():
+                    num += 1
+                    items.append((f"{num}. {txt}", base_size))
+            elif btype == "table":
+                num = 0
+                rows = block.get("rows", [])
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, list):
+                            continue
+                        cells = [str(c) for c in row]
+                        if any(c.strip() for c in cells):
+                            items.append((" | ".join(cells), base_size))
+            else:
+                num = 0
+                txt = str(block.get("text", ""))
+                if txt.strip():
+                    items.append((txt, base_size))
+        for line_spec in s.get("lines") or []:
+            text = (str(line_spec.get("text", "")) if isinstance(line_spec, dict)
+                    else str(line_spec))
+            if text.strip():
+                items.append((text, base_size))
+        if not items:
+            return {"ok": False,
+                    "error": "pdf spec has no content: provide 'lines' or 'blocks'"}
+
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfgen import canvas as pdfcanvas
         from reportlab.pdfbase import pdfmetrics
@@ -1344,28 +1511,39 @@ def render_document(kind: str, spec: Any, out_path: Path) -> dict:
         c = pdfcanvas.Canvas(str(out_path), pagesize=A4)
         width, height = A4
         x, y = 50, height - 50
-        c.setFont(font, s.get("font_size", 11))
-        leading = s.get("font_size", 11) * 1.5
         if s.get("title"):
-            c.setFont(font, s.get("title_size", 18))
+            c.setFont(font, title_size)
             c.drawString(x, y, str(s["title"]))
-            y -= leading * 1.5
-            c.setFont(font, s.get("font_size", 11))
-        for line_spec in s.get("lines", []):
-            text = str(line_spec) if not isinstance(line_spec, dict) else str(line_spec.get("text", ""))
-            for wrapped in simpleSplit(text, font, s.get("font_size", 11), width - 100):
+            y -= title_size * 1.5
+        rendered_chars = 0
+        for text, size in items:
+            c.setFont(font, size)
+            leading = size * 1.5
+            for wrapped in simpleSplit(text, font, size, width - 100):
                 if y < 50:
                     c.showPage()
-                    c.setFont(font, s.get("font_size", 11))
+                    c.setFont(font, size)
                     y = height - 50
                 c.drawString(x, y, wrapped)
+                rendered_chars += len(wrapped.strip())
                 y -= leading
+        if rendered_chars <= 0:
+            return {"ok": False, "error": "pdf spec has no renderable text"}
         c.save()
 
     else:
         return {"ok": False, "error": f"unsupported kind: {kind}"}
 
-    return {"ok": True, "path": str(out_path), "bytes": out_path.stat().st_size, "kind": kind}
+    try:
+        size_bytes = out_path.stat().st_size
+    except OSError as e:
+        return {"ok": False, "error": f"output not written: {type(e).__name__}: {str(e)[:100]}"}
+    if size_bytes <= 0:
+        return {"ok": False, "error": "output file is empty"}
+    result = {"ok": True, "path": str(out_path), "bytes": size_bytes, "kind": kind}
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def validate_cloud_query(query: str,
@@ -2348,11 +2526,7 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 "error": f"blocked: {target} is in a user-protected folder"}
 
     def _kw_hit(text: Any) -> str | None:
-        low = str(text).lower()
-        for kw in _BLOCK_KW:
-            if kw in low:
-                return kw
-        return None
+        return keyword_match_hit(text, _BLOCK_KW)
 
     def _kw_hit_cmd(text: Any) -> str | None:
         """执行类工具专用：原文没命中时，再用归一化视图匹配一次。
@@ -2522,7 +2696,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
         """Create a real Office/PDF file from a structured JSON spec. kind ∈ docx/pptx/xlsx/pdf.
         spec schema — docx: {title?, blocks:[{type:paragraph|heading|bullet|number|table, text?, level?, rows?:[[...]]}]};
         pptx: {slides:[{title?, bullets?:[str]}]}; xlsx: {sheets:[{name?, rows:[[cell,...]]}]};
-        pdf: {title?, lines:[str|{text}], font_size?}. Path must be under workspace/."""
+        pdf: {title?, lines?:[str|{text}], blocks?:[same block schema as docx], font_size?, title_size?}.
+        PDF accepts either lines or blocks (or both); empty content returns ok=false. Path must be under workspace/."""
         try:
             _k = _kw_hit(json.dumps(spec, ensure_ascii=False))
             if _k:
