@@ -10500,6 +10500,8 @@ class GuiSmokeTests(unittest.TestCase):
             i18n.set_lang("zh", None, persist=False)
             agent = hc.Agent(ws, hc.LocalConfig())
             gui = hg.HarnessGUI(root, agent, ws, env_path=envp)
+            # 该用例验证钩子详情滚动条切换，需要足够高的详情区不受小屏字体差异影响
+            root.geometry("1200x820")
             root.update()
             self.assertEqual(gui.tab_buttons["audit"].cget("text"), "安 全")
             self.assertEqual(gui._security_sub, "perm")
