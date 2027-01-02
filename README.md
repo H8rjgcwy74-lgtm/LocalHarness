@@ -50,7 +50,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | 双击 `start.bat` | `py -3 bootstrap.py` |
 
-1. **首次启动**：自动准备 Python 3.13.15、依赖、`.venv` 和 15 个内置 skill，自检 tkinter；只需联网一次，之后可离线使用。
+1. **首次启动**：先检查 Python 3.12+ 是否具备 venv/pip 与 tkinter，再自动准备 Python 3.13.15、依赖、`.venv` 和 15 个内置 skill；只需联网一次，之后可离线使用。
 2. **配置模型**：在「设置」填入本地端点（默认 `127.0.0.1:1235/v1`），保存即生效。
 3. **开始使用**：新建会话并输入任务；产物在 `workspace/`，会话与审计在 `data/`。
 
@@ -83,12 +83,12 @@ macOS 想完全自包含、不依赖本文件夹：双击 `build_app.command`，
 
 入口见上方「快速开始」。首次启动会自动：
 
-- **准备 Python**：优先使用已安装的 3.13.15；找不到时下载固定版本 `uv`（按官方 SHA-256 校验）再用它安装 3.13.15，免管理员、不改动系统目录。
-- **准备依赖**：按 `requirements.txt` 创建 `.venv`、安装依赖、自检 tkinter，并安装 15 个内置 skill。
+- **准备 Python**：只选择 3.12+ 且具备 `venv`/`pip` 与 `tkinter` 的解释器；优先使用已安装的 3.13.15，缺少组件时给出系统包安装命令（Debian/Ubuntu/Mint：`sudo apt install python3-venv python3-tk`），不会选中缺组件的系统 Python 后才在创建 `.venv` 时失败。确实找不到可用 Python 时下载固定版本 `uv`（按官方 SHA-256 校验）再用它安装 3.13.15，免管理员、不改动系统目录。
+- **准备依赖**：按 `requirements.txt` 创建 `.venv`、安装依赖，并安装 15 个内置 skill。
 - **显示启动画面**：先运行轻量的 `splash.py`（Logo + 名称 + 进度条），再加载 agent 栈。
 - `bootstrap.py --force` 可强制重建环境；命令行入口为 `.venv/bin/python harness_cli.py`（Windows 用 `.venv\Scripts\python.exe harness_cli.py`），会话命令见 `:help`。
 
-GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux 发行版需安装系统包 `python3-tk`（bootstrap 不代为安装）。桌面外壳启动失败时，原因写在程序文件夹的 `launcher_error.log`（多为网络问题，联网重试即可）。
+GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；Linux 若缺 `python3-venv` / `python3-tk`，启动器会在创建 `.venv` 前提示对应安装命令（bootstrap 不代为安装系统包）。在终端中启动失败时，`start.sh` / `start.command` 会暂停等待回车，避免终端一闪而关；桌面外壳启动失败时，原因写在程序文件夹的 `launcher_error.log`（多为网络问题，联网重试即可）。
 
 ## 2. 像应用程序一样启动
 

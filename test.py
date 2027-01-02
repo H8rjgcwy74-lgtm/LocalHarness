@@ -5873,6 +5873,74 @@ class BootstrapUvTests(unittest.TestCase):
         self.assertIn("_file_sha256", sh)
         self.assertIn("_download_verified_uv", boot)
 
+    def test_launchers_check_python_infrastructure(self):
+        root = pathlib.Path(__file__).resolve().parent
+        sh = (root / "ensure_python.sh").read_text(encoding="utf-8")
+        self.assertIn("import venv, ensurepip", sh)
+        self.assertIn("import tkinter", sh)
+        self.assertIn("sudo apt install python3-venv python3-tk", sh)
+        self.assertIn("_missing_caps", sh)
+        self.assertIn("_hint_broken_python", sh)
+        ps = (root / "ensure_python.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Test-Imports", ps)
+        self.assertIn("venv, ensurepip, tkinter", ps)
+        self.assertIn('"tkinter"', ps)
+        for name in ("start.sh", "start.command"):
+            text = (root / name).read_text(encoding="utf-8")
+            self.assertIn("_lh_pause_exit", text)
+            self.assertIn("import tkinter", text)
+        bat = (root / "start.bat").read_text(encoding="utf-8")
+        self.assertIn("import venv, ensurepip, tkinter", bat)
+        self.assertIn("import tkinter", bat)
+        boot = (root / "bootstrap.py").read_text(encoding="utf-8")
+        self.assertIn("_missing_capabilities", boot)
+        self.assertIn("sudo apt install python3-venv python3-tk", boot)
+
+    def test_bootstrap_capability_probe(self):
+        import bootstrap
+        with mock.patch.object(bootstrap.subprocess, "call",
+                               side_effect=[1, 0]) as call:
+            self.assertEqual(bootstrap._missing_capabilities("/x/python"),
+                             ["venv-pip"])
+            self.assertEqual(call.call_count, 2)
+        with mock.patch.object(bootstrap.subprocess, "call",
+                               side_effect=[0, 0]):
+            self.assertEqual(bootstrap._missing_capabilities("/x/python"), [])
+
+    def test_find_python_skips_incapable_interpreter(self):
+        import bootstrap
+        def missing(path):
+            return ["venv-pip", "tkinter"] if "bad" in str(path) else []
+        with mock.patch.object(bootstrap, "_missing_capabilities", side_effect=missing), \
+             mock.patch.object(bootstrap, "_py_version", return_value=(3, 12)), \
+             mock.patch.object(bootstrap.sys, "executable", "/bad/python"), \
+             mock.patch.object(bootstrap.shutil, "which",
+                               side_effect=lambda n: "/good/python3.13" if n == "python3.13" else None), \
+             mock.patch.object(bootstrap, "_global_python", return_value=None), \
+             mock.patch.object(bootstrap, "_uv_python", return_value=None) as uv:
+            self.assertEqual(bootstrap.find_python(), "/good/python3.13")
+            uv.assert_not_called()
+
+    def test_find_python_linux_missing_tkinter_fails_before_uv(self):
+        import bootstrap
+        import contextlib
+        import io
+        with mock.patch.object(bootstrap.sys, "platform", "linux"), \
+             mock.patch.object(bootstrap, "_missing_capabilities",
+                               return_value=["venv-pip", "tkinter"]), \
+             mock.patch.object(bootstrap, "_py_version", return_value=(3, 12)), \
+             mock.patch.object(bootstrap.sys, "executable", "/usr/bin/python3"), \
+             mock.patch.object(bootstrap.shutil, "which", return_value=None), \
+             mock.patch.object(bootstrap, "_global_python", return_value=None), \
+             mock.patch.object(bootstrap, "_uv_python", return_value=None) as uv:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertIsNone(bootstrap.find_python())
+            out = buf.getvalue()
+            self.assertIn("python3-venv python3-tk", out)
+            self.assertIn("缺少 tkinter", out)
+            uv.assert_not_called()
+
 
 class WindowsLauncherTests(unittest.TestCase):
     def test_batch_files_are_crlf(self):
@@ -9666,6 +9734,28 @@ class MarkdownMathRenderTests(unittest.TestCase):
 
 
 class RenderingGuardTests(unittest.TestCase):
+    def test_initial_window_geometry_fits_1280x720(self):
+        import harness_gui as hg
+        w, h, x, y, min_w, min_h = hg.initial_window_geometry(1280, 720)
+        self.assertLessEqual(w, 1200)
+        self.assertLessEqual(h, 600)
+        self.assertLessEqual(min_h, 600)
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        # 给标题栏与底部任务栏留出余量，最大化按钮才可用
+        self.assertLessEqual(y + h, 720 - 80)
+        # 大屏保持原默认尺寸不变
+        self.assertEqual(hg.initial_window_geometry(2560, 1440)[:2], (1320, 820))
+        self.assertEqual(hg.initial_window_geometry(2560, 1440)[4:], (1100, 700))
+
+    def test_main_creates_fresh_window_instead_of_reusing_splash(self):
+        src = (pathlib.Path(__file__).resolve().parent / "harness_gui.py").read_text(
+            encoding="utf-8")
+        main_src = src.split("def main(splash=None):", 1)[1]
+        self.assertNotIn("root = splash", main_src)
+        self.assertIn("splash.destroy()", main_src)
+        self.assertIn("root = tk.Tk()", main_src)
+
     def test_math_img_ref_cap_evicts_oldest(self):
         import harness_gui as hg
         class Dummy:

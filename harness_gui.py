@@ -702,6 +702,21 @@ def _is_high_risk(kind: str, detail: str) -> bool:
     return bool(_DANGER_CMD_RE.search(str(detail or "")))
 
 
+def initial_window_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int, int, int]:
+    """按屏幕尺寸收缩默认窗口与最小尺寸，给标题栏/面板留空间。
+
+    固定 1100x700 的最小高度会超过 1280x720 屏幕的任务栏工作区（约 680），
+    部分 Linux 窗口管理器因此不提供最大化按钮，窗口也会压住底部区域。
+    """
+    sw = max(int(screen_w), 640)
+    sh = max(int(screen_h), 480)
+    w = min(1320, max(820, sw - 80))
+    h = min(820, max(480, sh - 120))
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 3)
+    return w, h, x, y, min(1100, w), min(700, h)
+
+
 class HarnessGUI:
     def __init__(self, root: tk.Tk, agent: Agent, ws: Path, env_path: str | None = None):
         global UI_FONT
@@ -812,8 +827,10 @@ class HarnessGUI:
         self.icon = tk.PhotoImage(file=str(ASSETS / "logo_icon.png"))
         root.iconphoto(True, self.icon)
         root.title(t("app.title"))
-        root.geometry("1320x820")
-        root.minsize(1100, 700)
+        w, h, x, y, min_w, min_h = initial_window_geometry(
+            root.winfo_screenwidth(), root.winfo_screenheight())
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        root.minsize(min_w, min_h)
         self._sidebar_min_w = 300
         self._sidebar_max_w = 380
 
@@ -12663,14 +12680,16 @@ def main(splash=None):
                   confirm_fn=_confirm_from_agent,
                   ask_fn=_ask_from_agent,
                   block_keywords=vals.get("HARNESS_BLOCK_KEYWORDS", ".env,sk-"))
+    # splash 是一个 overrideredirect 的小窗（420x260）；X11 下把它改回普通窗口
+    # 会被窗口管理器继续按 420x260 的 override-redirect 窗口处理，主界面只露出
+    # 一窄条。这里销毁 splash，重新创建普通主窗口，让 1320x820 与标题栏生效。
     if splash is not None:
-        root = splash
-        for w in list(root.winfo_children()):
-            w.destroy()
-        root.overrideredirect(False)
-        root.configure(bg=BG)
-    else:
-        root = tk.Tk()
+        try:
+            splash.destroy()
+        except Exception as e:
+            error_log.swallow("harness_gui.main", e)
+        splash = None
+    root = tk.Tk()
     app = HarnessGUI(root, agent, ws, env_path=args.env)
     app.q = q
     app.instance_lock = inst_lock

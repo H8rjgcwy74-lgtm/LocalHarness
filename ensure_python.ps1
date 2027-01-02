@@ -13,10 +13,20 @@ function Write-Diag([string]$text) {
     [Console]::Error.WriteLine($text)
 }
 
-function Test-Version([string]$exe, [string[]]$argsPrefix) {
+function Test-Imports([string]$exe, [string[]]$argsPrefix, [string]$modules) {
+    try {
+        & $exe @argsPrefix -c "import $modules" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Test-Version([string]$exe, [string[]]$argsPrefix, [string]$modules = "venv, ensurepip, tkinter") {
     try {
         $out = @(& $exe @argsPrefix -c "import sys;print(sys.version_info[0]*10+sys.version_info[1])" 2>$null)
         if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0 -and [int]([string]$out[-1]) -ge 42) {
+            if ($modules -and -not (Test-Imports $exe $argsPrefix $modules)) { return $null }
             # 返回真实解释器路径，避免 "py.exe -3" 这种带参数的字符串
             $real = @(& $exe @argsPrefix -c "import sys;print(sys.executable)" 2>$null)
             if ($LASTEXITCODE -eq 0 -and $real.Count -gt 0) {
@@ -29,11 +39,11 @@ function Test-Version([string]$exe, [string[]]$argsPrefix) {
 }
 
 $py = $null
-# 0) 本文件夹已有 .venv 就直接用
+# 0) 本文件夹已有 .venv 就直接用（仍需 tkinter 才能启动 GUI）
 $vpy = Join-Path $Root '.venv\Scripts\python.exe'
 if (Test-Path -LiteralPath $vpy) {
-    $v = @(& $vpy -c "import sys;print(sys.version_info[0]*10+sys.version_info[1])" 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $v.Count -gt 0 -and [int]([string]$v[-1]) -ge 42) { $py = $vpy }
+    $candidate = Test-Version $vpy @() "tkinter"
+    if ($candidate) { $py = $candidate }
 }
 # 系统 Python / py launcher
 if (-not $py) {
@@ -68,7 +78,7 @@ if (-not $py) {
 
 # 没有就下载固定版本 uv（校验 SHA-256）+ 固定版本独立 Python，不碰系统目录
 if (-not $py) {
-    Write-Diag "未检测到 Python 3.12+，正在自动下载独立 Python $PY_VERSION（uv $UV_VERSION，固定版本 + SHA-256 校验，免管理员）..."
+    Write-Diag "未检测到具备 venv/pip 与 tkinter 的 Python 3.12+，正在自动下载独立 Python $PY_VERSION（uv $UV_VERSION，固定版本 + SHA-256 校验，免管理员）..."
     $tools = Join-Path $Root '.tools'
     if (-not (Test-Path -LiteralPath $tools)) { New-Item -ItemType Directory -Force -Path $tools | Out-Null }
     $uv = Join-Path $tools 'uv.exe'
@@ -153,6 +163,10 @@ if (-not $py) {
         exit 1
     }
     $py = $found
+    if (-not (Test-Imports $py @() "venv, ensurepip, tkinter")) {
+        Write-Diag "❌ 独立 Python 缺少 venv/pip 或 tkinter；请安装官方 Python 3.12+（安装时勾选 pip 与 tcl/tk）后重试。"
+        exit 1
+    }
     Write-Diag "已安装独立 Python: $py"
 }
 

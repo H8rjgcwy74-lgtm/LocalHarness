@@ -50,7 +50,7 @@
 | Linux | `./start.sh` | `python3 bootstrap.py` |
 | Windows | Double-click `start.bat` | `py -3 bootstrap.py` |
 
-1. **First launch**: Python 3.13.15, dependencies, `.venv` and the 15 built-in skills are prepared automatically; tkinter is checked. Internet access is needed once; afterwards it works offline.
+1. **First launch**: checks that Python 3.12+ has venv/pip and tkinter, then prepares Python 3.13.15, dependencies, `.venv` and the 15 built-in skills automatically. Internet access is needed once; afterwards it works offline.
 2. **Configure a model**: enter your local endpoint in Settings (default `127.0.0.1:1235/v1`); changes apply on save.
 3. **Start working**: create a session and type a task; outputs go to `workspace/`, sessions and audit to `data/`.
 
@@ -83,12 +83,12 @@ Workspace boundaries, hard forbidden paths, keyword/source gates, the exec sandb
 
 Entries are in "Quick start" above. On first launch the app automatically:
 
-- **Prepares Python**: uses an installed 3.13.15 when available; otherwise downloads a pinned `uv` release (verified against its official SHA-256) and uses it to install 3.13.15, with no admin rights and no changes to system directories.
-- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, checks tkinter, and installs the 15 built-in skills.
+- **Prepares Python**: selects only 3.12+ interpreters with `venv`/`pip` and `tkinter`. It prefers an installed 3.13.15; when components are missing it prints the system package command (Debian/Ubuntu/Mint: `sudo apt install python3-venv python3-tk`) instead of picking a system Python that fails when creating `.venv`. If no usable Python is found, it downloads a pinned `uv` release (verified against its official SHA-256) and uses it to install 3.13.15, with no admin rights and no changes to system directories.
+- **Prepares dependencies**: creates `.venv` from `requirements.txt`, installs dependencies, and installs the 15 built-in skills.
 - **Shows a splash screen**: a lightweight `splash.py` (Logo + name + progress bar) runs first, then the agent stack loads.
 - `bootstrap.py --force` forces an environment rebuild; the CLI entry is `.venv/bin/python harness_cli.py` (on Windows `.venv\Scripts\python.exe harness_cli.py`); type `:help` for session commands.
 
-The GUI uses Python's bundled tkinter: generally available on macOS / Windows; a few Linux distributions need the system package `python3-tk` (bootstrap does not install it). If the desktop shell fails to start, the reason is written to `launcher_error.log` in the program folder (usually a network issue; retry online).
+The GUI uses Python's bundled tkinter: generally available on macOS / Windows; on Linux, if `python3-venv` / `python3-tk` are missing, the launcher prints the matching install command before creating `.venv` (bootstrap does not install system packages). When launched from a terminal, `start.sh` / `start.command` pause for Enter on failure so the window does not flash and close; if the desktop shell fails to start, the reason is written to `launcher_error.log` in the program folder (usually a network issue; retry online).
 
 ## 2. Launch it like an application
 

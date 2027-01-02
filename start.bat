@@ -26,9 +26,21 @@ if errorlevel 1 (
     echo 需要 Python 3.12+，探测到的解释器版本过旧或无法运行。
     goto :fail
 )
+"%PYBOOT%" -c "import venv, ensurepip, tkinter" >nul 2>nul
+if errorlevel 1 (
+    echo 当前 Python 缺少 venv/pip 或 tkinter；请安装官方 Python 3.12+ 并勾选 pip 与 tcl/tk。
+    goto :fail
+)
 
 set "PY=%ROOT%\.venv\Scripts\python.exe"
 set "PYW=%ROOT%\.venv\Scripts\pythonw.exe"
+if exist "%PY%" (
+    "%PY%" -c "import tkinter" >nul 2>nul
+    if errorlevel 1 (
+        echo 当前 .venv 缺少 tkinter；请安装带 tcl/tk 的 Python 3.12+ 后删除 .venv 重试。
+        goto :fail
+    )
+)
 if not exist "%PY%" (
     echo 正在创建 .venv 并安装依赖...
     "%PYBOOT%" "%ROOT%\bootstrap.py"

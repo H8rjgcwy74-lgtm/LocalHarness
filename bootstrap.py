@@ -37,7 +37,7 @@ IMPORT_CHECK = ("langchain", "langchain_openai", "markitdown", "docx",
 def _py_version(exe: str) -> tuple[int, int] | None:
     try:
         out = subprocess.check_output(
-            [exe, "-c", "import sys;print(sys.version_info[0],sys.version_info[1])"],
+            _python_command(exe) + ["-c", "import sys;print(sys.version_info[0],sys.version_info[1])"],
             stderr=subprocess.DEVNULL, timeout=15)
         a, b = out.decode().strip().split()
         return int(a), int(b)
@@ -79,6 +79,48 @@ def _python_command(py: str | Path) -> list[str]:
         if base in ("py", "py.exe", "py.bat", "py.cmd"):
             return [exe, "-3"]
     return [s]
+
+
+_CAP_CHECKS = (
+    ("venv-pip", "import venv, ensurepip"),
+    ("tkinter", "import tkinter"),
+)
+
+
+def _missing_capabilities(py: str | Path) -> list[str]:
+    """Return missing launcher prerequisites for a base interpreter.
+
+    Debian/Ubuntu/Mint split venv/pip and tkinter into system packages, so a
+    version-only check can pick a Python that cannot bootstrap or show a GUI.
+    """
+    argv = _python_command(py)
+    missing: list[str] = []
+    for label, code in _CAP_CHECKS:
+        try:
+            rc = subprocess.call(argv + ["-c", code],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=30)
+        except Exception:
+            rc = 1
+        if rc != 0:
+            missing.append(label)
+    return missing
+
+
+def _print_prereq_error(py: str | Path, missing: list[str]) -> None:
+    print(f"❌ Python 环境缺少基础设施组件：{py}")
+    if "venv-pip" in missing:
+        print("  - 缺少 venv / pip（ensurepip，无法创建 .venv）")
+    if "tkinter" in missing:
+        print("  - 缺少 tkinter（图形界面需要）")
+    if sys.platform.startswith("linux"):
+        print("Debian / Ubuntu / Mint 请执行：sudo apt install python3-venv python3-tk")
+        print("Fedora 请执行：sudo dnf install python3-tkinter")
+    elif sys.platform == "darwin":
+        print("请安装 python.org 官方 Python 3.12+（自带 venv 与 tkinter），"
+              "或给 Homebrew Python 另装对应版本的 python-tk。")
+    else:
+        print("请安装官方 Python 3.12+，并勾选 pip 与 tcl/tk 组件。")
 
 
 def _safe_extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
@@ -209,13 +251,13 @@ def _global_python() -> str | None:
     for exe in cands:
         if os.path.isfile(exe) and os.access(exe, os.X_OK):
             v = _py_version(exe)
-            if v and v >= MIN:
+            if v and v >= MIN and not _missing_capabilities(exe):
                 return exe
     return None
 
 
 def _uv_python() -> str | None:
-    """本机没有 3.12+ 时，用官方 uv 下载免管理员的独立 Python（固定 3.13.15）。"""
+    """本机没有可用的 3.12+ 时，用官方 uv 下载免管理员的独立 Python（固定 3.13.15）。"""
     tools = ROOT / ".tools"
     if not tools.exists():
         tools.mkdir(parents=True)
@@ -224,7 +266,8 @@ def _uv_python() -> str | None:
         if uv.exists():
             print(f"检测到旧版 uv，正在替换为固定版本 uv {UV_VERSION}（SHA-256 校验）...")
         else:
-            print(f"未检测到 Python 3.12+，正在下载独立 Python {PYTHON_VERSION}"
+            print(f"未检测到具备 venv/pip 与 tkinter 的 Python 3.12+，"
+                  f"正在下载独立 Python {PYTHON_VERSION}"
                   f"（uv {UV_VERSION}，固定版本 + SHA-256 校验，免管理员）...")
         try:
             _download_verified_uv(uv)
@@ -242,42 +285,67 @@ def _uv_python() -> str | None:
             return None
         out = subprocess.check_output([str(uv), "python", "find", PYTHON_VERSION],
                                       stderr=subprocess.DEVNULL, timeout=60)
-        return out.decode().strip()
+        found = out.decode().strip()
     except Exception as e:
         print(f"❌ 独立 Python 安装失败: {e}")
         return None
+    if not found:
+        return None
+    missing = _missing_capabilities(found)
+    if missing:
+        _print_prereq_error(found, missing)
+        return None
+    return found
 
 
 def find_python() -> str | None:
-    """优先当前解释器（够新就用），否则探测本机 3.12+，再不行自动下载。"""
-    if sys.version_info >= MIN:
-        return sys.executable
-    candidates = ["python3.13", "python3.12", "python3",
-                  "python", "py"]
-    for name in candidates:
-        exe = shutil.which(name)
+    """优先选择 3.12+ 且 venv/pip 与 tkinter 齐全的解释器，否则用 uv 兜底。"""
+    partial: list[tuple[str, list[str]]] = []
+
+    def consider(exe: str | None) -> str | None:
         if not exe:
-            continue
-        if name == "py":  # Windows launcher: py -3
-            for flag in ("-3", ""):
-                cmd = [exe] + ([flag] if flag else []) + [
-                    "-c", "import sys;print(sys.version_info[0],sys.version_info[1])"]
-                try:
-                    out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=15)
-                    a, b = out.decode().strip().split()
-                    if (int(a), int(b)) >= MIN:
-                        return exe + (" -3" if flag else "")
-                except Exception as e:
-                    error_log.swallow("bootstrap.find_python", e)
-            continue
+            return None
         v = _py_version(exe)
-        if v and v >= MIN:
+        if not v or v < MIN:
+            return None
+        missing = _missing_capabilities(exe)
+        if not missing:
             return exe
+        partial.append((exe, missing))
+        return None
+
+    found = consider(sys.executable)
+    if found:
+        return found
+    for name in ("python3.13", "python3.12", "python3", "python"):
+        found = consider(shutil.which(name))
+        if found:
+            return found
+    py_exe = shutil.which("py")
+    if py_exe:  # Windows launcher: py -3
+        for flag in ("-3", ""):
+            found = consider(py_exe + (" " + flag if flag else ""))
+            if found:
+                return found
     # PATH 找不到（如 Finder 双击，PATH 只有 /usr/bin）时，主动扫描全局安装路径
     found = _global_python()
     if found:
         return found
-    return _uv_python()
+    # Linux 上已有 3.12+ 但缺 tkinter 时，独立 Python 也补不了系统 Tcl/Tk；
+    # 直接给出系统包命令，避免先下载一大包再失败。
+    if sys.platform.startswith("linux"):
+        for exe, missing in partial:
+            if "tkinter" in missing:
+                _print_prereq_error(exe, missing)
+                return None
+    found = _uv_python()
+    if found:
+        return found
+    if partial:
+        _print_prereq_error(partial[0][0], partial[0][1])
+    else:
+        print("❌ 未找到可用的 Python 3.12+（需包含 venv/pip 与 tkinter）。")
+    return None
 
 
 def venv_python() -> Path:
@@ -299,17 +367,20 @@ def healthy(py: Path | str) -> bool:
         return False
 
 
-def _warn_tk(py: Path):
-    """GUI 需要 tkinter；Linux 上是系统包，pip 装不了。"""
+def _warn_tk(py: Path) -> bool:
+    """GUI 需要 tkinter；Linux 上是系统包，pip 装不了。返回是否可用。"""
     try:
         subprocess.check_output([str(py), "-c", "import tkinter"],
                                 stderr=subprocess.DEVNULL, timeout=30)
+        return True
     except Exception:
+        print(f"❌ 当前 Python 环境缺少 tkinter：{py}")
         if sys.platform.startswith("linux"):
-            print("⚠️ 缺少 tkinter：GUI 会启动失败。请装系统包 python3-tk "
-                  "（Debian/Ubuntu: sudo apt install python3-tk；Fedora: sudo dnf install python3-tkinter）。")
+            print("请安装系统包 python3-tk（Debian/Ubuntu/Mint: "
+                  "sudo apt install python3-tk；Fedora: sudo dnf install python3-tkinter）。")
         else:
-            print("⚠️ 缺少 tkinter：GUI 可能无法启动，请重装 Python 3.12+（python.org 安装包自带）。")
+            print("请安装带 tkinter 的 python.org 官方 Python 3.12+。")
+        return False
 
 
 def main() -> int:
@@ -319,14 +390,19 @@ def main() -> int:
 
     py = find_python()
     if not py:
-        print("❌ 没找到 Python 3.12+。请先安装 Python 3.12 或更新版本。")
+        print("❌ 无法启动：缺少可用的 Python 3.12+ 环境。")
+        return 1
+    missing = _missing_capabilities(py)
+    if missing:
+        _print_prereq_error(py, missing)
         return 1
     print(f"使用解释器: {py}")
 
     target = venv_python()
     if target.exists() and healthy(target) and not force:
         print(f"✅ .venv 已就绪：{target}（如需重建加 --force）")
-        _warn_tk(target)
+        if not _warn_tk(target):
+            return 1
         try:
             (VENV / ".deps_ok").write_text("ok\n", encoding="utf-8")
         except Exception as e:
@@ -346,6 +422,9 @@ def main() -> int:
         subprocess.check_call(py_cmd + ["-m", "venv", str(VENV)])
     except Exception as e:
         print(f"❌ 创建 venv 失败: {e}")
+        if sys.platform.startswith("linux"):
+            print("请确认系统 Python 具备 venv/pip（Debian/Ubuntu/Mint: "
+                  "sudo apt install python3-venv）。")
         return 1
 
     target = venv_python()
@@ -364,7 +443,8 @@ def main() -> int:
         print("❌ 依赖自检未通过，请重新运行一次 bootstrap。")
         return 1
 
-    _warn_tk(target)
+    if not _warn_tk(target):
+        return 1
     # 标记依赖已自检，启动器就不用每次 import 一堆重型库
     try:
         (VENV / ".deps_ok").write_text("ok\n", encoding="utf-8")

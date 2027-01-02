@@ -23,18 +23,76 @@ _version_ge() {  # $1=解释器路径 $2=最小编码；合格则回 0
     v="$("$1" -c 'import sys;print(sys.version_info[0]*10+sys.version_info[1])' 2>/dev/null || echo 0)"
     [ "$v" -ge "$2" ] 2>/dev/null
 }
-_accept() { _version_ge "$1" 42; }   # 3.12+
+
+# 基础能力：创建 .venv 需要 venv + ensurepip；GUI 需要 tkinter。
+# Linux 上 Debian/Ubuntu/Mint 的 python3-venv 与 python3-tk 是拆分包，
+# 只看版本号会选中缺组件的系统 Python，导致 bootstrap 失败且终端一闪即关。
+_missing_caps() {  # 输出 "venv-pip,tkinter" 之类的缺失项
+    local py="$1" miss=""
+    "$py" -c 'import venv, ensurepip' >/dev/null 2>&1 || miss="venv-pip"
+    "$py" -c 'import tkinter' >/dev/null 2>&1 || miss="${miss:+$miss,}tkinter"
+    printf '%s' "$miss"
+}
+_venv_ready() { _version_ge "$1" 42 && "$1" -c 'import tkinter' >/dev/null 2>&1; }
+
+_hint_broken_python() {
+    local exe="$1" miss="$2"
+    echo "❌ Python 环境缺少基础设施组件：$exe"
+    case "$miss" in
+        *venv-pip*) echo "  - 缺少 venv / pip（ensurepip，无法创建 .venv）" ;;
+    esac
+    case "$miss" in
+        *tkinter*) echo "  - 缺少 tkinter（图形界面需要）" ;;
+    esac
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        Linux)
+            echo "Debian / Ubuntu / Mint 请执行：sudo apt install python3-venv python3-tk"
+            echo "Fedora 请执行：sudo dnf install python3-tkinter"
+            ;;
+        Darwin)
+            echo "请安装 python.org 官方 Python 3.12+（自带 venv 与 tkinter），"
+            echo "或给 Homebrew Python 另装对应版本的 python-tk。"
+            ;;
+    esac
+}
+
+_PARTIAL_EXE=""
+_PARTIAL_MISS=""
+_note_partial() {
+    [ -n "$2" ] || return 0
+    if [ -z "$_PARTIAL_MISS" ]; then
+        _PARTIAL_EXE="$1"
+        _PARTIAL_MISS="$2"
+        return 0
+    fi
+    case "$2" in
+        *venv-pip*)
+            case "$_PARTIAL_MISS" in *venv-pip*) ;; *) _PARTIAL_MISS="venv-pip,$_PARTIAL_MISS" ;; esac ;;
+    esac
+    case "$2" in
+        *tkinter*)
+            case "$_PARTIAL_MISS" in *tkinter*) ;; *) _PARTIAL_MISS="${_PARTIAL_MISS:+$_PARTIAL_MISS,}tkinter" ;; esac ;;
+    esac
+}
+_try_candidate() {
+    local miss
+    _version_ge "$1" 42 || return 1
+    miss="$(_missing_caps "$1")"
+    if [ -z "$miss" ]; then PY_BOOT="$1"; return 0; fi
+    _note_partial "$1" "$miss"
+    return 1
+}
 
 # 0) 本文件夹已有可用的 .venv（最快，也避免重复下载）
 VPY="$ROOT/.venv/bin/python"
-if [ -x "$VPY" ] && _accept "$VPY"; then PY_BOOT="$VPY"; fi
+if [ -x "$VPY" ] && _venv_ready "$VPY"; then PY_BOOT="$VPY"; fi
 
-# 1) PATH 里的解释器（优先 3.13，其次任意 3.12+）
+# 1) PATH 里的解释器（优先 3.13，其次任意 3.12+，且 venv/pip 与 tkinter 齐全）
 if [ -z "$PY_BOOT" ]; then
     for c in python3.13 python3.12 python3 python; do
         if command -v "$c" >/dev/null 2>&1; then
             exe="$(command -v "$c")"
-            if _accept "$exe"; then PY_BOOT="$exe"; break; fi
+            if _try_candidate "$exe"; then break; fi
         fi
     done
 fi
@@ -61,9 +119,24 @@ if [ -z "$PY_BOOT" ]; then
                 exact="$("$exe" -c 'import sys;print(sys.version_info[0]*10000+sys.version_info[1]*100+sys.version_info[2])' 2>/dev/null || echo 0)"
                 [ "$exact" -eq 31315 ] 2>/dev/null || continue
             fi
-            if _accept "$exe"; then PY_BOOT="$exe"; break 2; fi
+            if _try_candidate "$exe"; then break 2; fi
         done
     done
+fi
+
+# Linux 上已有 3.12+ 但缺 tkinter 时，独立 Python 也不能凭空补系统 Tcl/Tk；
+# 直接给出系统包命令，避免先下载一大包再失败。
+if [ -z "$PY_BOOT" ] && [ -n "$_PARTIAL_MISS" ]; then
+    case "$(uname -s 2>/dev/null || echo unknown)" in
+        Linux)
+            case "$_PARTIAL_MISS" in
+                *tkinter*)
+                    _hint_broken_python "$_PARTIAL_EXE" "$_PARTIAL_MISS"
+                    _fail "❌ 请先安装上面的系统组件，再重新启动。" || return 1
+                    ;;
+            esac
+            ;;
+    esac
 fi
 
 # 3) 没有就下载固定版本 uv（校验 SHA-256），再用 uv 装固定版本 3.13.15，不碰系统目录
@@ -166,7 +239,7 @@ _uv_ok() {
 }
 
 if [ -z "$PY_BOOT" ]; then
-    echo "未检测到 Python 3.13.15，正在自动下载独立 Python（uv，免管理员）..."
+    echo "未检测到完整可用的 Python 3.12+，正在自动下载独立 Python（uv，免管理员）..."
     TOOLS="$ROOT/.tools"
     mkdir -p "$TOOLS"
     UV="$TOOLS/uv"
@@ -175,17 +248,22 @@ if [ -z "$PY_BOOT" ]; then
             echo "检测到旧版 uv，正在替换为固定版本 uv ${UV_VERSION}（SHA-256 校验）..."
         fi
         if ! command -v curl >/dev/null 2>&1; then
-            _fail "❌ 自动安装需要 curl，请先装 curl 或手动安装 Python 3.13.15。"
+            _fail "❌ 自动安装需要 curl，请先装 curl 或手动安装 Python 3.13.15。" || return 1
         fi
-        _download_uv || _fail "❌ uv 下载或校验失败，请手动安装 Python 3.13.15 后重试。"
+        _download_uv || { _fail "❌ uv 下载或校验失败，请手动安装 Python 3.13.15 后重试。" || return 1; }
     fi
     if [ ! -x "$UV" ]; then
-        _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。"
+        _fail "❌ uv 下载失败，请手动安装 Python 3.13.15 后重试。" || return 1
     fi
-    "$UV" python install 3.13.15 || _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。"
+    "$UV" python install 3.13.15 || { _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。" || return 1; }
     PYPATH="$("$UV" python find 3.13.15 2>/dev/null)"
     if [ -z "$PYPATH" ] || [ ! -x "$PYPATH" ]; then
-        _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。"
+        _fail "❌ 独立 Python 3.13.15 安装失败，请检查网络后重试。" || return 1
+    fi
+    UV_MISS="$(_missing_caps "$PYPATH")"
+    if [ -n "$UV_MISS" ] || ! _version_ge "$PYPATH" 42; then
+        _hint_broken_python "$PYPATH" "${UV_MISS:-venv-pip,tkinter}"
+        _fail "❌ 独立 Python 缺少上述组件，无法启动应用。" || return 1
     fi
     PY_BOOT="$PYPATH"
     echo "已安装独立 Python: $PY_BOOT"
@@ -198,6 +276,7 @@ if [ "$_SOURCED" -eq 0 ]; then
     if [ -n "$PY_BOOT" ]; then
         echo "PY_BOOT=$PY_BOOT"
         "$PY_BOOT" -c 'import sys;print("Python 版本:", sys.version.split()[0])'
+        echo "基础设施: venv/pip + tkinter 可用"
     else
         echo "未找到可用 Python。"
         exit 1
