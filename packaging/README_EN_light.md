@@ -573,7 +573,7 @@ By default data lives in `data/` next to the scripts (the self-contained app use
 | `harness.db` | SQLite main DB: primary message store (WAL); audit query mirror | Protected, unreadable |
 | `audit/` | `events.jsonl` (audit primary), `warnings.log`, `session_trash/`, `memory_trash/` | Protected, unreadable |
 | `sessions/` | Session metadata `index.json` + `<sid>.jsonl` (export/compat snapshot) | Protected, unreadable |
-| `logs/` | `errors.jsonl` (with tracebacks), `swallowed.jsonl` (rate-limited aggregation, rotated), `harness.log` | Protected, unreadable |
+| `logs/` | `errors.jsonl` (with tracebacks, rotated), `swallowed.jsonl` (rate-limited aggregation, rotated), `harness.log` | Protected, unreadable |
 | `memory/` | `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | Read-only; only memory tools and the panel write |
 | `hooks.json` | Reminder hook config (0600) | Protected; only via `manage_hooks` approval or GUI |
 | `task_runs/` | Background task and alarm records | Internal, invisible |
@@ -582,7 +582,7 @@ By default data lives in `data/` next to the scripts (the self-contained app use
 | `.env` / `mcp.json` / `plugins.json` (next to `.env`) | Config and keys (0600) | Agent cannot read or write |
 | `mcp_logs/` / `plugin_logs/` | Extension process logs | Agent-unreadable |
 
-`harness.db` is the primary message store; `sessions/*.jsonl` remains as an export/compat snapshot. **Audit events use `audit/events.jsonl` as the primary record** (append + fsync + HMAC), with SQLite `audit_events` filled in from the JSONL on startup. Ordinary runtime errors go to `logs/errors.jsonl`, expected degradations to `logs/harness.log`, and swallowed exceptions to `logs/swallowed.jsonl` (at most 3 raw entries per location per minute, the rest aggregated); security/permission events go to the audit chain only.
+`harness.db` is the primary message store; `sessions/*.jsonl` remains as an export/compat snapshot. **Audit events use `audit/events.jsonl` as the primary record** (append + fsync + HMAC), with SQLite `audit_events` filled in from the JSONL on startup. Ordinary runtime errors (error/critical/user-visible) go to `logs/errors.jsonl` with an automatic traceback, expected degradations/warnings go only to `logs/harness.log`, and swallowed exceptions go to `logs/swallowed.jsonl` (at most 3 raw entries per location per minute, the rest aggregated); security/permission events go to the audit chain only.
 
 **Audit event types**: `session.create/switch/delete/clear/rename`, `message.user/assistant`, `tool.call/result/error`, `exec.bash/cmd/python`, `keyword.blocked`, `source.blocked`, `skill.create/import/trust/delete/reinstall_seed`, `web.fetch/blocked`, `file.upload/save_as/compare_url`, `cloud.*`, `config.local_update/cloud_update`, `log.export`, `warning`, `chat.error`, `context.memory_write`, `history.search/read/blocked`, `memory.*`, `task.start/finish/fail/cancel/decision/delivered`, `alarm.set/fire/cancel`, `mcp.*`, `dsh_*`, `hook.*`, `poison.*`, `media.generate`, `approval.auto`, `audit.hmac_backfill`, `audit.accept_issue`, etc. Sensitive content (`query` / `content` / `spec` / `answer` / API keys) records only `len` + SHA256; full conversations live only in the local `sessions/*.jsonl`.
 

@@ -3713,6 +3713,42 @@ class ErrorRouteTests(Base):
         self.assertNotIn('"operation": "info"', errors)
         self.assertTrue((self.ws / "logs/harness.log").exists())
 
+    def test_warning_goes_to_harness_log_only(self):
+        error_log.report_error("test", "degraded", RuntimeError("soft"), level="warning")
+        log = (self.ws / "logs/harness.log").read_text(encoding="utf-8")
+        self.assertIn("test.degraded", log)
+        self.assertEqual(error_log.swallowed_summary(self.ws)["total"], 0)
+        err = self.ws / "logs" / "errors.jsonl"
+        self.assertFalse(err.exists() and "degraded" in err.read_text(encoding="utf-8"))
+
+    def test_user_visible_warning_and_error_traceback(self):
+        error_log.report_error("test", "visible", RuntimeError("show"),
+                               level="warning", user_visible=True)
+        rows = [json.loads(x) for x in
+                (self.ws / "logs" / "errors.jsonl").read_text(
+                    encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(rows[-1]["operation"], "visible")
+        try:
+            raise ValueError("with-trace")
+        except ValueError as e:
+            error_log.report_error("test", "auto_tb", e, level="error")
+        rows = [json.loads(x) for x in
+                (self.ws / "logs" / "errors.jsonl").read_text(
+                    encoding="utf-8").splitlines() if x.strip()]
+        rec = rows[-1]
+        self.assertEqual(rec["operation"], "auto_tb")
+        self.assertIn("ValueError: with-trace", rec.get("traceback", ""))
+
+    def test_errors_jsonl_rotates(self):
+        with mock.patch.object(error_log, "_ERROR_MAX_BYTES", 160):
+            for i in range(8):
+                error_log.report_error("test", f"rot-{i}", RuntimeError("x" * 80),
+                                       level="error")
+        p = self.ws / "logs" / "errors.jsonl"
+        self.assertTrue(p.exists())
+        self.assertTrue(p.with_name(p.name + ".1").exists())
+        self.assertLess(p.stat().st_size, 1000)
+
     def test_swallow_is_rate_limited_and_aggregated(self):
         where = "unit.swallow_rate_limit"
         for i in range(7):
@@ -6287,6 +6323,35 @@ class AppCleanupTests(unittest.TestCase):
     def test_default_source_root_in_source_mode_is_repo(self):
         self.assertTrue((app_cleanup.default_source_root() / "harness_gui.py").is_file())
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "requires non-root POSIX permissions (Linux CI)")
+    def test_clean_permission_denied_records_error_and_continues(self):
+        bad_parent = self.td / "perm_bad"
+        bad = bad_parent / "locked"
+        bad.mkdir(parents=True)
+        (bad / "f").write_text("x", encoding="utf-8")
+        good = self.td / "perm_good"
+        good.mkdir()
+        (good / "g").write_text("y", encoding="utf-8")
+        # 目录无写权限 → 非 root 用户删不掉其中的文件；clean 应记录错误但继续删下一项
+        bad.chmod(0o500)
+        try:
+            res = app_cleanup.clean([
+                app_cleanup.JunkItem(key="bad", paths=[bad]),
+                app_cleanup.JunkItem(key="good", paths=[good]),
+            ])
+            self.assertTrue(res.errors, "permission failure must be reported")
+            self.assertEqual(res.removed, 1)
+            self.assertTrue(bad.exists())
+            self.assertFalse(good.exists())
+            self.assertTrue((self.root / ".env").exists())
+            self.assertTrue((self.root / "data" / "sessions" / "a.json").exists())
+        finally:
+            try:
+                bad.chmod(0o700)
+            except OSError:
+                pass
+
 
 
 
@@ -6789,6 +6854,43 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual((target2 / "a.txt").read_text(), "OLD")
         self.assertTrue((target2 / "blocked").is_dir())
         self.assertFalse(manifest2.exists())
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "requires non-root POSIX permissions (Linux CI)")
+    def test_source_sync_permission_failure_rolls_back_and_keeps_user_data(self):
+        target = self.td / "perm_target"
+        (target / "data" / "sessions").mkdir(parents=True)
+        (target / "readonly").mkdir()
+        (target / "a.txt").write_text("OLD_A", encoding="utf-8")
+        (target / ".env").write_text("SECRET=KEEP", encoding="utf-8")
+        (target / "data" / "sessions" / "s.json").write_text("DATA", encoding="utf-8")
+        staging = self.td / "perm_staging"
+        (staging / "readonly").mkdir(parents=True)
+        (staging / "data" / "sessions").mkdir(parents=True)
+        (staging / "a.txt").write_text("NEW_A", encoding="utf-8")
+        (staging / "new.py").write_text("NEW", encoding="utf-8")
+        (staging / "readonly" / "blocked.py").write_text("BLOCKED", encoding="utf-8")
+        (staging / ".env").write_text("SECRET=EVIL", encoding="utf-8")
+        (staging / "data" / "sessions" / "s.json").write_text("EVIL", encoding="utf-8")
+        manifest = self.td / "perm_manifest.json"
+        backup = self.td / "perm_backup"
+        (target / "readonly").chmod(0o500)
+        try:
+            with self.assertRaises(updater.UpdateError) as cm:
+                updater.apply_source_sync(staging, target, backup, manifest, self.SHA_B)
+            self.assertEqual(cm.exception.code, "apply_failed")
+            # 已替换/新建的文件都回滚；用户数据与 manifest 不被污染
+            self.assertEqual((target / "a.txt").read_text(), "OLD_A")
+            self.assertFalse((target / "new.py").exists())
+            self.assertFalse(manifest.exists())
+            self.assertEqual((target / ".env").read_text(), "SECRET=KEEP")
+            self.assertEqual((target / "data" / "sessions" / "s.json").read_text(), "DATA")
+            self.assertFalse((target / "readonly" / "blocked.py").exists())
+        finally:
+            try:
+                (target / "readonly").chmod(0o700)
+            except OSError:
+                pass
 
     def _worker_config(self, *, kind, target, staging_base, app_path="",
                        relaunch=None, updates=None, stamp="20260101-000000"):
@@ -9734,6 +9836,29 @@ class MarkdownMathRenderTests(unittest.TestCase):
 
 
 class RenderingGuardTests(unittest.TestCase):
+    def test_ui_after_reports_unexpected_error(self):
+        import harness_gui as hg
+        class Root:
+            def after(self, _ms, fn):
+                fn()
+        gui = hg.HarnessGUI.__new__(hg.HarnessGUI)
+        gui.root = Root()
+        calls = []
+        with mock.patch.object(error_log, "report_error",
+                               side_effect=lambda *a, **k: calls.append((a, k))):
+            gui._ui_after(None, lambda: 1 / 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][:2], ("gui", "ui_after"))
+
+    def test_gui_image_cache_put_evicts_oldest(self):
+        import harness_gui as hg
+        cache = {}
+        for i in range(hg.HarnessGUI._CACHE_CAP + 5):
+            hg.HarnessGUI._cache_put(cache, f"k{i}", i)
+        self.assertEqual(len(cache), hg.HarnessGUI._CACHE_CAP)
+        self.assertNotIn("k0", cache)
+        self.assertIn(f"k{hg.HarnessGUI._CACHE_CAP + 4}", cache)
+
     def test_initial_window_geometry_fits_1280x720(self):
         import harness_gui as hg
         w, h, x, y, min_w, min_h = hg.initial_window_geometry(1280, 720)
@@ -10071,6 +10196,151 @@ class GuiSmokeTests(unittest.TestCase):
             except Exception as e:
                 error_log.swallow("test.GuiSmokeTests.test_entry_link_render_is_ime_safe", e)
 
+
+    def test_audit_async_cache_reuses_unchanged_result(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import queue
+            import tkinter as tk
+            import i18n
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_audit_cache_"))
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+            gui.q = queue.Queue()
+            with mock.patch.object(agent, "audit_events", return_value=[]), \
+                 mock.patch.object(agent, "verify_audit",
+                                   return_value={"ok": True, "count": 9}) as va:
+                gui._render_audit_async()
+                deadline = time.time() + 5
+                while gui.q.empty() and time.time() < deadline:
+                    time.sleep(0.02)
+                gui._poll(once=True)
+                self.assertEqual(gui.chain_lbl._text, i18n.t("chain.ok", n=9))
+                self.assertEqual(va.call_count, 1)
+                # 未变化时直接复用缓存，不再启动后台校验
+                gui._render_audit_async()
+                self.assertEqual(va.call_count, 1)
+                self.assertEqual(gui.chain_lbl._text, i18n.t("chain.ok", n=9))
+                # 手动刷新（force）必须做一次完整校验
+                gui._render_audit_async(force=True)
+                deadline = time.time() + 5
+                while gui.q.empty() and time.time() < deadline:
+                    time.sleep(0.02)
+                gui._poll(once=True)
+                self.assertEqual(va.call_count, 2)
+                # 被校验文件变化后缓存失效
+                p = ws / "audit" / "events.jsonl"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with p.open("a", encoding="utf-8") as f:
+                    f.write("\n")
+                os.utime(p, ns=(time.time_ns(), time.time_ns()))
+                gui._render_audit_async()
+                deadline = time.time() + 5
+                while gui.q.empty() and time.time() < deadline:
+                    time.sleep(0.02)
+                gui._poll(once=True)
+                self.assertEqual(va.call_count, 3)
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_audit_async_cache_reuses_unchanged_result", e)
+
+    def test_tts_and_hooks_panels_deferred_until_visible(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import tkinter as tk
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_defer_panel_"))
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            with mock.patch.object(hg.HarnessGUI, "_refresh_hooks_page") as rh, \
+                 mock.patch.object(hg.HarnessGUI, "_refresh_tts_probe_async") as rp:
+                gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+                self.assertEqual(rh.call_count, 0)
+                self.assertEqual(rp.call_count, 0)
+            gui._settings_sub = "tts"
+            gui.current_tab = "settings"
+            with mock.patch.object(gui, "_refresh_tts_probe_async") as probe:
+                gui._tts_sync_fn()
+                self.assertEqual(probe.call_count, 1)
+                self.assertTrue(gui._tts_active_frame.winfo_manager())
+            gui._show_tab("audit")
+            root.update_idletasks()
+            self.assertTrue(gui.audit_view.winfo_exists())
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_tts_and_hooks_panels_deferred_until_visible", e)
+
+    def test_audit_and_skills_are_deferred_until_tab_open(self):
+        if _SKIP_GUI:
+            self.skipTest("HARNESS_SKIP_GUI=1")
+        try:
+            import queue
+            import tkinter as tk
+            import i18n
+            import harness_gui as hg
+        except Exception as e:
+            self.skipTest(f"tk unavailable: {e}")
+        try:
+            root = tk.Tk()
+        except Exception as e:
+            self.skipTest(f"no display: {e}")
+        ws = pathlib.Path(tempfile.mkdtemp(prefix="lh_gui_defer_"))
+        try:
+            agent = hc.Agent(ws, hc.LocalConfig())
+            with mock.patch.object(agent, "verify_audit",
+                                   wraps=agent.verify_audit) as va, \
+                 mock.patch.object(hg.skill_manager, "list_skills",
+                                   wraps=hg.skill_manager.list_skills) as ls:
+                gui = hg.HarnessGUI(root, agent, ws, env_path=None)
+                self.assertEqual(va.call_count, 0)
+                self.assertEqual(ls.call_count, 0)
+                gui.q = queue.Queue()
+                with mock.patch.object(agent, "verify_audit",
+                                       return_value={"ok": True, "count": 7}):
+                    gui._render_audit_async()
+                    self.assertEqual(va.call_count, 0)
+                    deadline = time.time() + 5
+                    kind = None
+                    while time.time() < deadline:
+                        try:
+                            kind, payload = gui.q.get(timeout=0.05)
+                            break
+                        except queue.Empty:
+                            pass
+                    self.assertEqual(kind, "audit_verified")
+                    gen, v = payload
+                    self.assertEqual(gen, gui._audit_verify_gen)
+                    gui._apply_audit_verify(v)
+                    self.assertEqual(gui.chain_lbl._text,
+                                     i18n.t("chain.ok", n=7))
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+            try:
+                root.destroy()
+            except Exception as e:
+                error_log.swallow("test.GuiSmokeTests.test_audit_and_skills_are_deferred_until_tab_open", e)
 
     def test_audit_badge_normal_when_legacy_backfill_ok(self):
         if _SKIP_GUI:
@@ -12423,11 +12693,14 @@ class MiniCpmCompatTests(Base):
         msg = AIMessageChunk(content='<function name="x">oops')
         self.mc._patch_message(msg)
         self.assertEqual(msg.content, '<function name="x">oops')
+        log = self.ws / "logs" / "harness.log"
+        self.assertTrue(log.exists())
+        last_lines = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertTrue(any("minicpm_compat.xml_parse_failed" in ln for ln in last_lines))
+        # 兼容解析失败属于预期降级，不应污染 errors.jsonl
         err = self.ws / "logs" / "errors.jsonl"
-        self.assertTrue(err.exists())
-        rec = json.loads(err.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(rec["component"], "minicpm_compat")
-        self.assertEqual(rec["operation"], "xml_parse_failed")
+        if err.exists():
+            self.assertNotIn("xml_parse_failed", err.read_text(encoding="utf-8"))
 
 
 
@@ -13469,6 +13742,16 @@ class MediaVoiceSmartTests(Base):
         import media_gen as mg
         w = mg._ComfyProgressWatcher("http://[::1]:8188", "cid")
         self.assertEqual(w._ws_url(), "ws://[::1]:8188/ws?clientId=cid")
+        # close 幂等且会等待监听线程收尾，避免退出/取消失败时留下活线程
+        w2 = mg._ComfyProgressWatcher("http://127.0.0.1:8188", "cid2")
+        ended = threading.Event()
+        t = threading.Thread(target=lambda: (w2.stop.wait(2), ended.set()))
+        t.start()
+        w2.thread = t
+        w2.close()
+        w2.close()
+        self.assertTrue(ended.is_set())
+        self.assertFalse(t.is_alive())
         ev = threading.Event()
         err = urllib.error.HTTPError(
             "http://x/images/generations", 429, "rate limited",

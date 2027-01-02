@@ -332,6 +332,8 @@ class _ComfyProgressWatcher:
                     self._handle(msg)
         except Exception as e:
             error_log.swallow("media_gen._ComfyProgressWatcher", e)
+        finally:
+            self._conn = None
 
     def _handle(self, msg: dict) -> None:
         if not isinstance(msg, dict):
@@ -366,13 +368,21 @@ class _ComfyProgressWatcher:
             return dict(self.state)
 
     def close(self) -> None:
+        """幂等关闭：通知线程退出、关闭连接并短暂等待线程收尾。"""
         self.stop.set()
         conn = self._conn
+        self._conn = None
         if conn is not None:
             try:
                 conn.close()
             except Exception as e:
                 error_log.swallow("media_gen._ComfyProgressWatcher.close", e)
+        t = self.thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=2.0)
+            except Exception as e:
+                error_log.swallow("media_gen._ComfyProgressWatcher.close.join", e)
 
 
 def _comfy_error_text(st: dict) -> str:

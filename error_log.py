@@ -2,16 +2,17 @@
 error_log.py — 统一错误/降级落盘。
 
 分流：
-  * data/logs/errors.jsonl  —— 未预期错误、带 traceback、可供排查；
-  * data/logs/harness.log   —— 预期内的降级/警告（轮转）；
+  * data/logs/errors.jsonl  —— 未预期错误 / 需要人工关注的错误，带 traceback（轮转）；
+  * data/logs/harness.log   —— 预期内的降级/警告与错误摘要（轮转）；
   * data/logs/swallowed.jsonl —— 被 except 吞掉的异常（限流聚合、轮转，供审计）；
   * audit/events.jsonl      —— 安全与权限事件仍走 AuditLogger，不混入普通错误。
 
-原则：失败可以降级，但不能无痕。
+原则：失败可以降级，但不能无痕；普通警告不污染 errors.jsonl，错误不丢 traceback。
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import traceback
@@ -31,45 +32,69 @@ _SWALLOW_STATE: dict[str, dict] = {}
 _SWALLOW_QUOTA = 3          # 每个 key 每分钟最多原样写 3 条，其余只计数
 _SWALLOW_MAX_BYTES = 2 * 1024 * 1024
 _SWALLOW_BACKUPS = 2
+_ERROR_MAX_BYTES = 2 * 1024 * 1024
+_ERROR_BACKUPS = 2
+
+_REDACT_SK = re.compile(r"sk-[A-Za-z0-9_\-]{12,}")
+_REDACT_KV = re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S+")
 
 
 def _redact(text: str) -> str:
     s = str(text or "")
     # 只做最小必要脱敏；错误日志不应包含正文/密钥，但防御性处理常见形态。
-    import re
-    s = re.sub(r"sk-[A-Za-z0-9_\-]{12,}", "[REDACTED]", s)
-    s = re.sub(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*\S+",
-               r"\1=[REDACTED]", s)
+    s = _REDACT_SK.sub("[REDACTED]", s)
+    s = _REDACT_KV.sub(r"\1=[REDACTED]", s)
     return s[:4000]
 
 
 def _ensure(ws: Path):
     global _LOGGER, _WS
     ws = Path(ws).resolve()
-    if _LOGGER is not None and _WS == ws:
-        return
-    logs = ws / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    lg = logging.getLogger("harness.errors")
-    lg.setLevel(logging.DEBUG)
-    lg.propagate = False
-    for h in list(lg.handlers):
-        lg.removeHandler(h)
-        try:
-            h.close()
-        except Exception as e:
-            pass
-    fh = RotatingFileHandler(logs / "harness.log", maxBytes=2 * 1024 * 1024,
-                             backupCount=3, encoding="utf-8")
-    fh.setFormatter(logging.Formatter(
-        "[%(asctime)s] %(levelname)s %(name)s: %(message)s"))
-    lg.addHandler(fh)
-    _LOGGER = lg
-    _WS = ws
+    with _LOCK:
+        if _LOGGER is not None and _WS == ws:
+            return
+        logs = ws / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        lg = logging.getLogger("harness.errors")
+        lg.setLevel(logging.DEBUG)
+        lg.propagate = False
+        for h in list(lg.handlers):
+            lg.removeHandler(h)
+            try:
+                h.close()
+            except Exception as e:
+                pass
+        fh = RotatingFileHandler(logs / "harness.log", maxBytes=2 * 1024 * 1024,
+                                 backupCount=3, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(
+            "[%(asctime)s] %(levelname)s %(name)s: %(message)s"))
+        lg.addHandler(fh)
+        _LOGGER = lg
+        _WS = ws
 
 
 def _swallow_file(ws: Path) -> Path:
     return ws / "logs" / "swallowed.jsonl"
+
+
+def _append_error_jsonl(ws: Path, rec: dict) -> None:
+    """追加一条 errors.jsonl；超过上限时轮转（.1 / .2），避免长期运行无限增长。"""
+    p = ws / "logs" / "errors.jsonl"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size >= _ERROR_MAX_BYTES:
+            oldest = p.with_name(p.name + f".{_ERROR_BACKUPS}")
+            if oldest.exists():
+                oldest.unlink()
+            for i in range(_ERROR_BACKUPS - 1, 0, -1):
+                src = p.with_name(p.name + f".{i}")
+                if src.exists():
+                    src.replace(p.with_name(p.name + f".{i + 1}"))
+            p.replace(p.with_name(p.name + ".1"))
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # 日志设施自身的失败不能再抛给调用方
 
 
 def _append_swallowed(ws: Path, rec: dict) -> None:
@@ -282,15 +307,20 @@ def report_error(component: str, operation: str, exc: BaseException | None = Non
         "message": _redact(str(exc) if exc is not None else ""),
         "extra": extra or {},
     }
+    # 分流：errors.jsonl 只收错误/用户可见错误，普通 warning 只进 harness.log；
+    # 错误自动补齐 traceback，便于直接定位（不必依赖 Tk/线程钩子）。
+    to_errors = lvl in ("error", "critical") or user_visible
+    if isinstance(exc, BaseException) and not traceback_text and to_errors:
+        try:
+            traceback_text = "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__))
+        except Exception:
+            traceback_text = ""
     if traceback_text:
         rec["traceback"] = _redact(traceback_text)
-    if lvl in ("warning", "error", "critical") or user_visible:
+    if to_errors:
         with _LOCK:
-            try:
-                with (ws / "logs" / "errors.jsonl").open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            except Exception as e:
-                pass
+            _append_error_jsonl(ws, rec)
     if _LOGGER is not None:
         try:
             text = f"{rec['component']}.{rec['operation']}: " \

@@ -897,11 +897,17 @@ class HarnessGUI:
     def _ui_after(self, win, fn):
         """后台线程完成后回主线程执行；窗口已销毁时静默跳过，避免 Tk 回调指向失效控件。"""
         def run():
+            if win is not None:
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
             try:
-                if win is not None and win.winfo_exists():
-                    fn()
+                fn()
             except Exception as e:
-                error_log.swallow("harness_gui._ui_after", e)
+                # 后台任务回主线程更新 UI 失败不能只进限流表，否则界面会“没反应”却无迹可查。
+                error_log.report_error("gui", "ui_after", e, level="error")
         try:
             self.root.after(0, run)
         except Exception as e:
@@ -962,8 +968,7 @@ class HarnessGUI:
             self._show_welcome_home()
         else:
             self._reload_chat()
-        self._render_audit()
-        self._refresh_skills()
+        # 日志/技能页的内容改为首次切换过去时再加载，避免启动时做完整链校验和磁盘扫描。
         self._load_settings()
         self._update_model_status()
         self._update_ctx_status()
@@ -1520,6 +1525,13 @@ class HarnessGUI:
             self._refresh_skills()
         if key == "tasks" and hasattr(self, "_refresh_tasks"):
             self._refresh_tasks()
+        # 日志页首次打开或再次进入时刷新事件，并把完整链校验放到后台线程
+        if key == "audit":
+            self._render_audit_async()
+        if key == "settings":
+            fn = getattr(self, "_tts_sync_fn", None)
+            if callable(fn):
+                self.root.after_idle(fn)
 
     # ---------------- 对话 ----------------
     # ---------------- 任务 tab（后台子任务） ----------------
@@ -3397,6 +3409,10 @@ class HarnessGUI:
                     self._refresh_combo_async("MEDIA_MODEL")
                 except Exception as e:
                     error_log.swallow("harness_gui.show_sub.media", e)
+            elif key == "tts":
+                fn = getattr(self, "_tts_sync_fn", None)
+                if callable(fn):
+                    self.root.after_idle(fn)
         for i, (key, label) in enumerate((("model", t("settings.sub.model")),
                                           ("context", t("settings.sub.context")),
                                           ("media", t("settings.sub.media")),
@@ -3933,6 +3949,13 @@ class HarnessGUI:
                       "espeak": espeak_frame}.get(str(tts_engine.get() or "off"))
             if chosen is not None:
                 chosen.pack(fill="x")
+            self._tts_active_frame = chosen
+            # 只有真正显示设置 → 语音子页时才做探测与重排；启动时隐藏页里的
+            # update_idletasks 会触发全界面布局，白耗 1 秒以上。
+            if not (getattr(self, "current_tab", "") == "settings"
+                    and getattr(self, "_settings_sub", "") == "tts"):
+                return
+            if chosen is not None:
                 # 探测含网络/文件扫描：放后台线程，结果走主线程队列更新控件
                 self._refresh_tts_probe_async()
                 prov_holder.update_idletasks()
@@ -3946,7 +3969,7 @@ class HarnessGUI:
                 _tts_scroll_update()
             except Exception as e:
                 error_log.swallow("harness_gui.HarnessGUI._build_settings_tab._tts_sync", e)
-            self._tts_active_frame = chosen
+        self._tts_sync_fn = _tts_sync
 
         def _on_code(*_):
             raw = str(tts_engine.get())
@@ -5266,8 +5289,8 @@ class HarnessGUI:
         self.chain_accept_btn = self._btn(
             bar, t("chain.accept_btn"), self._confirm_accept_audit,
             parent_bg=CARD, radius=10, padx=12)
-        self._btn(bar, t("refresh"), self._render_audit, parent_bg=CARD,
-                  radius=10, padx=14).pack(side="right", padx=(4, 12), pady=8)
+        self._btn(bar, t("refresh"), lambda: self._render_audit_async(force=True),
+                  parent_bg=CARD, radius=10, padx=14).pack(side="right", padx=(4, 12), pady=8)
         self._btn(bar, t("export"), self._export_log, parent_bg=CARD,
                   radius=10, padx=14).pack(side="right", padx=4, pady=8)
 
@@ -5796,7 +5819,7 @@ class HarnessGUI:
         self._hook_view.bind("<KeyPress>", self._readonly_key, add="+")
         self._hook_view.bind("<Button-1>", self._no_focus, add="+")
         pane.bind("<Configure>", self._init_hooks_sash)
-        self._refresh_hooks_page()
+        # 列表与预览改由 show_sec_sub("hooks") 首次切入时刷新，启动时不在隐藏页重排。
 
     def _init_hooks_sash(self, event=None):
         """首次布局时把上方列表压到约 38%，保证下方详情预览可见。"""
@@ -9938,9 +9961,29 @@ class HarnessGUI:
         if render:
             self._render_audit()
 
-    def _render_audit(self):
-        events = self.agent.audit_events(300)
-        v = self.agent.verify_audit()
+    def _render_audit_events(self, events: list[dict]):
+        shown = [e for e in events
+                 if self.log_filter == "all" or _log_category(e) == self.log_filter]
+        self.audit_view.configure(state="normal")
+        self.audit_view.delete("1.0", "end")
+        for i, e in enumerate(shown):
+            cat = _log_category(e)
+            row_tag = "log_odd" if i % 2 else "log_even"
+            self.audit_view.insert("end", " ", row_tag)
+            self.audit_view.insert("end", f"{e.get('ts_local', '')}  ", "log_time")
+            badge = event_label(str(e.get("event", "")))
+            if not badge:
+                badge = log_category_name(cat)
+            self.audit_view.insert("end", f" {badge} ", f"badge_{cat}")
+            detail = _audit_parts(e) or t("no.detail")
+            self.audit_view.insert("end", "\n", row_tag)
+            self.audit_view.insert("end", detail + "\n", "log_detail")
+        if not shown:
+            self.audit_view.insert(
+                "end", t("no.events") + "\n", "log_time")
+        self.audit_view.see("end")
+
+    def _apply_audit_verify(self, v: dict):
         ok = v.get("ok")
         err = str(v.get("error") or "")
         lb = v.get("legacy_backfill_now") if isinstance(v.get("legacy_backfill_now"), dict) else {}
@@ -9983,21 +10026,21 @@ class HarnessGUI:
                         pv = self.agent.audit_accept_preview()
                         can_accept = bool(isinstance(pv, dict) and pv.get("ok"))
                     except Exception as e:
-                        error_log.swallow("harness_gui.HarnessGUI._render_audit.accept_preview", e)
+                        error_log.swallow("harness_gui.HarnessGUI._apply_audit_verify.accept_preview", e)
                 if can_accept:
                     if not btn.winfo_manager():
                         btn.pack(side="left", padx=(6, 0))
                 elif btn.winfo_manager():
                     btn.pack_forget()
         except Exception as e:
-            error_log.swallow("harness_gui.HarnessGUI._render_audit.accept_btn", e)
+            error_log.swallow("harness_gui.HarnessGUI._apply_audit_verify.accept_btn", e)
         if ok and backfilled_now and lb_count > 0 and not getattr(self, "_audit_backfill_notified", False):
             self._audit_backfill_notified = True
             try:
                 self._security_warning(t("chain.backfill_notice", m=lb_count,
                                          first=lb_first, last=lb_last))
             except Exception as e:
-                error_log.swallow("harness_gui.HarnessGUI._render_audit", e)
+                error_log.swallow("harness_gui.HarnessGUI._apply_audit_verify", e)
         if ok:
             self._audit_warn_sig = None
         elif getattr(self, "_audit_warn_sig", None) != err[:200]:
@@ -10005,27 +10048,94 @@ class HarnessGUI:
             try:
                 self._security_warning(t("chain.startup_fail", e=err[:200]))
             except Exception as e:
-                error_log.swallow("harness_gui.HarnessGUI._render_audit", e)
-        shown = [e for e in events
-                 if self.log_filter == "all" or _log_category(e) == self.log_filter]
-        self.audit_view.configure(state="normal")
-        self.audit_view.delete("1.0", "end")
-        for i, e in enumerate(shown):
-            cat = _log_category(e)
-            row_tag = "log_odd" if i % 2 else "log_even"
-            self.audit_view.insert("end", " ", row_tag)
-            self.audit_view.insert("end", f"{e.get('ts_local', '')}  ", "log_time")
-            badge = event_label(str(e.get("event", "")))
-            if not badge:
-                badge = log_category_name(cat)
-            self.audit_view.insert("end", f" {badge} ", f"badge_{cat}")
-            detail = _audit_parts(e) or t("no.detail")
-            self.audit_view.insert("end", "\n", row_tag)
-            self.audit_view.insert("end", detail + "\n", "log_detail")
-        if not shown:
-            self.audit_view.insert(
-                "end", t("no.events") + "\n", "log_time")
-        self.audit_view.see("end")
+                error_log.swallow("harness_gui.HarnessGUI._apply_audit_verify", e)
+
+    def _audit_verify_signature(self):
+        """审计校验结果的缓存键：只看校验依赖的文件状态与内存降级状态。"""
+        try:
+            import audit_integrity
+            import lh_db
+            dbfile = lh_db.db_path(self.ws)
+            paths = [self.ws / "audit" / "events.jsonl", dbfile,
+                     Path(str(dbfile) + "-wal"),
+                     audit_integrity.anchor_path(self.ws),
+                     audit_integrity.key_file_path(self.ws)]
+            parts = []
+            for p in paths:
+                try:
+                    st = Path(p).stat()
+                    parts.append((str(p), int(st.st_size), int(st.st_mtime_ns),
+                                  int(st.st_ino)))
+                except Exception:
+                    parts.append((str(p), None))
+            try:
+                st_obj = self.agent.audit.integrity_status() or {}
+                status = (bool(st_obj.get("degraded")),
+                          str(st_obj.get("reason") or ""),
+                          int(st_obj.get("hmac_backfilled", 0) or 0),
+                          json.dumps(st_obj.get("legacy_backfill") or {},
+                                     sort_keys=True))
+            except Exception:
+                status = None
+            return (tuple(parts), status)
+        except Exception:
+            return None
+
+    def _render_audit(self):
+        # 让仍在后台跑的异步校验结果失效，避免旧结果覆盖本次同步校验。
+        self._audit_verify_gen = getattr(self, "_audit_verify_gen", 0) + 1
+        self._audit_verify_cache = None
+        self._audit_verify_pending = None
+        self._render_audit_events(self.agent.audit_events(300))
+        self._apply_audit_verify(self.agent.verify_audit())
+
+    def _render_audit_async(self, force: bool = False):
+        """立即渲染最近日志；完整链校验在后台线程完成后经队列更新徽标。
+
+        force=True 供手动刷新使用，跳过文件状态缓存做一次完整校验。
+        """
+        try:
+            events = self.agent.audit_events(300)
+        except Exception as e:
+            error_log.swallow("harness_gui.HarnessGUI._render_audit_async.events", e)
+            events = []
+        self._render_audit_events(events)
+        sig = self._audit_verify_signature()
+        cache = getattr(self, "_audit_verify_cache", None)
+        if not force and sig is not None and isinstance(cache, tuple) and len(cache) == 2 \
+                and cache[0] == sig and isinstance(cache[1], dict):
+            # 文件与降级状态都没变：直接复用上次完整链校验结果，避免反复扫大日志。
+            self._apply_audit_verify(cache[1])
+            return
+        q = getattr(self, "q", None)
+        if q is None:
+            # 主窗口初始化尚未绑定队列：退回同步校验，保证链状态不长期空白。
+            try:
+                v = self.agent.verify_audit()
+                self._apply_audit_verify(v)
+                if sig is not None:
+                    self._audit_verify_cache = (sig, v if isinstance(v, dict) else {})
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_audit_async.sync", e)
+            return
+        gen = getattr(self, "_audit_verify_gen", 0) + 1
+        self._audit_verify_gen = gen
+        self._audit_verify_pending = (gen, sig)
+
+        def _bg():
+            try:
+                v = self.agent.verify_audit()
+                if not isinstance(v, dict):
+                    v = {}
+            except Exception as e:
+                v = {"ok": False,
+                     "error": f"{type(e).__name__}: {str(e)[:160]}"}
+            try:
+                q.put(("audit_verified", (gen, v)))
+            except Exception as e:
+                error_log.swallow("harness_gui.HarnessGUI._render_audit_async.q", e)
+
+        threading.Thread(target=_bg, daemon=True, name="lh-audit-verify").start()
 
     def _confirm_accept_audit(self):
         """日志页“标为正常”：只确认当前历史异常，不跳过后续新记录校验。"""
@@ -10424,7 +10534,9 @@ class HarnessGUI:
                 _cur = str(self.setting_vars["TTS_AUTO_PREFER"].get())
                 _i = _codes.index(_cur) if _cur in _codes else 0
                 _btn.set_text(_labels[_i] + "  ▾")
-                if hasattr(self, "_refresh_tts_probe"):
+                if hasattr(self, "_refresh_tts_probe") and \
+                        getattr(self, "current_tab", "") == "settings" and \
+                        getattr(self, "_settings_sub", "") == "tts":
                     self._refresh_tts_probe()
         except Exception as e:
             error_log.swallow("harness_gui._load_settings.tts_pref", e)
@@ -12171,6 +12283,18 @@ class HarnessGUI:
                         self._start_auto_turn(sid)
                     if sid == viewed_now:
                         self._update_turn_controls()
+                elif kind == "audit_verified":
+                    try:
+                        payload = payload if isinstance(payload, tuple) and len(payload) == 2 else (None, {})
+                        gen, v = payload
+                        if gen == getattr(self, "_audit_verify_gen", None):
+                            self._apply_audit_verify(v if isinstance(v, dict) else {})
+                            pending = getattr(self, "_audit_verify_pending", None)
+                            if pending and pending[0] == gen and pending[1] is not None:
+                                self._audit_verify_cache = (pending[1], v if isinstance(v, dict) else {})
+                                self._audit_verify_pending = None
+                    except Exception as e:
+                        error_log.swallow("harness_gui._poll.audit_verified", e)
                 elif kind == "ctx_detected":
                     try:
                         self._apply_ctx_detection(payload or {})

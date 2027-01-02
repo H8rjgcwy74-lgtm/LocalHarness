@@ -586,7 +586,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `harness.db` | SQLite 主库：消息主存储（WAL）；审计事件查询镜像 | 保护，不可读 |
 | `audit/` | `events.jsonl`（审计主记录）、`warnings.log`、`session_trash/`、`memory_trash/` | 保护，不可读 |
 | `sessions/` | 会话元数据 `index.json` + `<sid>.jsonl`（导出/兼容快照） | 保护，不可读 |
-| `logs/` | `errors.jsonl`（带 traceback）、`swallowed.jsonl`（限流聚合、轮转）、`harness.log` | 保护，不可读 |
+| `logs/` | `errors.jsonl`（带 traceback、轮转）、`swallowed.jsonl`（限流聚合、轮转）、`harness.log` | 保护，不可读 |
 | `memory/` | `main.md` / `project-*.md` / `topic-*.md` / `_pending.md` | 只读；唯一写入口是记忆工具与面板 |
 | `hooks.json` | 提醒钩子配置（0600） | 保护；只能经 `manage_hooks` 审批或 GUI 修改 |
 | `task_runs/` | 后台任务与闹钟记录 | 内部，不可见 |
@@ -595,7 +595,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `.env` / `mcp.json` / `plugins.json`（与 `.env` 同级） | 配置与密钥（0600） | agent 不可读写 |
 | `mcp_logs/` / `plugin_logs/` | 扩展进程日志 | 对 agent 不可读 |
 
-`harness.db` 是消息主存储，`sessions/*.jsonl` 保留为导出/兼容快照。**审计事件以 `audit/events.jsonl` 为主记录**（追加 + fsync + HMAC），SQLite `audit_events` 在启动时按 JSONL 补齐缺失行。普通运行错误写 `logs/errors.jsonl`，预期降级写 `logs/harness.log`；被 `except` 吞掉的异常统一记到 `logs/swallowed.jsonl`（同一位置每分钟最多原样 3 条、其余聚合计数）；安全/权限事件只进审计链。
+`harness.db` 是消息主存储，`sessions/*.jsonl` 保留为导出/兼容快照。**审计事件以 `audit/events.jsonl` 为主记录**（追加 + fsync + HMAC），SQLite `audit_events` 在启动时按 JSONL 补齐缺失行。普通错误（error/critical/用户可见）写 `logs/errors.jsonl` 并自动带 traceback，预期降级/警告只写 `logs/harness.log`；被 `except` 吞掉的异常统一记到 `logs/swallowed.jsonl`（同一位置每分钟最多原样 3 条、其余聚合计数）；安全/权限事件只进审计链。
 
 **审计事件类型**：`session.create/switch/delete/clear/rename`、`message.user/assistant`、`tool.call/result/error`、`exec.bash/cmd/python`、`keyword.blocked`、`source.blocked`、`skill.create/import/trust/delete/reinstall_seed`、`web.fetch/blocked`、`file.upload/save_as/compare_url`、`cloud.*`、`config.local_update/cloud_update`、`log.export`、`warning`、`chat.error`、`context.memory_write`、`history.search/read/blocked`、`memory.*`、`task.start/finish/fail/cancel/decision/delivered`、`alarm.set/fire/cancel`、`mcp.*`、`dsh_*`、`hook.*`、`poison.*`、`media.generate`、`approval.auto`、`audit.hmac_backfill`、`audit.accept_issue` 等。敏感正文（`query` / `content` / `spec` / `answer` / API key）只记 `len` + SHA256；完整对话只在本地 `sessions/*.jsonl`。
 
