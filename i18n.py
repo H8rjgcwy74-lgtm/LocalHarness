@@ -798,6 +798,9 @@ TEXT: dict[str, dict[str, str]] = {
                                     "en": "This process was started outside the app and has no stop command"},
     "backend.err.no_start_command": {"zh": "没有可用的启动命令",
                                      "en": "No start command available"},
+    "backend.err.no_unload_command": {
+        "zh": "没有可用的卸载命令（当前引擎不支持，或未配置 BACKEND_LLM_UNLOAD_CMD）",
+        "en": "No unload command available (unsupported engine, or BACKEND_LLM_UNLOAD_CMD not set)"},
     "backend.err.start_timeout": {"zh": "启动超时", "en": "Start timed out"},
     "backend.err.stop_timeout": {"zh": "停止超时", "en": "Stop timed out"},
     "backend.err.pid_identity_unknown": {
@@ -1078,6 +1081,8 @@ TEXT: dict[str, dict[str, str]] = {
                         "en": "Queued as background task {id} (cancel in Tasks)"},
     "media.sleep_skipped": {"zh": "有进行中的对话或后台任务，本次未休眠本地模型",
                             "en": "A chat turn or background task is active; the local model was not suspended this time"},
+    "media.sleep_failed": {"zh": "本地模型未能卸载（{e}），媒体任务将与本地模型共享内存",
+                           "en": "Could not unload the local model ({e}); the media task will share memory with it"},
     "media.done_other": {"zh": "媒体任务完成（结果已写入原会话）",
                          "en": "Media task finished (result written to its session)"},
     "media.prefix": {"zh": "[直接生成媒体] ", "en": "[direct media] "},

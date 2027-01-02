@@ -277,7 +277,7 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；Linux 若缺 `
 
 **输入件**：类型（图片 / 图生图 / 视频 / 图生视频 / 音乐；图生图仅在模型名含 Chroma 时可选，其余情况在类型菜单里置灰并标注「需 Chroma 模型」；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
 
-**其它后端原生对接**：本地语言模型按端口/`BACKEND_LLM_PROVIDER` 识别 LM Studio、Ollama、llama.cpp、vLLM，并给出对应启动命令（Ollama `ollama serve`、llama.cpp `llama-server -m …`、vLLM `vllm serve …`）；模型列表/已加载模型/上下文探测优先走各自原生接口（LM Studio `/api/v0/models` 与 `lms`，Ollama `/api/tags` `/api/ps` `/api/show`，llama.cpp `/props`，vLLM/OpenAI `/v1/models` 的 `max_model_len`），任意 OpenAI 兼容端点仍原样走 `/v1`。LM Studio/Ollama 可在后端页「释放内存」（`lms unload` / Ollama `keep_alive=0`）。ACE-Step 支持 `/health`、`/v1/models` 探活与可选 `lyrics`/`guidance_scale`/`bpm`/`key_scale`/`vocal_language`/`thinking`/`task_type`/`shift`/`audio_format`；OpenAI 兼容媒体对 429 按 `Retry-After` 重试、视频轮询容错并支持取消（停止轮询）。TTS 新增 OpenAI `speed`/`instructions`、say/SAPI/espeak 语速设置。
+**其它后端原生对接**：本地语言模型优先按原生接口特征识别（`/api/tags` → Ollama、`/api/v0/models` → LM Studio、`/props` → llama.cpp、`/v1/models` 的 `max_model_len` → vLLM；端口表仅用于探测顺序与端口未开放时的默认推断，`BACKEND_LLM_PROVIDER` 可显式指定），并给出对应启动命令（Ollama `ollama serve`、llama.cpp `llama-server -m …`、vLLM `vllm serve …`）；模型列表/已加载模型/上下文探测优先走各自原生接口（LM Studio `/api/v0/models` 与 `lms`，Ollama `/api/tags` `/api/ps` `/api/show`，llama.cpp `/props`，vLLM/OpenAI `/v1/models` 的 `max_model_len`），任意 OpenAI 兼容端点仍原样走 `/v1`。LM Studio/Ollama 可在后端页「释放内存」（`lms unload` / Ollama `keep_alive=0`）。ACE-Step 支持 `/health`、`/v1/models` 探活与可选 `lyrics`/`guidance_scale`/`bpm`/`key_scale`/`vocal_language`/`thinking`/`task_type`/`shift`/`audio_format`；OpenAI 兼容媒体对 429 按 `Retry-After` 重试、视频轮询容错并支持取消（停止轮询）。TTS 新增 OpenAI `speed`/`instructions`、say/SAPI/espeak 语速设置。
 
 **ComfyUI API 集成**：运行中的 ComfyUI 支持进度与节点级报错（`/ws`，任务页显示步数/节点，失败定位到节点）；提交前用 `/object_info` 预检缺失节点或模型名，`/prompt` 的 `node_errors` 转成可读错误；取消只按 `prompt_id` 精确中断当前任务，不再打断你在 ComfyUI 网页里的其它任务；模型下拉候选合并 `/models/{folder}` 与本地扫描；ComfyUI 模型加载/采样/解码内存可用「释放内存」回收（`/free`）。
 
@@ -328,7 +328,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 - 默认自动探测 ComfyUI 目录 `~/ComfyUI`（可用 `BACKEND_COMFY_ROOT` 指定）；默认启动命令为该目录的 `venv/bin/python main.py --listen <host> --port <port>`。模型服务默认用 `lms server start/stop`；没装 LM Studio CLI 时只显示状态。
 - ACE-Step 1.5（音乐生成）也显示在后端页（音乐生成 · ACE-Step 1.5）；`BACKEND_ACESTEP_ROOT` 默认自动探测 `~/ACE-Step-1.5`（目录含 `pyproject.toml`/`uv.lock` 且找到 `uv` 时默认启动命令为 `uv run acestep-api`），外部启动的进程配 `BACKEND_ACESTEP_STOP` 才能停止。
 - 可覆盖命令（空格分隔 argv）：`BACKEND_COMFY_START/STOP`、`BACKEND_LLM_START/STOP/UNLOAD_CMD/WAKE_CMD`、`BACKEND_TTS_START/STOP`、`BACKEND_ACESTEP_START/STOP`。
-- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：仅在真正空闲（无进行中对话/汇总、无后台任务、收件箱无待汇总结果）时先 `lms unload --all`，否则跳过并提示；多个媒体任务只在全部结束后唤醒一次（先 `/free` 放掉 ComfyUI 模型）；休眠期间自动汇总延后，用户主动发消息立即结束休眠并提示（不打断正在生成的 ComfyUI）；唤醒失败保留休眠状态，服务恢复后补唤醒；重启时补唤醒。探测与模型扫描带短 TTL 缓存，停止前核对 PID 对应命令行避免误杀。
+- **媒体期间休眠模型**（`MEDIA_SLEEP_LLM=1`）：仅在真正空闲（无进行中对话/汇总、无后台任务、收件箱无待汇总结果）时先卸载本地模型（LM Studio `lms unload --all`、Ollama `keep_alive=0` 或自定义卸载命令），卸载失败会在界面提示「媒体任务将与本地模型共享内存」而不是静默继续，否则跳过并提示；多个媒体任务只在全部结束后唤醒一次（先 `/free` 放掉 ComfyUI 模型）；休眠期间自动汇总延后，用户主动发消息立即结束休眠并提示（不打断正在生成的 ComfyUI）；唤醒失败保留休眠状态，服务恢复后补唤醒；重启时补唤醒。探测与模型扫描带短 TTL 缓存，停止前核对 PID 对应命令行避免误杀。
 - **允许 agent 启停后端**（`HARNESS_ALLOW_BACKEND=1`）：注册 `backend_control`，每条需确认，agent 永远不能启停自己正在用的模型；`backend_status` 只读且常驻。
 
 ## 扩展能力：MCP、DSH 与提醒钩子
@@ -552,7 +552,7 @@ ComfyUI、LM Studio、Ollama、llama.cpp、vLLM、TTS 不在应用内运行；�
 | `MEDIA_AUDIO_BASE_URL` / `MEDIA_AUDIO_MODEL` / `MEDIA_AUDIO_DURATION` | `http://127.0.0.1:8001` / `acestep-v15-turbo` / 空（ACE-Step 1.5 音乐生成） |
 | `MEDIA_VIDEO_CLIP` / `MEDIA_VIDEO_VAE` | `umt5_xxl_fp8_e4m3fn_scaled.safetensors` / `wan_2.1_vae.safetensors` |
 | `MEDIA_OPENAI_EDIT_PATH` / `VIDEO_PATH` / `STATUS_PATH` | `/images/edits` / `/videos/generations` / `/videos` |
-| `MEDIA_SLEEP_LLM` | `0`（媒体期间休眠本地模型，需 `lms` CLI） |
+| `MEDIA_SLEEP_LLM` | `0`（媒体期间休眠本地模型；LM Studio 需 `lms` CLI 或自定义卸载命令，Ollama 走 `keep_alive=0`） |
 | `BACKEND_COMFY_ROOT` / `START` / `STOP` | 空（自动探测 `~/ComfyUI` / 默认启动命令 / 外部进程需配置停止命令） |
 | `BACKEND_ACESTEP_ROOT` / `START` / `STOP` | 空（自动探测 `~/ACE-Step-1.5` / 默认 `uv run acestep-api` 或自定义 / 自定义停止） |
 | `BACKEND_LLM_START` / `STOP` / `UNLOAD_CMD` / `WAKE_CMD` | 空（默认 `lms server start/stop`、`lms unload --all`） |

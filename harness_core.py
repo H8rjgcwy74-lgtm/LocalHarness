@@ -7066,7 +7066,10 @@ class Agent:
                 try:
                     self.audit.log("backend.sleep", actor="agent",
                                    data={"reason": "media", "ok": slept,
-                                         "skipped": False, "cmd": res.get("cmd") or []})
+                                         "skipped": False, "cmd": res.get("cmd") or [],
+                                         **({} if slept else
+                                            {"error": str(res.get("error") or
+                                                          "unload_failed")})})
                 except Exception as e:
                     error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
             if self._on_log_fn:
@@ -7076,6 +7079,16 @@ class Agent:
                 except Exception as e:
                     error_log.swallow("harness_core.Agent._maybe_sleep_for_agent_media", e)
             if not slept:
+                # 休眠失败不能只在日志里：让界面提示模型未卸载、媒体任务将共享内存
+                cb = self._backend_cb
+                if cb is not None:
+                    try:
+                        cb({"action": "sleep", "ok": False,
+                            "reason": "media",
+                            "error": str(res.get("error") or "unload_failed")})
+                    except Exception as e:
+                        error_log.swallow(
+                            "harness_core.Agent._maybe_sleep_for_agent_media", e)
                 with self._sleep_lock:
                     _release_unloading_locked()
                 return False
@@ -7241,6 +7254,7 @@ class Agent:
                        if sleep is None else bool(sleep)))
         slept = False
         sleep_skipped = ""
+        sleep_failed = ""
         did_unload = False
         reserved_token = ""
         if want_sleep:
@@ -7319,7 +7333,9 @@ class Agent:
                                         "backend.sleep", actor="user",
                                         data={"reason": "media", "ok": unloaded,
                                               "skipped": False,
-                                              "cmd": res.get("cmd") or []})
+                                              "cmd": res.get("cmd") or [],
+                                              **({} if unloaded else
+                                                 {"error": str(res.get("error") or "")})})
                                 except Exception as e:
                                     error_log.swallow(
                                         "harness_core.Agent.submit_media", e)
@@ -7378,6 +7394,7 @@ class Agent:
                                     did_unload = False
                                     slept = True
                             else:
+                                sleep_failed = str(res.get("error") or "unload_failed")
                                 with self._sleep_lock:
                                     _release_unloading_locked()
                         except BaseException:
@@ -7466,6 +7483,7 @@ class Agent:
         out = dict(rec)
         out["slept"] = bool(slept)
         out["sleep_skipped"] = sleep_skipped
+        out["sleep_failed"] = sleep_failed
         return out
 
     def _submit_agent_media(self, prompt: str, *, kind: str = "image",

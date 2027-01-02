@@ -3781,38 +3781,42 @@ class BackendTests(Base):
 
     def test_llm_provider_detection_build_and_context_probes(self):
         import backends as bk
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:1235/v1"}), "lmstudio")
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"}), "ollama")
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1"}), "vllm")
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1"}), "llamacpp")
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "https://api.example.com/v1"}), "openai")
-        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"}), "openai")
-        self.assertEqual(bk._llm_provider({"BACKEND_LLM_PROVIDER": "ollama"}), "ollama")
+        bk.clear_cache()
+        # 端口未开放时按端口表推断启动命令（这里固定为未开放，避免本机真实服务干扰）
+        with mock.patch.object(bk, "_port_open", return_value=False):
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:1235/v1"}), "lmstudio")
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"}), "ollama")
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1"}), "vllm")
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1"}), "llamacpp")
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "https://api.example.com/v1"}), "openai")
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"}), "openai")
+            self.assertEqual(bk._llm_provider({"BACKEND_LLM_PROVIDER": "ollama"}), "ollama")
 
-        with mock.patch.object(bk, "_ollama_bin", return_value="/usr/local/bin/ollama"):
-            llm = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"})
-        self.assertEqual(llm.provider, "ollama")
-        self.assertEqual(llm.start, ["/usr/local/bin/ollama", "serve"])
-        self.assertEqual(llm.stop, [])
-        # 通用 OpenAI 兼容端点不强行套本地 CLI 启停
-        llm2 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"})
-        self.assertEqual(llm2.provider, "openai")
-        self.assertEqual(llm2.start, [])
-        self.assertEqual(llm2.stop, [])
+            with mock.patch.object(bk, "_ollama_bin", return_value="/usr/local/bin/ollama"):
+                llm = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"})
+            self.assertEqual(llm.provider, "ollama")
+            self.assertEqual(llm.start, ["/usr/local/bin/ollama", "serve"])
+            self.assertEqual(llm.stop, [])
+            # 通用 OpenAI 兼容端点不强行套本地 CLI 启停
+            llm2 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"})
+            self.assertEqual(llm2.provider, "openai")
+            self.assertEqual(llm2.start, [])
+            self.assertEqual(llm2.stop, [])
 
-        model_path = self.ws / "m.gguf"
-        model_path.write_bytes(b"x")
-        with mock.patch.object(bk, "_llama_server_bin", return_value="/usr/bin/llama-server"):
-            llm3 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1",
-                                  "LOCAL_MODEL": str(model_path)})
-        self.assertEqual(llm3.provider, "llamacpp")
-        self.assertIn("-m", llm3.start)
-        self.assertIn(str(model_path), llm3.start)
-        with mock.patch.object(bk, "_vllm_bin", return_value="/usr/bin/vllm"):
-            llm4 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1",
-                                  "LOCAL_MODEL": "org/model"})
-        self.assertEqual(llm4.provider, "vllm")
-        self.assertEqual(llm4.start[:3], ["/usr/bin/vllm", "serve", "org/model"])
+            model_path = self.ws / "m.gguf"
+            model_path.write_bytes(b"x")
+            with mock.patch.object(bk, "_llama_server_bin", return_value="/usr/bin/llama-server"):
+                llm3 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1",
+                                      "LOCAL_MODEL": str(model_path)})
+            self.assertEqual(llm3.provider, "llamacpp")
+            self.assertIn("-m", llm3.start)
+            self.assertIn(str(model_path), llm3.start)
+            with mock.patch.object(bk, "_vllm_bin", return_value="/usr/bin/vllm"):
+                llm4 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1",
+                                      "LOCAL_MODEL": "org/model"})
+            self.assertEqual(llm4.provider, "vllm")
+            self.assertEqual(llm4.start[:3], ["/usr/bin/vllm", "serve", "org/model"])
+        bk.clear_cache()
 
         # Ollama context via /api/show
         def fake_probe(url, **kw):
@@ -3858,7 +3862,9 @@ class BackendTests(Base):
                 mock.patch.object(bk, "_port_open", return_value=True):
             self.assertEqual(bk.loaded_models({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"}), ["qwen3:8b"])
         freed = []
+        bk.clear_cache()
         with mock.patch.object(bk, "_ollama_loaded", return_value=["qwen3:8b"]), \
+                mock.patch.object(bk, "_port_open", return_value=False), \
                 mock.patch.object(bk, "_probe_json", side_effect=lambda url, **kw: (
                     freed.append((url, kw.get("payload"))) or (200, {}))):
             res = bk.free_llm({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"})
@@ -3867,12 +3873,15 @@ class BackendTests(Base):
         self.assertEqual(freed[0][1], {"model": "qwen3:8b", "keep_alive": 0})
         # LM Studio free uses lms unload command
         called = []
+        bk.clear_cache()
         with mock.patch.object(bk, "_unload_cmd", return_value=["fake-lms", "unload", "--all"]), \
+                mock.patch.object(bk, "_port_open", return_value=False), \
                 mock.patch.object(bk.subprocess, "run", side_effect=lambda cmd, **kw: (
                     called.append(cmd) or mock.Mock(returncode=0, stdout=b"", stderr=b""))):
             res2 = bk.free_backend({"LOCAL_BASE_URL": "http://127.0.0.1:1235/v1"}, "llm")
         self.assertTrue(res2["ok"])
         self.assertEqual(called[-1][0], "fake-lms")
+        bk.clear_cache()
 
     @staticmethod
     def _serve(body_fn):
@@ -4132,6 +4141,19 @@ class BackendTests(Base):
             self.assertEqual(backends._pid_identity(
                 123, ["/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
                       "/some/main.py"]), "match")
+        # macOS `python3 -m http.server`：无脚本路径，ps 首项仍为 .../Python，按解释器家族匹配
+        fwm = mock.Mock(
+            returncode=0,
+            stdout=b"/Library/Frameworks/Python.framework/Versions/3.13/Resources/"
+                   b"Python.app/Contents/MacOS/Python -m http.server 8080\n",
+            stderr=b"")
+        with mock.patch.object(backends, "_is_windows", return_value=False), \
+                mock.patch.object(backends.subprocess, "run", return_value=fwm):
+            self.assertEqual(backends._pid_identity(
+                123, ["/usr/local/bin/python3", "-m", "http.server", "8080"]),
+                "match")
+            self.assertEqual(backends._pid_identity(
+                123, ["/usr/bin/node", "-m", "http.server", "8080"]), "mismatch")
 
     def test_pid_identity_win_tasklist_failure_is_unknown(self):
         import backends
@@ -9285,6 +9307,46 @@ class MediaSleepTests(Base):
         gate_for("p1").set()
         ag.runner.shutdown_now(0.5)
 
+    def test_sleep_failure_is_reported_in_result(self):
+        import backends
+        ag, calls, events = self._agent_with_fakes()
+        orig_sleep = backends.sleep_llm
+        backends.sleep_llm = lambda ws, vals, reason="media", run_id="": {
+            "ok": False, "error": "no_unload_command"}
+        self.addCleanup(lambda: setattr(backends, "sleep_llm", orig_sleep))
+        gate_for = self._blocking_media(ag)
+        rec = ag.submit_media("fail", sleep=True)
+        self.assertFalse(rec["slept"])
+        self.assertEqual(rec["sleep_skipped"], "")
+        self.assertEqual(rec["sleep_failed"], "no_unload_command")
+        self.assertFalse(ag.is_llm_sleeping())
+        gate_for("fail").set()
+        ag.runner.shutdown_now(1.0)
+
+    def test_agent_media_sleep_failure_notifies_backend_callback(self):
+        import backends
+        ag, calls, events = self._agent_with_fakes()
+        orig_sleep = backends.sleep_llm
+        backends.sleep_llm = lambda ws, vals, reason="media", run_id="": {
+            "ok": False, "error": "free_not_supported"}
+        self.addCleanup(lambda: setattr(backends, "sleep_llm", orig_sleep))
+        seen = []
+        ag.set_backend_callback(seen.append)
+        ag._turn_active = 1
+        vals = {"MEDIA_SLEEP_LLM": "1", "MEDIA_MODEL": "model",
+                "MEDIA_BASE_URL": "http://127.0.0.1:1/v1"}
+        gate_for = self._blocking_media(ag)
+        with mock.patch.object(hc.config_store, "read_values", return_value=dict(vals)):
+            ag._submit_agent_media("m", kind="image")
+            sid = ag._current_session_id()
+            self.assertFalse(ag._maybe_sleep_for_agent_media(sid))
+        self.assertTrue(any(
+            e.get("action") == "sleep" and e.get("ok") is False
+            and e.get("error") == "free_not_supported" for e in seen), seen)
+        self.assertFalse(ag.is_llm_sleeping())
+        gate_for("m").set()
+        ag.runner.shutdown_now(1.0)
+
     def test_sleep_skipped_with_background_tasks_and_pending_results(self):
         ag, calls, _ = self._agent_with_fakes()
         gate_for = self._blocking_media(ag)
@@ -13998,6 +14060,135 @@ class MediaVoiceSmartTests(Base):
                 b'{"data":[{"id":"tts-1"}]}')):
             r = bk.probe_openai("http://127.0.0.1:8880/v1", "", need_models=False)
         self.assertEqual(r["models"], ["tts-1"])
+
+    def test_probe_openai_rejects_200_non_model_payload(self):
+        import backends as bk
+
+        class _Resp:
+            status = 200
+            def __init__(self, body=b""):
+                self._b = body
+            def read(self, n=-1):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        for body in (b"<html><title>ComfyUI</title></html>",
+                     b'{"status":"ok"}', b"{}"):
+            with mock.patch.object(bk._PROBE_OPENER, "open",
+                                   return_value=_Resp(body)):
+                for need in (True, False):
+                    r = bk.probe_openai("http://127.0.0.1:18888/v1", "",
+                                        need_models=need)
+                    self.assertFalse(r["ok"], (body, need, r))
+                    self.assertEqual(r["detail"], "not a model endpoint")
+                    self.assertEqual(r["models"], [])
+        # 真正的模型列表（data 数组或 Ollama 风格的 models 数组）仍判定可用
+        for body, want in ((b'{"data":[]}', []),
+                           (b'{"models":[{"name":"gemma3:4b"}]}', ["gemma3:4b"])):
+            with mock.patch.object(bk._PROBE_OPENER, "open",
+                                   return_value=_Resp(body)):
+                r = bk.probe_openai("http://127.0.0.1:18888/v1", "",
+                                    need_models=True)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["models"], want)
+
+    def test_llm_provider_detects_by_interface_not_port(self):
+        import backends as bk
+        origin = "http://127.0.0.1:11435"
+
+        def ollama_probe(url, **kw):
+            if url == origin + "/api/tags":
+                return 200, {"models": [{"name": "gemma3:4b"}]}
+            if url == origin + "/api/ps":
+                return 200, {"models": [{"name": "gemma3:4b"}]}
+            if url == origin + "/api/generate":
+                return 200, {}
+            return 404, None
+
+        bk.clear_cache()
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(bk, "_probe_json", side_effect=ollama_probe):
+            self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": origin + "/v1"}),
+                             "ollama")
+            self.assertEqual(bk.loaded_models({"LOCAL_BASE_URL": origin + "/v1"}),
+                             ["gemma3:4b"])
+            bk.clear_cache()
+            res = bk.free_llm({"LOCAL_BASE_URL": origin + "/v1"})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res.get("released"), ["gemma3:4b"])
+
+        # 8080 上的普通 HTTP 服务不再被误标为 llama.cpp
+        bk.clear_cache()
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(bk, "_probe_json", return_value=(404, None)):
+            self.assertEqual(
+                bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1"}),
+                "openai")
+
+        # 接口特征：/props → llama.cpp；/api/v0/models → LM Studio；max_model_len → vLLM
+        def sig_probe(url, **kw):
+            if url == "http://127.0.0.1:18111/props":
+                return 200, {"default_generation_settings": {"n_ctx": 8192}}
+            if url == "http://127.0.0.1:18112/api/v0/models":
+                return 200, {"data": [{"id": "m", "state": "loaded"}]}
+            if url == "http://127.0.0.1:18113/v1/models":
+                return 200, {"data": [{"id": "m", "max_model_len": 16384}]}
+            return 404, None
+
+        bk.clear_cache()
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(bk, "_probe_json", side_effect=sig_probe):
+            self.assertEqual(
+                bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:18111/v1"}),
+                "llamacpp")
+            self.assertEqual(
+                bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:18112/v1"}),
+                "lmstudio")
+            self.assertEqual(
+                bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:18113/v1"}),
+                "vllm")
+            # 普通 OpenAI 兼容 /v1/models（无 max_model_len）仍归为 openai
+            self.assertEqual(
+                bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:18114/v1"}),
+                "openai")
+        # 显式指定优先且不触发探测
+        with mock.patch.object(bk, "_port_open",
+                               side_effect=AssertionError("should not probe")):
+            self.assertEqual(bk._llm_provider({
+                "BACKEND_LLM_PROVIDER": "vllm",
+                "LOCAL_BASE_URL": "http://127.0.0.1:18114/v1"}), "vllm")
+        bk.clear_cache()
+
+    def test_sleep_llm_supports_ollama_without_lms(self):
+        import backends as bk
+        origin = "http://127.0.0.1:11435"
+        calls = []
+
+        def probe(url, **kw):
+            if url == origin + "/api/tags":
+                return 200, {"models": [{"name": "gemma3:4b"}]}
+            if url == origin + "/api/ps":
+                return 200, {"models": [{"name": "gemma3:4b"}]}
+            if url == origin + "/api/generate":
+                calls.append((url, kw.get("payload")))
+                return 200, {}
+            if url == origin + "/v1/models":
+                return 200, {"data": []}
+            return 404, None
+
+        bk.clear_cache()
+        vals = {"LOCAL_BASE_URL": origin + "/v1", "LOCAL_MODEL": "gemma3:4b"}
+        with mock.patch.object(bk, "_port_open", return_value=True), \
+                mock.patch.object(bk, "_probe_json", side_effect=probe):
+            res = bk.sleep_llm(self.ws, vals, reason="media", run_id="r-oll")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(calls, [(origin + "/api/generate",
+                                      {"model": "gemma3:4b", "keep_alive": 0})])
+            self.assertEqual(bk.read_state(self.ws).get("run_id"), "r-oll")
+        bk.clear_cache()
 
     def test_comfy_dir_names_for_clip_and_vae(self):
         import backends as bk

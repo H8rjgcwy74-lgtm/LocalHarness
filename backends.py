@@ -372,6 +372,14 @@ def _pid_identity(pid: int, start: list[str]) -> str:
     first = parts[0] if parts else ""
     if os.path.basename(first) == want:
         return "match"
+    # macOS framework Python 的 ps 首项会变成 .../Python（python3 启动器也显示为
+    # Python，例如 `python3 -m http.server`）：仅允许 Python 解释器家族按命令名匹配，
+    # 仍不对整条命令行做子串匹配。
+    got_l = os.path.basename(first).lower()
+    want_l = want.lower()
+    py_re = r"pythonw?(\d+(\.\d+)?)?(\.exe)?"
+    if got_l != want_l and re.fullmatch(py_re, got_l) and re.fullmatch(py_re, want_l):
+        return "match"
     # macOS framework Python 的 ps 首项会变成 Python.app/.../Python，此时用脚本路径核对
     for tok in eff[1:]:
         tok = str(tok or "")
@@ -410,12 +418,59 @@ def _is_local_host(host: str) -> bool:
     return h in ("127.0.0.1", "localhost", "::1")
 
 
+_LLM_PROVIDER_PORTS = {1234: "lmstudio", 1235: "lmstudio", 11434: "ollama",
+                       8000: "vllm", 8080: "llamacpp"}
+
+
+def _probe_llm_provider(origin: str, base: str, key: str = "", *,
+                        hint: str = "", timeout: float = 0.8) -> str:
+    """按原生接口特征识别本机模型服务；识别不出返回空串（交给通用 OpenAI）。"""
+    def _is_ollama() -> bool:
+        code, obj = _probe_json(origin + "/api/tags", key=key, timeout=timeout)
+        return (code == 200 and isinstance(obj, dict)
+                and isinstance(obj.get("models"), list))
+
+    def _is_lmstudio() -> bool:
+        code, obj = _probe_json(origin + "/api/v0/models", key=key, timeout=timeout)
+        return (code == 200 and isinstance(obj, dict)
+                and isinstance(obj.get("data"), list))
+
+    def _is_llamacpp() -> bool:
+        code, obj = _probe_json(origin + "/props", key=key, timeout=timeout)
+        return (code == 200 and isinstance(obj, dict) and any(
+            k in obj for k in ("default_generation_settings", "generation_settings",
+                               "model_path", "model_alias")))
+
+    def _is_vllm() -> bool:
+        code, obj = _probe_json(_norm_v1(base) + "/models", key=key, timeout=timeout)
+        if not (code == 200 and isinstance(obj, dict)
+                and isinstance(obj.get("data"), list)):
+            return False
+        return any(isinstance(m, dict) and m.get("max_model_len") is not None
+                   for m in obj["data"])
+
+    probes = {"ollama": _is_ollama, "lmstudio": _is_lmstudio,
+              "llamacpp": _is_llamacpp, "vllm": _is_vllm}
+    order = [hint] if hint in probes else []
+    order += [p for p in ("ollama", "lmstudio", "llamacpp", "vllm") if p not in order]
+    for name in order:
+        try:
+            if probes[name]():
+                return name
+        except Exception as e:
+            error_log.swallow(f"backends._probe_llm_provider.{name}", e)
+    return ""
+
+
 def _llm_provider(vals: dict) -> str:
-    """推断本地模型服务类型；显式 BACKEND_LLM_PROVIDER 优先，默认按常见端口判断。"""
-    explicit = str((vals or {}).get("BACKEND_LLM_PROVIDER") or "auto").strip().lower()
+    """推断本地模型服务类型：显式 BACKEND_LLM_PROVIDER 优先；否则本机端口开放时
+    按原生接口特征（/api/tags、/api/v0/models、/props、/v1/models 的 max_model_len）
+    识别，端口表只用于探测顺序以及端口未开放时推断启动命令。"""
+    vals = vals or {}
+    explicit = str(vals.get("BACKEND_LLM_PROVIDER") or "auto").strip().lower()
     if explicit in ("lmstudio", "ollama", "llamacpp", "vllm", "openai"):
         return explicit
-    base = str((vals or {}).get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1")
+    base = str(vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1")
     try:
         u = urllib.parse.urlsplit(base)
         host = u.hostname or "127.0.0.1"
@@ -424,8 +479,18 @@ def _llm_provider(vals: dict) -> str:
         return "openai"
     if not _is_local_host(host):
         return "openai"
-    return {1234: "lmstudio", 1235: "lmstudio", 11434: "ollama",
-            8000: "vllm", 8080: "llamacpp"}.get(port, "openai")
+    port_guess = _LLM_PROVIDER_PORTS.get(port, "")
+    key = str(vals.get("LOCAL_API_KEY") or "").strip()
+
+    def _detect() -> str:
+        if not _port_open(host, port, timeout=0.3):
+            return port_guess or "openai"
+        scheme = u.scheme if u.scheme in ("http", "https") else "http"
+        h = f"[{host}]" if ":" in host else host
+        origin = f"{scheme}://{h}:{port}"
+        return _probe_llm_provider(origin, base, key, hint=port_guess) or "openai"
+
+    return _cached(f"llm_provider|{base}", _detect, ttl=4.0)
 
 
 def _which_cmd(names: tuple[str, ...], extra: tuple[str, ...] = ()) -> str:
@@ -1136,7 +1201,8 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
     """只读探测 OpenAI 兼容服务（GET {base}/v1/models；不走代理、不跟随重定向）。
 
     返回 {"ok": bool, "detail": str, "models": [id...]}。
-    - 200：ok；能解析出 data 列表时返回模型 id 列表。
+    - 200 且响应是模型列表（`data`/`models` 数组）：ok；返回模型 id 列表。
+    - 200 但不是模型列表（HTML 页面、其它 JSON 等）：ok=False，detail="not a model endpoint"。
     - 401/403：未带 key 视为可达（需要鉴权）；带了 key 仍被拒视为失败。
     - 其它 HTTP 错误：need_models=True 时算失败（地址可能不对），否则算服务在监听。
     - chat_only=True：剔除嵌入/重排/语音等非对话模型；本机 LM Studio 默认端口
@@ -1172,12 +1238,17 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
         return {"ok": False,
                 "detail": f"{type(e).__name__}: {str(e)[:120]}", "models": []}
     models: list[str] = []
+    valid_list = False
     try:
         obj = json.loads(body.decode("utf-8", "replace") or "{}")
-        if isinstance(obj, dict) and isinstance(obj.get("data"), list):
-            for m in obj["data"]:
+        rows = obj.get("data") if isinstance(obj, dict) else None
+        if not isinstance(rows, list) and isinstance(obj, dict):
+            rows = obj.get("models") if isinstance(obj.get("models"), list) else None
+        if isinstance(rows, list):
+            valid_list = True
+            for m in rows:
                 if isinstance(m, dict):
-                    mid = m.get("id") or m.get("name") or ""
+                    mid = m.get("id") or m.get("name") or m.get("model") or ""
                     if mid:
                         models.append(str(mid))
     except Exception as e:
@@ -1186,9 +1257,15 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
         try:
             u2 = urllib.parse.urlsplit(b)
             if _is_local_host(u2.hostname or "") and (u2.port or 80) == 11434:
-                native = _ollama_models(f"{u2.scheme}://{u2.hostname}:{u2.port}")
-                if native:
-                    models = native
+                origin = f"{u2.scheme}://{u2.hostname}:{u2.port}"
+                st_code, tags = _probe_json(origin + "/api/tags", timeout=timeout)
+                if (st_code == 200 and isinstance(tags, dict)
+                        and isinstance(tags.get("models"), list)):
+                    valid_list = True
+                    native = [str(m.get("name") or m.get("model") or "")
+                              for m in tags.get("models") or []
+                              if isinstance(m, dict)]
+                    models = [x for x in native if x]
         except Exception as e:
             error_log.swallow("backends.probe_openai.ollama", e)
     if chat_only and 200 <= code < 300:
@@ -1208,6 +1285,8 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
             error_log.swallow("backends.probe_openai.chat_only", e)
             models = _filter_chat_models(models)
     if 200 <= code < 300:
+        if not valid_list:
+            return {"ok": False, "detail": "not a model endpoint", "models": []}
         return {"ok": True, "detail": ("models" if models else "http"),
                 "models": models}
     if code in (401, 403):
@@ -1732,10 +1811,29 @@ def _wake_cmd(vals: dict) -> list[str]:
 
 def sleep_llm(ws: Path, vals: dict, *, reason: str = "media",
               run_id: str = "") -> dict:
-    """卸载本地模型以腾内存；失败不阻塞调用方（返回 ok=False 供上层提示）。"""
-    cmd = _unload_cmd(vals)
+    """卸载本地模型以腾内存；失败不阻塞调用方（返回 ok=False 供上层提示）。
+
+    自定义 BACKEND_LLM_UNLOAD_CMD 优先；LM Studio 走 `lms unload --all`；
+    Ollama 走 keep_alive=0（与 free_llm 一致）；其它引擎无可用卸载方式时返回错误。
+    """
+    custom = _split((vals or {}).get("BACKEND_LLM_UNLOAD_CMD") or "")
+    provider = "" if custom else _llm_provider(vals)
+    cmd = custom or (_unload_cmd(vals) if provider == "lmstudio" else [])
     if not cmd:
-        return {"ok": False, "error": "no_unload_command"}
+        if provider != "ollama":
+            return {"ok": False, "error": "no_unload_command"}
+        res = free_llm(vals)
+        if not res.get("ok"):
+            return {"ok": False,
+                    "error": str(res.get("error") or "unload_failed")}
+        pcmd = ["ollama", "keep_alive=0"]
+        _write_state(ws, {"ts": round(time.time(), 3), "reason": reason,
+                          "run_id": run_id, "cmd": pcmd,
+                          "model": vals.get("LOCAL_MODEL") or ""})
+        clear_cache()
+        return {"ok": True, "cmd": pcmd, "output": "",
+                "released": list(res.get("released") or []),
+                "loaded": loaded_models(vals)}
     try:
         proc = subprocess.run(cmd, timeout=45, capture_output=True)
         out = decode_output(proc.stdout) + decode_output(proc.stderr)

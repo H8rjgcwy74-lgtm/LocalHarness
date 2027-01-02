@@ -11587,6 +11587,11 @@ class HarnessGUI:
         self._toast(note)
         if rec.get("sleep_skipped"):
             self._toast(t("media.sleep_skipped"))
+        elif rec.get("sleep_failed"):
+            _e = str(rec.get("sleep_failed") or "")
+            if _e == "no_unload_command":
+                _e = t("backend.err.no_unload_command")
+            self._toast(t("media.sleep_failed", e=_e[:160]), error=True, ms=9000)
         if getattr(self, "_current_tab_key", "") == "tasks":
             self._refresh_tasks()
 
@@ -12462,7 +12467,14 @@ class HarnessGUI:
                         self._refresh_backends(silent=True)
                 elif kind == "backend":
                     info = payload or {}
-                    if info.get("action") == "wake":
+                    if info.get("action") == "sleep":
+                        if not info.get("ok"):
+                            _e = str(info.get("error") or "")
+                            if _e == "no_unload_command":
+                                _e = t("backend.err.no_unload_command")
+                            self._toast(t("media.sleep_failed", e=_e[:160]),
+                                        error=True, ms=9000)
+                    elif info.get("action") == "wake":
                         early = bool(info.get("early"))
                         if early:
                             self._toast(t("backend.wake.early"))
