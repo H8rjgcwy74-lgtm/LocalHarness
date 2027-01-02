@@ -7698,7 +7698,7 @@ class DSHPluginCompatTests(Base):
         self.assertIn("Hello, Ada!", r["content"])
         self.assertIn("DSH_PLUGIN_RESULT_", r["content"])
         self.assertEqual(seen[0][0], "dsh_plugin")
-        blocked = get(name).invoke({"name": "sk-secret"})
+        blocked = get(name).invoke({"name": "sk-abcdef0123456789"})
         self.assertFalse(blocked["ok"])
         self.assertIn("keyword policy", blocked["error"])
         # 确认拒绝
