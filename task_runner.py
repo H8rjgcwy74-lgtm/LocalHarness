@@ -144,6 +144,8 @@ class TaskRunner:
     def _persist(self, run_id: str):
         """把单个 run 的元数据写盘 + 更新 index。调用方必须持 _lock。"""
         rec = dict(self._runs.get(run_id, {}))
+        # 实时进度只存在内存，不写入 run/index 文件
+        rec.pop("progress", None)
         try:
             self._atomic_write(
                 self._run_path(run_id),
@@ -504,6 +506,7 @@ class TaskRunner:
             rec["status"] = "cancelled" if cancelled else ("succeeded" if ok else "failed")
             rec["finished_at"] = _now()
             rec["updated_at"] = _now()
+            rec.pop("progress", None)
             rec["result_preview"] = text[:300]
             # 完整结果单独存文件，重启后可恢复投递
             try:
@@ -764,11 +767,33 @@ class TaskRunner:
                     error_log.swallow("task_runner.recover_undelivered", e)
         return out
 
+    def set_progress(self, run_id: str, text: str) -> None:
+        """运行中任务的可选进度文本（仅内存，供任务页实时显示；不额外写盘）。"""
+        msg = str(text or "").strip()[:240]
+        if not msg:
+            return
+        now = _now()
+        with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is None or rec.get("status") not in ("pending", "running"):
+                return
+            rec["progress"] = msg
+            rec["updated_at"] = now
+
     def list_runs(self, limit: int = 50) -> list[dict]:
         with self._lock:
             runs = sorted(self._index["runs"],
                           key=lambda r: r.get("created_at", ""), reverse=True)
-            return [dict(r) for r in runs[:limit]]
+            out = []
+            for r in runs[:limit]:
+                d = dict(r)
+                live = self._runs.get(d.get("id"))
+                if (live is not None
+                        and live.get("status") in ("pending", "running")
+                        and live.get("progress")):
+                    d["progress"] = live["progress"]
+                out.append(d)
+            return out
 
     def detail(self, run_id: str) -> dict | None:
         # 内存状态是权威：Windows 上磁盘 replace 可能被并发读短暂挡住，

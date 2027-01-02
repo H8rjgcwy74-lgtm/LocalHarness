@@ -122,6 +122,16 @@ DEFAULTS = {
     "MEDIA_AUDIO_BASE_URL": "http://127.0.0.1:8001",
     "MEDIA_AUDIO_MODEL": "acestep-v15-turbo",
     "MEDIA_AUDIO_DURATION": "",        # 可选，秒；留空由模型决定
+    "MEDIA_AUDIO_LYRICS": "",          # 可选：歌词（留空由模型按提示生成）
+    "MEDIA_AUDIO_GUIDANCE": "",        # 可选：guidance_scale（ACE-Step，默认由服务决定）
+    "MEDIA_AUDIO_BPM": "",             # 可选：BPM
+    "MEDIA_AUDIO_KEY_SCALE": "",       # 可选：调性（如 C major）
+    "MEDIA_AUDIO_TIME_SIGNATURE": "",  # 可选：拍号（如 4/4）
+    "MEDIA_AUDIO_LANGUAGE": "",        # 可选：vocal_language（如 zh / en）
+    "MEDIA_AUDIO_THINKING": "",        # 可选：1 = 让 5Hz LM 生成 audio codes
+    "MEDIA_AUDIO_TASK_TYPE": "",       # 可选：text2music | cover | repaint | ...
+    "MEDIA_AUDIO_SHIFT": "",           # 可选：base 模型的 timestep shift
+    "MEDIA_AUDIO_FORMAT": "wav",       # wav | mp3 | flac | opus | aac | wav32
     # 视频工作流（ComfyUI）：URL 留空表示沿用 MEDIA_BASE_URL，模型名都按 ComfyUI 里的文件名填
     "MEDIA_VIDEO_BASE_URL": "http://127.0.0.1:8188",
     "MEDIA_VIDEO_MODEL": "Wan2.1-T2V-1.3B",                 # 官方名；保存时映射到 ComfyUI 文件名
@@ -147,6 +157,7 @@ DEFAULTS = {
     "BACKEND_ACESTEP_ROOT": "",         # ACE-Step 1.5 目录；留空自动探测 ~/ACE-Step-1.5 等
     "BACKEND_ACESTEP_START": "",        # 可选：自定义启动命令（空格分隔，不经 shell）
     "BACKEND_ACESTEP_STOP": "",         # 可选：自定义停止命令
+    "BACKEND_LLM_PROVIDER": "auto",      # auto | lmstudio | ollama | llamacpp | vllm | openai
     "BACKEND_LLM_START": "",            # 可选：默认 lms server start
     "BACKEND_LLM_STOP": "",             # 可选：默认 lms server stop
     "BACKEND_LLM_UNLOAD_CMD": "",       # 可选：默认 lms unload --all
@@ -169,13 +180,18 @@ DEFAULTS = {
     "TTS_BASE_URL": "http://127.0.0.1:8880/v1",  # openai 引擎：OpenAI 兼容 TTS 地址
     "TTS_MODEL": "tts-1",               # openai 引擎：模型名
     "TTS_VOICE": "alloy",               # openai 引擎：声音
+    "TTS_SPEED": "",                    # openai 引擎：语速（0.25–4.0，留空默认）
+    "TTS_INSTRUCTIONS": "",             # openai 引擎：可选风格/语气说明
     "TTS_API_KEY": "local",             # openai 引擎：API key（本地服务可随便填）
     "TTS_PIPER_CLI": "",                # piper 引擎：CLI 命令或绝对路径（留空找 PATH）
     "TTS_PIPER_MODEL": "",              # piper 引擎：.onnx 模型路径（必填）
     "TTS_PIPER_ARGS": "",               # piper 引擎：额外参数（原样传给 piper）
     "TTS_SAY_VOICE": "Tingting",        # say 引擎：系统嗓音名
+    "TTS_SAY_RATE": "",                 # say 引擎：语速（词/分钟，留空默认）
     "TTS_SAPI_VOICE": "",               # Windows SAPI 引擎：嗓音名（留空=系统默认）
+    "TTS_SAPI_RATE": "",                # SAPI 语速（-10..10，留空默认）
     "TTS_ESPEAK_VOICE": "",             # espeak-ng 引擎：嗓音/语言（如 cmn / en-us，留空=默认）
+    "TTS_ESPEAK_SPEED": "",             # espeak 语速（词/分钟，留空默认）
     "TTS_AUTO_READ": "0",               # 1 = 自动朗读新回复
     "TTS_MAX_CHARS": "1500",            # 单次朗读的最大字符数
 }

@@ -3743,6 +3743,101 @@ class ErrorRouteTests(Base):
 class BackendTests(Base):
     """后端控制台：命令构造、探活、模型清单、休眠状态机（全部离线）。"""
 
+    def test_llm_provider_detection_build_and_context_probes(self):
+        import backends as bk
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:1235/v1"}), "lmstudio")
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"}), "ollama")
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1"}), "vllm")
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1"}), "llamacpp")
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "https://api.example.com/v1"}), "openai")
+        self.assertEqual(bk._llm_provider({"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"}), "openai")
+        self.assertEqual(bk._llm_provider({"BACKEND_LLM_PROVIDER": "ollama"}), "ollama")
+
+        with mock.patch.object(bk, "_ollama_bin", return_value="/usr/local/bin/ollama"):
+            llm = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"})
+        self.assertEqual(llm.provider, "ollama")
+        self.assertEqual(llm.start, ["/usr/local/bin/ollama", "serve"])
+        self.assertEqual(llm.stop, [])
+        # 通用 OpenAI 兼容端点不强行套本地 CLI 启停
+        llm2 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:9000/v1"})
+        self.assertEqual(llm2.provider, "openai")
+        self.assertEqual(llm2.start, [])
+        self.assertEqual(llm2.stop, [])
+
+        model_path = self.ws / "m.gguf"
+        model_path.write_bytes(b"x")
+        with mock.patch.object(bk, "_llama_server_bin", return_value="/usr/bin/llama-server"):
+            llm3 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8080/v1",
+                                  "LOCAL_MODEL": str(model_path)})
+        self.assertEqual(llm3.provider, "llamacpp")
+        self.assertIn("-m", llm3.start)
+        self.assertIn(str(model_path), llm3.start)
+        with mock.patch.object(bk, "_vllm_bin", return_value="/usr/bin/vllm"):
+            llm4 = bk.get("llm", {"LOCAL_BASE_URL": "http://127.0.0.1:8000/v1",
+                                  "LOCAL_MODEL": "org/model"})
+        self.assertEqual(llm4.provider, "vllm")
+        self.assertEqual(llm4.start[:3], ["/usr/bin/vllm", "serve", "org/model"])
+
+        # Ollama context via /api/show
+        def fake_probe(url, **kw):
+            if url.endswith("/api/tags"):
+                return 200, {"models": [{"name": "qwen3:8b"}]}
+            if url.endswith("/api/show"):
+                return 200, {"model_info": {"llama.context_length": 131072},
+                             "parameters": "num_ctx 65536"}
+            return 0, None
+        with mock.patch.object(bk, "_probe_json", side_effect=fake_probe):
+            r = bk.probe_local_context("http://127.0.0.1:11434/v1", "qwen3:8b")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["context"], 131072)
+        self.assertEqual(r["model"], "qwen3:8b")
+
+        # llama.cpp context via /props
+        def fake_llama(url, **kw):
+            if url.endswith("/api/v0/models"):
+                return 404, None
+            if url.endswith("/props"):
+                return 200, {"default_generation_settings": {"n_ctx": 32768},
+                             "model_path": "/models/x.gguf"}
+            return 404, None
+        with mock.patch.object(bk, "_probe_json", side_effect=fake_llama):
+            r2 = bk.probe_local_context("http://127.0.0.1:8080/v1", "x")
+        self.assertTrue(r2["ok"], r2)
+        self.assertEqual(r2["context"], 32768)
+
+        # vLLM / generic OpenAI max_model_len
+        def fake_vllm(url, **kw):
+            if url.endswith("/api/v0/models"):
+                return 404, None
+            if url.endswith("/v1/models"):
+                return 200, {"data": [{"id": "org/model", "max_model_len": 65536}]}
+            return 404, None
+        with mock.patch.object(bk, "_probe_json", side_effect=fake_vllm):
+            r3 = bk.probe_local_context("http://127.0.0.1:8000/v1", "org/model")
+        self.assertTrue(r3["ok"], r3)
+        self.assertEqual(r3["context"], 65536)
+
+        # loaded models / free: Ollama native
+        with mock.patch.object(bk, "_probe_json", return_value=(200, {"models": [{"name": "qwen3:8b"}]})), \
+                mock.patch.object(bk, "_port_open", return_value=True):
+            self.assertEqual(bk.loaded_models({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"}), ["qwen3:8b"])
+        freed = []
+        with mock.patch.object(bk, "_ollama_loaded", return_value=["qwen3:8b"]), \
+                mock.patch.object(bk, "_probe_json", side_effect=lambda url, **kw: (
+                    freed.append((url, kw.get("payload"))) or (200, {}))):
+            res = bk.free_llm({"LOCAL_BASE_URL": "http://127.0.0.1:11434/v1"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(freed[0][0], "http://127.0.0.1:11434/api/generate")
+        self.assertEqual(freed[0][1], {"model": "qwen3:8b", "keep_alive": 0})
+        # LM Studio free uses lms unload command
+        called = []
+        with mock.patch.object(bk, "_unload_cmd", return_value=["fake-lms", "unload", "--all"]), \
+                mock.patch.object(bk.subprocess, "run", side_effect=lambda cmd, **kw: (
+                    called.append(cmd) or mock.Mock(returncode=0, stdout=b"", stderr=b""))):
+            res2 = bk.free_backend({"LOCAL_BASE_URL": "http://127.0.0.1:1235/v1"}, "llm")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(called[-1][0], "fake-lms")
+
     @staticmethod
     def _serve(body_fn):
         import http.server
@@ -12952,6 +13047,61 @@ class BuiltInGuideSkillTests(unittest.TestCase):
         self.assertIn("local-harness-guide", hc.SYSTEM_PROMPT)
 
 
+class AceStepOptionsTests(Base):
+    @staticmethod
+    def _official_result(file_ref, status=1):
+        return json.dumps({
+            "data": [{"task_id": "t1", "status": status,
+                      "result": json.dumps([{"file": file_ref, "status": status}])}],
+            "code": 200, "error": None}).encode()
+
+    def test_acestep_audio_options_sent_and_health_probe(self):
+        import media_gen as mg
+        calls = []
+        def fake_req(url, payload=None, headers=None, raw=None, timeout=60):
+            calls.append((url, payload))
+            if url.endswith("/release_task"):
+                return json.dumps({"data": {"task_id": "t1"}}).encode()
+            if url.endswith("/query_result"):
+                return self._official_result("/v1/audio?path=%2Ftmp%2Fa.wav")
+            raise AssertionError(url)
+        with mock.patch.object(mg, "_req", side_effect=fake_req), \
+                mock.patch.object(mg, "_req_noredirect", return_value=b"x" * 2000), \
+                mock.patch.object(mg.time, "sleep", return_value=None):
+            p = mg.generate(
+                protocol="acestep", base="http://127.0.0.1:8001", api_key="",
+                model="", kind="audio", prompt="欢快", audio_duration=20,
+                steps=8, seed=3, out_dir=self.ws / "generated",
+                audio_options={"lyrics": "[verse]\n你好", "guidance_scale": 5.5,
+                               "bpm": 120, "key_scale": "C major",
+                               "vocal_language": "zh", "thinking": "1",
+                               "task_type": "text2music", "shift": 2.5,
+                               "audio_format": "flac"})
+        self.assertTrue(p.is_file())
+        payload = calls[0][1]
+        self.assertEqual(payload["lyrics"], "[verse]\n你好")
+        self.assertEqual(payload["guidance_scale"], 5.5)
+        self.assertEqual(payload["bpm"], 120)
+        self.assertEqual(payload["key_scale"], "C major")
+        self.assertEqual(payload["vocal_language"], "zh")
+        self.assertTrue(payload["thinking"])
+        self.assertEqual(payload["task_type"], "text2music")
+        self.assertEqual(payload["shift"], 2.5)
+        self.assertEqual(payload["audio_format"], "flac")
+
+        seen = []
+        def fake_probe(url, method="GET", payload=None, timeout=1.5):
+            seen.append(url)
+            if url.endswith("/health"):
+                return 200, b'{"code":200,"data":{"status":"ok"}}'
+            raise AssertionError("should stop after /health: " + url)
+        with mock.patch.object(mg, "_probe_http", side_effect=fake_probe):
+            r = mg.probe_acestep("http://127.0.0.1:8001")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["detail"], "acestep")
+        self.assertEqual(seen, ["http://127.0.0.1:8001/health"])
+
+
 class MediaVoiceSmartTests(Base):
     """媒体/语音「少麻烦用户」改造：探针、错误指路、后端引导、跨平台零依赖引擎、界面偏好。"""
 
@@ -13092,6 +13242,159 @@ class MediaVoiceSmartTests(Base):
         self.assertEqual((got[2]["width"], got[2]["height"], got[2]["video_duration"]),
                          (1024, 576, 3.0))
 
+    def test_comfy_api_prompt_errors_preflight_and_targeted_interrupt(self):
+        import media_gen as mg
+        resp = {
+            "error": {"type": "prompt_outputs_failed_validation",
+                      "message": "Prompt outputs failed validation"},
+            "node_errors": {"5": {"class_type": "KSampler", "errors": [
+                {"message": "Value not in list", "details": "sampler_name: x"}]}},
+        }
+        txt = mg._prompt_error_text(resp)
+        self.assertIn("Prompt outputs failed validation", txt)
+        self.assertIn("KSampler: Value not in list", txt)
+
+        info = {
+            "KSampler": {"input": {"required": {
+                "sampler_name": [["euler"], {}], "steps": ["INT", {}]}}},
+            "CheckpointLoaderSimple": {"input": {"required": {
+                "ckpt_name": [["a.safetensors"], {}]}}},
+        }
+        with mock.patch.object(mg, "_comfy_object_info", return_value=info):
+            mg._preflight_graph("http://127.0.0.1:8188", {
+                "1": {"class_type": "KSampler",
+                      "inputs": {"sampler_name": "euler", "steps": 4}}})
+            with self.assertRaises(mg.MediaError) as cm:
+                mg._preflight_graph("http://127.0.0.1:8188", {
+                    "1": {"class_type": "NoSuchNode", "inputs": {}}})
+            self.assertEqual(cm.exception.key, "media.err.node_missing")
+            with self.assertRaises(mg.MediaError) as cm2:
+                mg._preflight_graph("http://127.0.0.1:8188", {
+                    "1": {"class_type": "KSampler",
+                          "inputs": {"sampler_name": "bogus"}}})
+            self.assertEqual(cm2.exception.key, "media.err.model_invalid")
+
+        calls = []
+        with mock.patch.object(mg, "_req",
+                               side_effect=lambda url, payload=None, **k: (
+                                   calls.append((url, payload)) or b"{}")):
+            mg._cancel_comfy("http://127.0.0.1:8188", "pid-1")
+        self.assertEqual(calls[-1], ("http://127.0.0.1:8188/interrupt",
+                                     {"prompt_id": "pid-1"}))
+
+        w = mg._ComfyProgressWatcher("http://127.0.0.1:8188", "cid")
+        w._handle({"type": "execution_start", "data": {"prompt_id": "p1"}})
+        w._handle({"type": "progress",
+                   "data": {"prompt_id": "p1", "value": 3, "max": 12, "node": "5"}})
+        snap = w.snapshot()
+        self.assertEqual(snap["progress"], (3, 12))
+        self.assertEqual(snap["node"], "5")
+        w._handle({"type": "execution_error",
+                   "data": {"prompt_id": "p1", "node_type": "KSampler",
+                            "exception_message": "boom"}})
+        self.assertEqual(w.snapshot()["error"]["node"], "KSampler")
+        self.assertEqual(w.snapshot()["error"]["message"], "boom")
+
+    def test_comfy_dir_names_merges_api_models(self):
+        import backends
+        root = self.ws / "ComfyAPI"
+        (root / "venv" / "bin").mkdir(parents=True)
+        (root / "main.py").write_text("x", encoding="utf-8")
+        (root / "venv" / "bin" / "python").write_text("", encoding="utf-8")
+        (root / "models" / "checkpoints").mkdir(parents=True)
+        (root / "models" / "checkpoints" / "local.safetensors").write_text("x", encoding="utf-8")
+        vals = {"BACKEND_COMFY_ROOT": str(root),
+                "MEDIA_BASE_URL": "http://127.0.0.1:8188"}
+        with mock.patch.object(backends, "_http_json",
+                               return_value=["api.safetensors"]):
+            names = backends.comfy_dir_names(vals, ("checkpoints",))
+        self.assertIn("api.safetensors", names)
+        self.assertIn("local.safetensors", names)
+
+    def test_openai_media_retry_after_and_video_poll_cancel(self):
+        import io
+        import urllib.error
+        import media_gen as mg
+        err = urllib.error.HTTPError(
+            "http://x/images/generations", 429, "rate limited",
+            {"Retry-After": "1.5"}, io.BytesIO(b""))
+        sleeps = []
+        seq = [err, b'{"data":[{"b64_json":"aGVsbG8="}]}']
+        def fake_req(*a, **k):
+            item = seq.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        with mock.patch.object(mg, "_req", side_effect=fake_req), \
+                mock.patch.object(mg.time, "sleep", side_effect=sleeps.append):
+            out = mg._req_retry("http://x/images/generations", {"prompt": "p"})
+        self.assertIn(b"b64_json", out)
+        self.assertEqual(sleeps, [1.5])
+
+        ev = __import__("threading").Event()
+        ev.set()
+        with mock.patch.object(mg, "_req_retry",
+                               return_value=b'{"id":"job1"}'):
+            with self.assertRaises(mg.MediaError) as cm:
+                mg._openai_video("http://127.0.0.1:9/v1", "k", "m", "p",
+                                 image=None, width=64, height=64, length=33,
+                                 out_dir=self.ws / "generated", on_progress=None,
+                                 cancel=ev)
+        self.assertEqual(cm.exception.key, "media.err.cancelled")
+
+    def test_tts_openai_speed_and_instructions_payload(self):
+        import io
+        import tts as T
+        captured = {}
+        class _Resp:
+            headers = {"Content-Type": "audio/wav"}
+            def read(self, n=-1):
+                return b"RIFF" + b"0" * 2000
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+        def fake_urlopen(req, timeout=120):
+            captured["body"] = json.loads(req.data.decode())
+            return _Resp()
+        tmp = self.ws / "out.wav"
+        with mock.patch.object(T.urllib.request, "urlopen", side_effect=fake_urlopen):
+            T._synth_openai("你好", {"TTS_BASE_URL": "http://127.0.0.1:9/v1",
+                                     "TTS_MODEL": "tts-1", "TTS_VOICE": "alloy",
+                                     "TTS_SPEED": "1.5",
+                                     "TTS_INSTRUCTIONS": "cheerful"},
+                            self.ws, tmp)
+        self.assertEqual(captured["body"]["speed"], 1.5)
+        self.assertEqual(captured["body"]["instructions"], "cheerful")
+        self.assertEqual(captured["body"]["voice"], "alloy")
+        # 不同语速/说明产生不同缓存键
+        k1 = T._cache_key("你好", {"TTS_ENGINE": "openai", "TTS_SPEED": "1"})
+        k2 = T._cache_key("你好", {"TTS_ENGINE": "openai", "TTS_SPEED": "2"})
+        self.assertNotEqual(k1, k2)
+
+    def test_comfy_ws_ipv6_url_and_retry_cancel(self):
+        import io
+        import threading
+        import urllib.error
+        import media_gen as mg
+        w = mg._ComfyProgressWatcher("http://[::1]:8188", "cid")
+        self.assertEqual(w._ws_url(), "ws://[::1]:8188/ws?clientId=cid")
+        ev = threading.Event()
+        err = urllib.error.HTTPError(
+            "http://x/images/generations", 429, "rate limited",
+            {"Retry-After": "5"}, io.BytesIO(b""))
+        sleeps = []
+        def fake_req(*a, **k):
+            ev.set()
+            raise err
+        with mock.patch.object(mg, "_req", side_effect=fake_req), \
+                mock.patch.object(mg.time, "sleep", side_effect=sleeps.append):
+            with self.assertRaises(mg.MediaError) as cm:
+                mg._req_retry("http://x/images/generations", {"prompt": "p"},
+                              cancel=ev)
+        self.assertEqual(cm.exception.key, "media.err.cancelled")
+        self.assertEqual(sleeps, [])
+
     def test_media_error_messages_point_to_next_step(self):
         import i18n
         old = i18n.current()
@@ -13124,8 +13427,9 @@ class MediaVoiceSmartTests(Base):
             d.mkdir(parents=True, exist_ok=True)
             (d / name).write_bytes(b"x")
         bk.clear_cache()
-        names = bk.comfy_model_names({"BACKEND_COMFY_ROOT": str(root),
-                                      "MEDIA_BASE_URL": "http://127.0.0.1:8188"})
+        with mock.patch.object(bk, "_http_json", return_value=[]):
+            names = bk.comfy_model_names({"BACKEND_COMFY_ROOT": str(root),
+                                          "MEDIA_BASE_URL": "http://127.0.0.1:8188"})
         self.assertEqual(sorted(names), ["a.safetensors", "b.safetensors"])
 
     def test_acestep_backend_build_start_and_status(self):
@@ -13286,9 +13590,10 @@ class MediaVoiceSmartTests(Base):
             (d / name).write_bytes(b"x")
         bk.clear_cache()
         vals = {"BACKEND_COMFY_ROOT": str(root)}
-        self.assertEqual(bk.comfy_dir_names(vals, ("text_encoders",)), ["t5.safetensors"])
-        self.assertEqual(bk.comfy_dir_names(vals, ("vae",)), ["vae.safetensors"])
-        self.assertEqual(bk.comfy_dir_names(vals, ("loras",)), [])
+        with mock.patch.object(bk, "_http_json", return_value=[]):
+            self.assertEqual(bk.comfy_dir_names(vals, ("text_encoders",)), ["t5.safetensors"])
+            self.assertEqual(bk.comfy_dir_names(vals, ("vae",)), ["vae.safetensors"])
+            self.assertEqual(bk.comfy_dir_names(vals, ("loras",)), [])
 
     def test_acestep_installed_requires_runner_dir_not_weights_only(self):
         import backend_guide as bg

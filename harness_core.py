@@ -4286,7 +4286,10 @@ def build_tools(ws: Path, bridge: CloudBridge,
         def generate_media(kind: str = "image", prompt: str = "",
                            input_image: str = "", steps: int = 0,
                            seed: int = 0, width: int = 0, height: int = 0,
-                           duration: float = 0) -> dict:
+                           duration: float = 0, lyrics: str = "",
+                           guidance: float = 0, bpm: int = 0,
+                           key_scale: str = "", vocal_language: str = "",
+                           audio_format: str = "") -> dict:
             """Submit an IMAGE, VIDEO or MUSIC generation task in the BACKGROUND.
 
             kind: image (text-to-image), i2i (image-to-image), video (text-to-video),
@@ -4299,6 +4302,8 @@ def build_tools(ws: Path, bridge: CloudBridge,
             seconds for video/i2v (16fps; frames snap to 4n+1, default 2s=33 frames,
             5s=81 frames) or audio duration. Pass explicit width/height/duration to
             override per task (e.g. a 5-second video or a square image).
+            For kind=audio (ACE-Step 1.5), optional lyrics / guidance / bpm /
+            key_scale / vocal_language / audio_format override the configured defaults.
             Returns a run_id immediately; the result arrives in your inbox as a
             [MEDIA_RESULT_*] block. You may submit several tasks or refine the prompt
             and generate again after seeing a result. Every call needs GUI confirmation.
@@ -4346,6 +4351,19 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 return {"ok": False, "error": "duration must be a number"}
             if dur < 0:
                 return {"ok": False, "error": "duration must be >= 0"}
+            try:
+                gd = float(guidance or 0)
+                bpm_n = int(bpm or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "guidance/bpm must be numbers"}
+            if gd < 0 or bpm_n < 0:
+                return {"ok": False, "error": "guidance/bpm must be >= 0"}
+            lyrics_s = str(lyrics or "").strip()
+            key_s = str(key_scale or "").strip()
+            lang_s = str(vocal_language or "").strip()
+            fmt_s = str(audio_format or "").strip().lower()
+            if fmt_s and fmt_s not in ("wav", "wav32", "mp3", "flac", "opus", "aac"):
+                return {"ok": False, "error": "audio_format must be wav/mp3/flac/opus/aac"}
             img = str(input_image or "").strip()
             image_path = None
             if img:
@@ -4433,6 +4451,18 @@ def build_tools(ws: Path, bridge: CloudBridge,
                 d_eff = dur if dur > 0 else _cfg_num("MEDIA_AUDIO_DURATION", 0.0)
                 if d_eff > 0:
                     detail += f" | duration={d_eff:g}s"
+                if gd > 0:
+                    detail += f" | guidance={gd:g}"
+                if bpm_n > 0:
+                    detail += f" | bpm={bpm_n}"
+                if key_s:
+                    detail += f" | key={key_s}"
+                if lang_s:
+                    detail += f" | lang={lang_s}"
+                if fmt_s:
+                    detail += f" | format={fmt_s}"
+                if lyrics_s:
+                    detail += f" | lyrics={lyrics_s[:40]!r}"
             if image_path is not None:
                 try:
                     detail += f" | input={image_path.relative_to(ws)}"
@@ -4440,7 +4470,10 @@ def build_tools(ws: Path, bridge: CloudBridge,
                     detail += f" | input={image_path}"
             args_box = {"kind": k, "prompt": p_text, "input_image": img,
                         "steps": st, "seed": sd, "width": wi, "height": he,
-                        "duration": dur}
+                        "duration": dur, "lyrics": lyrics_s,
+                        "guidance": gd, "bpm": bpm_n,
+                        "key_scale": key_s, "vocal_language": lang_s,
+                        "audio_format": fmt_s}
             if confirm_fn is None or not _poison_confirm(
                     "media", detail, "generate_media", args_box):
                 return {"ok": False, "cancelled": True,
@@ -4448,7 +4481,10 @@ def build_tools(ws: Path, bridge: CloudBridge,
             try:
                 rec = media_fn(p_text, kind=k, steps=st, seed=sd,
                                image=str(image_path or ""), origin="agent",
-                               width=wi, height=he, duration=dur)
+                               width=wi, height=he, duration=dur,
+                               lyrics=lyrics_s, guidance=gd, bpm=bpm_n,
+                               key_scale=key_s, vocal_language=lang_s,
+                               audio_format=fmt_s)
             except Exception as e:
                 return {"ok": False,
                         "error": f"{type(e).__name__}: {str(e)[:200]}"}
@@ -7164,7 +7200,9 @@ class Agent:
                      seed: int | None = None, image: str = "",
                      timeout: int | None = None, sleep: bool | None = None,
                      origin: str = "user", width: int = 0, height: int = 0,
-                     duration: float = 0) -> dict:
+                     duration: float = 0, lyrics: str = "", guidance: float = 0,
+                     bpm: int = 0, key_scale: str = "",
+                     vocal_language: str = "", audio_format: str = "") -> dict:
         """提交一个 media 后台任务，立即返回（任务页可取消）。
 
         origin="user" 是 GUI「直接生成媒体」入口（完成直接上屏）；
@@ -7188,6 +7226,12 @@ class Agent:
                    "image": str(image or ""),
                    "width": int(width or 0), "height": int(height or 0),
                    "duration": float(duration or 0),
+                   "lyrics": str(lyrics or ""),
+                   "guidance": float(guidance or 0),
+                   "bpm": int(bpm or 0),
+                   "key_scale": str(key_scale or ""),
+                   "vocal_language": str(vocal_language or ""),
+                   "audio_format": str(audio_format or ""),
                    "timeout": int(timeout) if timeout else 0,
                    "origin": origin}
         # 用户媒体在提交前卸载；agent 媒体要等 ReAct 回合结束、真正开始等结果时
@@ -7428,7 +7472,10 @@ class Agent:
                             steps: int = 0, seed: int | None = None,
                             image: str = "", origin: str = "agent",
                             width: int = 0, height: int = 0,
-                            duration: float = 0) -> dict:
+                            duration: float = 0, lyrics: str = "",
+                            guidance: float = 0, bpm: int = 0,
+                            key_scale: str = "", vocal_language: str = "",
+                            audio_format: str = "") -> dict:
         """generate_media 工具入口：补全媒体超时/Chroma 步数后提交后台任务。"""
         try:
             vals = config_store.read_values()
@@ -7447,7 +7494,11 @@ class Agent:
             timeout = 0
         return self.submit_media(prompt, kind=k, steps=st, seed=seed, image=image,
                                  timeout=timeout, sleep=None, origin="agent",
-                                 width=width, height=height, duration=duration)
+                                 width=width, height=height, duration=duration,
+                                 lyrics=lyrics, guidance=guidance, bpm=bpm,
+                                 key_scale=key_scale,
+                                 vocal_language=vocal_language,
+                                 audio_format=audio_format)
 
     def _speak_agent(self, text: str, *, play: bool = False) -> dict:
         """speak_text 工具入口：按次合成音频并返回路径，可选播放；记审计。"""
@@ -7525,6 +7576,23 @@ class Agent:
             except Exception:
                 timeout = None
         image = Path(payload["image"]) if payload.get("image") else None
+
+        def _progress(msg: str) -> None:
+            txt = str(msg or "").strip()
+            if not txt:
+                return
+            runner = getattr(self, "runner", None)
+            if runner is not None and hasattr(runner, "set_progress"):
+                try:
+                    runner.set_progress(run_id, txt)
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._run_media.progress", e)
+            if emit:
+                try:
+                    emit(f"[media {run_id[:10]}] {txt}\n")
+                except Exception as e:
+                    error_log.swallow("harness_core.Agent._run_media.progress_emit", e)
+
         if emit:
             try:
                 emit(f"[media {run_id[:10]}] started ({kind})\n")
@@ -7567,6 +7635,28 @@ class Agent:
                 video_duration = 0.0
                 audio_duration = (req_dur if req_dur > 0
                                   else _cfg_num("MEDIA_AUDIO_DURATION", 0.0))
+            audio_options: dict = {}
+            if kind_l == "audio":
+                def _s(key: str) -> str:
+                    try:
+                        v = str(vals.get(key) or "").strip()
+                    except Exception:
+                        v = ""
+                    return v
+                audio_options = {
+                    "lyrics": str(payload.get("lyrics") or "").strip() or _s("MEDIA_AUDIO_LYRICS"),
+                    "guidance_scale": (payload.get("guidance")
+                                       or _s("MEDIA_AUDIO_GUIDANCE")),
+                    "bpm": payload.get("bpm") or _s("MEDIA_AUDIO_BPM"),
+                    "key_scale": str(payload.get("key_scale") or "").strip() or _s("MEDIA_AUDIO_KEY_SCALE"),
+                    "time_signature": _s("MEDIA_AUDIO_TIME_SIGNATURE"),
+                    "vocal_language": str(payload.get("vocal_language") or "").strip() or _s("MEDIA_AUDIO_LANGUAGE"),
+                    "thinking": _s("MEDIA_AUDIO_THINKING"),
+                    "task_type": _s("MEDIA_AUDIO_TASK_TYPE"),
+                    "shift": _s("MEDIA_AUDIO_SHIFT"),
+                    "audio_format": (str(payload.get("audio_format") or "").strip()
+                                     or _s("MEDIA_AUDIO_FORMAT") or "wav"),
+                }
             path = media_gen.generate(
                 protocol="acestep" if is_audio else (vals.get("MEDIA_PROTOCOL") or "comfyui"),
                 base=vals.get("MEDIA_BASE_URL") or "http://127.0.0.1:8188",
@@ -7584,12 +7674,14 @@ class Agent:
                            or media_gen.ACESTEP_DEFAULT_BASE,
                 audio_model=vals.get("MEDIA_AUDIO_MODEL") or "",
                 audio_duration=audio_duration,
+                audio_options=audio_options,
                 video_duration=video_duration,
                 kind=kind, prompt=prompt, image=image,
                 width=width, height=height,
                 steps=int(payload.get("steps") or 0),
                 seed=payload.get("seed"),
                 cancel=cancel_event, timeout=timeout,
+                on_progress=_progress,
                 out_dir=self.ws / "generated")
             try:
                 return str(path.relative_to(self.ws))

@@ -8,6 +8,7 @@ import error_log
 import base64
 import ipaddress
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,8 +63,12 @@ class MediaError(RuntimeError):
 
 
 def _cancel_comfy(base: str, pid: str) -> None:
-    """取消：先从队列删（还没轮到时），再打断当前执行（已经跑起来时）。"""
-    for path, payload in (("/queue", {"delete": [pid]}), ("/interrupt", {})):
+    """取消：先从队列删（还没轮到时），再按 prompt_id 精确打断当前执行。
+
+    只传 prompt_id，避免旧版全局 `/interrupt` 误伤用户在 ComfyUI 网页里同时跑的其它任务。
+    """
+    for path, payload in (("/queue", {"delete": [pid]}),
+                          ("/interrupt", {"prompt_id": pid})):
         try:
             _req(base.rstrip("/") + path, payload, timeout=10)
         except Exception as e:
@@ -88,6 +93,55 @@ def _req(url: str, payload: dict | None = None, headers: dict | None = None,
 def _get_json(url: str, key: str = "") -> dict:
     h = {"Authorization": f"Bearer {key}"} if key else None
     return json.loads(_req(url, headers=h).decode() or "{}")
+
+
+def _sleep_cancel(seconds: float, cancel=None) -> None:
+    """可取消等待：分片睡眠，取消事件置位立即抛 media.err.cancelled。"""
+    secs = max(0.0, float(seconds or 0))
+    if cancel is None:
+        time.sleep(secs)
+        return
+    end = time.monotonic() + secs
+    while True:
+        if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            raise MediaError("media.err.cancelled")
+        rem = end - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.1, rem))
+
+
+def _req_retry(url: str, payload: dict | None = None, headers: dict | None = None,
+               raw: bytes | None = None, timeout: float = 60,
+               retries: int = 2, retry_5xx: bool = True,
+               cancel=None) -> bytes:
+    """OpenAI 兼容媒体请求重试：429（及可选 5xx）按 Retry-After/指数退避。"""
+    statuses = {429, 502, 503, 504} if retry_5xx else {429}
+    last = None
+    for attempt in range(retries + 1):
+        if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            raise MediaError("media.err.cancelled")
+        try:
+            return _req(url, payload, headers=headers, raw=raw, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code not in statuses or attempt >= retries:
+                raise
+            wait = 0.0
+            try:
+                ra = (e.headers or {}).get("Retry-After") if e.headers else None
+                if ra is not None:
+                    wait = float(str(ra).strip())
+            except Exception:
+                wait = 0.0
+            if wait <= 0:
+                wait = min(8.0, 1.5 * (attempt + 1))
+            error_log.swallow("media_gen._req_retry", RuntimeError(
+                f"HTTP {e.code}; retry in {wait:.1f}s"))
+            _sleep_cancel(min(wait, 30.0), cancel)
+    if last is not None:
+        raise last
+    raise MediaError("media.err.no_data")
 
 
 def _upload_comfy(base: str, image: Path) -> str:
@@ -126,6 +180,201 @@ def _fetch_output(base: str, item: dict, out_dir: Path) -> Path:
     return dest
 
 
+def _prompt_error_text(resp: dict) -> str:
+    """把 ComfyUI /prompt 的 error + node_errors 压成人能看懂的文案。"""
+    if not isinstance(resp, dict):
+        return str(resp)[:400]
+    parts: list[str] = []
+    err = resp.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("type") or "").strip()
+        det = str(err.get("details") or "").strip()
+        if msg or det:
+            parts.append(f"{msg}: {det}" if msg and det else (msg or det))
+    elif err:
+        parts.append(str(err))
+    node_errors = resp.get("node_errors")
+    if isinstance(node_errors, dict):
+        for nid, ne in list(node_errors.items())[:8]:
+            if not isinstance(ne, dict):
+                continue
+            cls = str(ne.get("class_type") or nid)
+            for e in (ne.get("errors") or [])[:4]:
+                if not isinstance(e, dict):
+                    continue
+                m = str(e.get("message") or e.get("type") or "").strip()
+                det = str(e.get("details") or "").strip()
+                if m or det:
+                    parts.append(f"{cls}: {m}" + (f" ({det})" if det else ""))
+    return "；".join(parts)[:600] if parts else json.dumps(resp, ensure_ascii=False)[:400]
+
+
+_OBJECT_INFO_CACHE: dict[str, tuple[float, dict]] = {}
+_OBJECT_INFO_LOCK = threading.Lock()
+
+
+def _comfy_object_info(base: str, ttl: float = 30.0) -> dict:
+    """读取 ComfyUI /object_info（缓存 30 秒）；失败返回空 dict 不阻塞提交。"""
+    key = base.rstrip("/")
+    now = time.time()
+    with _OBJECT_INFO_LOCK:
+        hit = _OBJECT_INFO_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    try:
+        raw = _get_json(key + "/object_info")
+        obj = raw if isinstance(raw, dict) else {}
+    except Exception as e:
+        error_log.swallow("media_gen._comfy_object_info", e)
+        obj = {}
+    with _OBJECT_INFO_LOCK:
+        if len(_OBJECT_INFO_CACHE) > 8:
+            _OBJECT_INFO_CACHE.clear()
+        _OBJECT_INFO_CACHE[key] = (now, obj)
+    return obj
+
+
+def _preflight_graph(base: str, graph: dict) -> None:
+    """用 /object_info 做提交前校验：缺节点/模型文件时给出可读错误，而不是等 ComfyUI 拒绝。"""
+    info = _comfy_object_info(base)
+    if not info:
+        return
+    missing = sorted({str(n.get("class_type") or "") for n in graph.values()
+                      if isinstance(n, dict)
+                      and str(n.get("class_type") or "") not in info})
+    if missing:
+        raise MediaError("media.err.node_missing", nodes=", ".join(missing))
+    bad: list[str] = []
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "")
+        spec = info.get(cls) or {}
+        inputs_spec = spec.get("input") if isinstance(spec, dict) else {}
+        if not isinstance(inputs_spec, dict):
+            continue
+        req = inputs_spec.get("required") if isinstance(inputs_spec.get("required"), dict) else {}
+        opt = inputs_spec.get("optional") if isinstance(inputs_spec.get("optional"), dict) else {}
+        vals = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+        for field, val in vals.items():
+            if field not in req and field not in opt:
+                continue
+            if not isinstance(val, str):
+                continue
+            fs = req.get(field) if field in req else opt.get(field)
+            if not isinstance(fs, (list, tuple)) or not fs:
+                continue
+            choices = fs[0]
+            if isinstance(choices, list) and choices and all(isinstance(x, str) for x in choices):
+                if val not in choices:
+                    bad.append(f"{cls}.{field}={val!r}")
+            elif isinstance(choices, list) and not choices:
+                # 例如 ComfyUI 里没有任何 checkpoint / VAE
+                bad.append(f"{cls}.{field}={val!r} (无可选项)")
+    if bad:
+        raise MediaError("media.err.model_invalid", items=", ".join(bad[:6]))
+
+
+class _ComfyProgressWatcher:
+    """可选 /ws 进度监听：记录当前节点、步骤和节点异常，不阻塞主轮询。"""
+
+    def __init__(self, base: str, client_id: str):
+        self.base = base.rstrip("/")
+        self.client_id = client_id
+        self.stop = threading.Event()
+        self._conn = None
+        self._lock = threading.Lock()
+        self.state: dict = {"progress": None, "node": "", "error": None,
+                            "prompt_id": "", "done": False}
+        self.thread = None
+
+    def start(self) -> None:
+        if not self.base.startswith(("http://", "https://")):
+            return
+        try:
+            import websockets  # noqa: F401
+        except Exception:
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="comfy-ws-progress")
+        self.thread.start()
+
+    def _ws_url(self) -> str:
+        u = urllib.parse.urlsplit(self.base)
+        scheme = "wss" if u.scheme == "https" else "ws"
+        host = u.hostname or "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        if u.port:
+            host = f"{host}:{u.port}"
+        return f"{scheme}://{host}/ws?clientId={self.client_id}"
+
+    def _run(self) -> None:
+        try:
+            from websockets.sync.client import connect
+            with connect(self._ws_url(), open_timeout=2.0, close_timeout=1.0,
+                         max_size=None) as ws:
+                self._conn = ws
+                while not self.stop.is_set():
+                    try:
+                        raw = ws.recv(timeout=0.5)
+                    except TimeoutError:
+                        continue
+                    except Exception as e:
+                        error_log.swallow("media_gen._ComfyProgressWatcher.recv", e)
+                        break
+                    if isinstance(raw, (bytes, bytearray)):
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except Exception:
+                        continue
+                    self._handle(msg)
+        except Exception as e:
+            error_log.swallow("media_gen._ComfyProgressWatcher", e)
+
+    def _handle(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
+        typ = str(msg.get("type") or "")
+        data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+        mid = str(data.get("prompt_id") or msg.get("prompt_id") or "")
+        with self._lock:
+            if typ == "execution_start" and mid:
+                self.state["prompt_id"] = mid
+            elif typ == "progress":
+                if not mid or not self.state.get("prompt_id") or mid == self.state["prompt_id"]:
+                    self.state["progress"] = (data.get("value"), data.get("max"))
+                    self.state["node"] = str(data.get("node") or "")
+            elif typ == "executing":
+                if not mid or not self.state.get("prompt_id") or mid == self.state["prompt_id"]:
+                    node = data.get("node")
+                    self.state["node"] = str(node or "")
+                    if node in (None, ""):
+                        self.state["done"] = True
+            elif typ == "execution_error":
+                self.state["error"] = {
+                    "node": str(data.get("node_type") or data.get("node_id") or ""),
+                    "message": str(data.get("exception_message")
+                                   or data.get("exception_type") or "").strip(),
+                }
+            elif typ == "execution_interrupted":
+                self.state["interrupted"] = True
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self.state)
+
+    def close(self) -> None:
+        self.stop.set()
+        conn = self._conn
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as e:
+                error_log.swallow("media_gen._ComfyProgressWatcher.close", e)
+
+
 def _comfy_error_text(st: dict) -> str:
     """从 /history 的 status 里抽出人能看懂的错误（节点 + 异常信息）。"""
     for item in st.get("messages") or []:
@@ -144,45 +393,91 @@ def _comfy_error_text(st: dict) -> str:
 def _run_graph(base: str, graph: dict, out_dir: Path, timeout: float,
                on_progress: Callable[[str], None] | None,
                cancel=None) -> Path:
+    base = base.rstrip("/")
     try:
-        _get_json(base.rstrip("/") + "/system_stats")
+        _get_json(base + "/system_stats")
     except Exception as e:
         raise MediaError("media.err.unreachable", base=base, detail=str(e)[:300]) from e
-    resp = json.loads(_req(base.rstrip("/") + "/prompt",
-                           {"prompt": graph, "client_id": uuid.uuid4().hex}
-                           ).decode() or "{}")
+    _preflight_graph(base, graph)
+    client_id = uuid.uuid4().hex
+    watcher = _ComfyProgressWatcher(base, client_id)
+    watcher.start()
+    try:
+        resp = json.loads(_req(base + "/prompt",
+                               {"prompt": graph, "client_id": client_id}
+                               ).decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+            obj = json.loads(raw or "{}")
+            detail = _prompt_error_text(obj) if isinstance(obj, dict) else raw[:400]
+        except Exception:
+            detail = f"HTTP {e.code}"
+        watcher.close()
+        raise MediaError("media.err.prompt", detail=detail)
     pid = resp.get("prompt_id")
     if not pid:
         # 节点类型缺失、模型名不存在等提交期错误都在这里
-        raise MediaError("media.err.generic",
-                         detail=json.dumps(resp, ensure_ascii=False)[:400])
+        watcher.close()
+        detail = _prompt_error_text(resp)
+        raise MediaError("media.err.prompt", detail=detail)
     t0 = time.time()
     last = 0
-    while time.time() - t0 < timeout:
-        if cancel is not None and cancel.is_set():
-            _cancel_comfy(base, pid)
-            raise MediaError("media.err.cancelled")
-        time.sleep(1.5)
-        entry = _get_json(f"{base.rstrip('/')}/history/{pid}").get(pid)
-        if not entry:
-            if on_progress and time.time() - last > 10:
-                on_progress(f"生成中… {int(time.time() - t0)}s")
-                last = time.time()
-            continue
-        st = entry.get("status") or {}
-        if st.get("status_str") == "error":
-            node, err = _comfy_error(st)
-            if node or err:
-                raise MediaError("media.err.node", node=node or "?", error=err)
-            raise MediaError("media.err.generic", detail=json.dumps(st, ensure_ascii=False)[:400])
-        for node in (entry.get("outputs") or {}).values():
-            for key in ("images", "videos", "gifs"):
-                for item in node.get(key) or []:
-                    if isinstance(item, dict) and item.get("filename"):
-                        return _fetch_output(base, item, out_dir)
-        if st.get("completed"):
-            raise MediaError("media.err.completed")
-    raise MediaError("media.err.timeout", seconds=int(timeout))
+    last_prog = None
+    last_node = ""
+    try:
+        while time.time() - t0 < timeout:
+            if cancel is not None and cancel.is_set():
+                _cancel_comfy(base, pid)
+                raise MediaError("media.err.cancelled")
+            snap = watcher.snapshot()
+            if snap.get("error"):
+                errinfo = snap["error"]
+                raise MediaError("media.err.node",
+                                 node=str(errinfo.get("node") or "?"),
+                                 error=str(errinfo.get("message") or "")[:500])
+            if snap.get("interrupted"):
+                raise MediaError("media.err.cancelled")
+            now = time.time()
+            prog = snap.get("progress")
+            node_now = str(snap.get("node") or "")
+            if on_progress:
+                if prog and prog != last_prog:
+                    val, mx = prog
+                    try:
+                        pct = f" {int(val)}/{int(mx)} 步" if mx else ""
+                    except Exception:
+                        pct = ""
+                    on_progress(f"生成中…{pct}（{int(now - t0)}s）")
+                    last_prog = prog
+                    last = now
+                elif node_now and node_now != last_node and node_now not in ("", "None"):
+                    on_progress(f"生成中… 执行节点 {node_now}（{int(now - t0)}s）")
+                    last = now
+                elif now - last > 10:
+                    on_progress(f"生成中… {int(now - t0)}s")
+                    last = now
+            last_node = node_now
+            time.sleep(1.5)
+            entry = _get_json(f"{base}/history/{pid}").get(pid)
+            if not entry:
+                continue
+            st = entry.get("status") or {}
+            if st.get("status_str") == "error":
+                node, err = _comfy_error(st)
+                if node or err:
+                    raise MediaError("media.err.node", node=node or "?", error=err)
+                raise MediaError("media.err.generic", detail=json.dumps(st, ensure_ascii=False)[:400])
+            for node in (entry.get("outputs") or {}).values():
+                for key in ("images", "videos", "gifs"):
+                    for item in node.get(key) or []:
+                        if isinstance(item, dict) and item.get("filename"):
+                            return _fetch_output(base, item, out_dir)
+            if st.get("completed"):
+                raise MediaError("media.err.completed")
+        raise MediaError("media.err.timeout", seconds=int(timeout))
+    finally:
+        watcher.close()
 
 
 def _comfy_error(st: dict) -> tuple[str, str]:
@@ -424,13 +719,13 @@ def _multipart(fields: dict, file_field: str, file_path: Path) -> tuple[bytes, s
 
 
 def _openai_image(base, key, model, prompt, *, width, height, out_dir,
-                  on_progress) -> Path:
+                  on_progress, cancel=None) -> Path:
     body = {"model": model, "prompt": prompt, "size": f"{width}x{height}",
             "n": 1, "response_format": "b64_json"}
     h = _openai_headers(key)
     h["Content-Type"] = "application/json"
-    raw = _req(base.rstrip("/") + "/images/generations", body, headers=h,
-               timeout=300)
+    raw = _req_retry(base.rstrip("/") + "/images/generations", body, headers=h,
+                     timeout=300, retry_5xx=False, cancel=cancel)
     obj = json.loads(raw.decode() or "{}")
     dest = _save_media(obj, out_dir, "media", ".png")
     if on_progress:
@@ -439,14 +734,15 @@ def _openai_image(base, key, model, prompt, *, width, height, out_dir,
 
 
 def _openai_edit(base, key, model, prompt, *, image: Path, width, height,
-                 out_dir, on_progress, path="/images/edits") -> Path:
+                 out_dir, on_progress, path="/images/edits", cancel=None) -> Path:
     fields = {"model": model, "prompt": prompt,
               "size": f"{width}x{height}", "n": 1,
               "response_format": "b64_json"}
     body, ctype = _multipart(fields, "image", image)
     h = _openai_headers(key)
     h["Content-Type"] = ctype
-    raw = _req(base.rstrip("/") + path, raw=body, headers=h, timeout=300)
+    raw = _req_retry(base.rstrip("/") + path, raw=body, headers=h, timeout=300,
+                     retry_5xx=False, cancel=cancel)
     obj = json.loads(raw.decode() or "{}")
     dest = _save_media(obj, out_dir, "edit", ".png")
     if on_progress:
@@ -457,7 +753,7 @@ def _openai_edit(base, key, model, prompt, *, image: Path, width, height,
 def _openai_video(base, key, model, prompt, *, image: Path | None,
                   width, height, length, out_dir, on_progress,
                   timeout: float = 1800, path="/videos/generations",
-                  status_path="/videos") -> Path:
+                  status_path="/videos", cancel=None) -> Path:
     base = base.rstrip("/")
     seconds = max(1, round((length or 33) / 16))
     body = {"model": model, "prompt": prompt, "size": f"{width}x{height}",
@@ -469,15 +765,20 @@ def _openai_video(base, key, model, prompt, *, image: Path | None,
         payload = dict(body, image=data_url, input_reference=data_url)
         h_json = dict(h, **{"Content-Type": "application/json"})
         try:
-            raw = _req(base + path, payload, headers=h_json, timeout=300)
-        except urllib.error.HTTPError:
+            raw = _req_retry(base + path, payload, headers=h_json, timeout=300,
+                             retry_5xx=False, cancel=cancel)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 429):
+                raise
             fields = {**body, "model": model}
             mp, ctype = _multipart(fields, "input_reference", Path(image))
             h_mp = dict(h, **{"Content-Type": ctype})
-            raw = _req(base + path, raw=mp, headers=h_mp, timeout=300)
+            raw = _req_retry(base + path, raw=mp, headers=h_mp, timeout=300,
+                             retry_5xx=False, cancel=cancel)
     else:
         h_json = dict(h, **{"Content-Type": "application/json"})
-        raw = _req(base + path, body, headers=h_json, timeout=300)
+        raw = _req_retry(base + path, body, headers=h_json, timeout=300,
+                         retry_5xx=False, cancel=cancel)
     obj = json.loads(raw.decode() or "{}")
     b64, url = _extract_media(obj)
     if b64 or url:
@@ -495,11 +796,31 @@ def _openai_video(base, key, model, prompt, *, image: Path | None,
 
     t0 = time.time()
     last = 0
+    fails = 0
     while time.time() - t0 < timeout:
+        if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            raise MediaError("media.err.cancelled")
         time.sleep(2)
-        cur = _get_json(f"{base}{status_path}/{job}")
+        try:
+            cur = _get_json(f"{base}{status_path}/{job}")
+        except Exception as e:
+            fails += 1
+            if fails >= 8:
+                raise MediaError("media.err.generic",
+                                 detail=f"status query failed: {str(e)[:160]}")
+            error_log.swallow("media_gen._openai_video.status", e)
+            continue
+        fails = 0
         inner = cur.get("data") if isinstance(cur.get("data"), dict) else cur
         status = str(inner.get("status") or cur.get("status") or "").lower()
+        prog = (inner.get("progress") if isinstance(inner, dict) else None)
+        if prog is None and isinstance(cur, dict):
+            prog = cur.get("progress")
+        if on_progress and prog is not None:
+            try:
+                on_progress(f"生成中… {float(prog):g}%")
+            except (TypeError, ValueError):
+                pass
         b64, url = _extract_media(cur)
         if b64 or url:
             dest = _save_media(cur, out_dir, "video", ".mp4")
@@ -624,7 +945,8 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
                    duration: float = 0, steps: int = 0, seed: int | None = None,
                    out_dir: Path,
                    on_progress: Callable[[str], None] | None = None,
-                   cancel=None, timeout: float | None = None) -> Path:
+                   cancel=None, timeout: float | None = None,
+                   options: dict | None = None) -> Path:
     """ACE-Step 1.5 REST API（acestep-api）：/release_task → 轮询 /query_result → /v1/audio。"""
     base = (base or "").strip().rstrip("/")
     if not base:
@@ -633,8 +955,12 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
     auth = {"Authorization": f"Bearer {key}"} if key and key != "local" else {}
     if timeout is None:
         timeout = DEFAULT_AUDIO_TIMEOUT
-    # WAV 由 soundfile 直接写出，不依赖系统 ffmpeg（MP3/AAC/Opus 需要 ffmpeg）
-    payload = {"prompt": prompt, "audio_format": "wav"}
+    # WAV 由 soundfile 直接写出，不依赖系统 ffmpeg；可选其它格式
+    opts = options if isinstance(options, dict) else {}
+    fmt = str(opts.get("audio_format") or "wav").strip().lower() or "wav"
+    if fmt not in ("wav", "wav32", "mp3", "flac", "opus", "aac"):
+        fmt = "wav"
+    payload = {"prompt": prompt, "audio_format": fmt}
     if model:
         payload["model"] = model
     if duration and duration > 0:
@@ -646,6 +972,27 @@ def _acestep_audio(base: str, api_key: str, model: str, prompt: str, *,
         payload["use_random_seed"] = False
     else:
         payload["use_random_seed"] = True
+    # 可选 ACE-Step 1.5 参数（仅用户显式配置/请求时携带，不改变默认请求）
+    lyrics = str(opts.get("lyrics") or "").strip()
+    if lyrics:
+        payload["lyrics"] = lyrics
+    for okey, pkey, conv in (
+            ("guidance_scale", "guidance_scale", float),
+            ("bpm", "bpm", int),
+            ("key_scale", "key_scale", str),
+            ("time_signature", "time_signature", str),
+            ("vocal_language", "vocal_language", str),
+            ("task_type", "task_type", str),
+            ("shift", "shift", float)):
+        val = opts.get(okey)
+        if val is None or str(val).strip() == "":
+            continue
+        try:
+            payload[pkey] = conv(val)
+        except (TypeError, ValueError):
+            continue
+    if str(opts.get("thinking") or "").strip().lower() in ("1", "true", "yes", "on"):
+        payload["thinking"] = True
     try:
         raw = _req(base + "/release_task", payload, headers=auth, timeout=30)
         resp = json.loads(raw.decode() or "{}")
@@ -831,25 +1178,33 @@ def probe_media(base: str, timeout: float = 1.5) -> dict:
 
 
 def probe_acestep(base: str, timeout: float = 1.5) -> dict:
-    """探测 ACE-Step REST 服务（只读查询）：HTTP 有应答即视为服务在监听。
+    """探测 ACE-Step REST 服务：优先 /health、/v1/models，最后兼容旧版 /query_result。
 
-    返回 {"ok": bool, "detail": "acestep"|"HTTP n"|错误原因}。
+    HTTP 有应答即视为服务在监听；返回 {"ok": bool, "detail": "acestep"|"HTTP n"|错误原因}。
     """
     b = (base or "").strip().rstrip("/")
     if not _valid_http_url(b):
         return {"ok": False, "detail": "invalid url"}
-    try:
-        code, body = _probe_http(b + "/query_result", method="POST",
-                                 payload={"task_id": "probe"}, timeout=timeout)
-    except Exception as e:
-        return {"ok": False, "detail": f"{type(e).__name__}: {str(e)[:120]}"}
-    looks = False
-    try:
-        obj = json.loads(body.decode("utf-8", "replace") or "{}")
-        looks = isinstance(obj, dict) and any(k in obj for k in ("data", "code", "error"))
-    except Exception:
+    last_err = ""
+    for path, method, payload in (
+            ("/health", "GET", None),
+            ("/v1/models", "GET", None),
+            ("/query_result", "POST", {"task_id": "probe"})):
+        try:
+            code, body = _probe_http(b + path, method=method,
+                                     payload=payload, timeout=timeout)
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {str(e)[:120]}"
+            continue
         looks = False
-    return {"ok": True, "detail": "acestep" if looks else f"HTTP {code}"}
+        try:
+            obj = json.loads(body.decode("utf-8", "replace") or "{}")
+            looks = isinstance(obj, dict) and any(
+                k in obj for k in ("data", "code", "error", "status", "models"))
+        except Exception:
+            looks = False
+        return {"ok": True, "detail": "acestep" if looks else f"HTTP {code}"}
+    return {"ok": False, "detail": last_err or "no response"}
 
 
 def media_kind_available(kind: str, model: str) -> bool:
@@ -870,6 +1225,7 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
              openai_video_path: str = "/videos/generations",
              openai_status_path: str = "/videos",
              audio_base: str = "", audio_model: str = "", audio_duration: float = 0,
+             audio_options: dict | None = None,
              video_duration: float = 0,
              cancel=None, timeout: float | None = None) -> Path:
     """统一入口。kind ∈ image / i2i / video / i2v / audio；返回产出文件路径（在 out_dir 下）。
@@ -892,6 +1248,7 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
             steps=int(steps or 0), seed=seed,
             out_dir=out_dir, on_progress=on_progress,
             cancel=cancel,
+            options=audio_options,
             timeout=timeout if timeout is not None else DEFAULT_AUDIO_TIMEOUT)
     if kind in ("video", "i2v") and (video_base or "").strip():
         base = video_base.strip()
@@ -985,14 +1342,15 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
         if kind == "image":
             return _openai_image(base, api_key, model, prompt, width=width,
                                  height=height, out_dir=out_dir,
-                                 on_progress=on_progress)
+                                 on_progress=on_progress, cancel=cancel)
         if kind == "i2i":
             if image is None or not Path(image).is_file():
                 raise MediaError("media.err.image_required")
             return _openai_edit(base, api_key, model, prompt, image=Path(image),
                                 width=width, height=height, out_dir=out_dir,
                                 on_progress=on_progress,
-                                path=openai_edit_path or "/images/edits")
+                                path=openai_edit_path or "/images/edits",
+                                cancel=cancel)
         if kind in ("video", "i2v"):
             if kind == "i2v" and (image is None or not Path(image).is_file()):
                 raise MediaError("media.err.image_required")
@@ -1001,6 +1359,7 @@ def generate(*, protocol: str, base: str, api_key: str, model: str, kind: str,
                                  out_dir=out_dir, on_progress=on_progress,
                                  timeout=timeout,
                                  path=openai_video_path or "/videos/generations",
-                                 status_path=openai_status_path or "/videos")
+                                 status_path=openai_status_path or "/videos",
+                                 cancel=cancel)
         raise MediaError("media.err.unknown_kind", kind=kind)
     raise MediaError("media.err.unknown_protocol", protocol=protocol)

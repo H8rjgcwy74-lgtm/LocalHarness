@@ -277,6 +277,10 @@ GUI 使用 Python 自带 tkinter：macOS / Windows 一般可用；少数 Linux �
 
 **输入件**：类型（图片 / 图生图 / 视频 / 图生视频 / 音乐；图生图仅在模型名含 Chroma 时可选，其余情况在类型菜单里置灰并标注「需 Chroma 模型」；后两者取消息中第一张图，支持上传或 workspace 路径）、步数（图默认 4，Chroma 自动 26；视频默认 12；切换类型会带出默认值，不覆盖手填值）、Seed（0=随机；固定值可复现）。OpenAI 兼容协议下步数 / Seed 被忽略，路径可用 `MEDIA_OPENAI_EDIT_PATH` / `MEDIA_OPENAI_VIDEO_PATH` / `MEDIA_OPENAI_STATUS_PATH` 覆盖。
 
+**其它后端原生对接**：本地语言模型按端口/`BACKEND_LLM_PROVIDER` 识别 LM Studio、Ollama、llama.cpp、vLLM，并给出对应启动命令（Ollama `ollama serve`、llama.cpp `llama-server -m …`、vLLM `vllm serve …`）；模型列表/已加载模型/上下文探测优先走各自原生接口（LM Studio `/api/v0/models` 与 `lms`，Ollama `/api/tags` `/api/ps` `/api/show`，llama.cpp `/props`，vLLM/OpenAI `/v1/models` 的 `max_model_len`），任意 OpenAI 兼容端点仍原样走 `/v1`。LM Studio/Ollama 可在后端页「释放内存」（`lms unload` / Ollama `keep_alive=0`）。ACE-Step 支持 `/health`、`/v1/models` 探活与可选 `lyrics`/`guidance_scale`/`bpm`/`key_scale`/`vocal_language`/`thinking`/`task_type`/`shift`/`audio_format`；OpenAI 兼容媒体对 429 按 `Retry-After` 重试、视频轮询容错并支持取消（停止轮询）。TTS 新增 OpenAI `speed`/`instructions`、say/SAPI/espeak 语速设置。
+
+**ComfyUI API 集成**：运行中的 ComfyUI 支持进度与节点级报错（`/ws`，任务页显示步数/节点，失败定位到节点）；提交前用 `/object_info` 预检缺失节点或模型名，`/prompt` 的 `node_errors` 转成可读错误；取消只按 `prompt_id` 精确中断当前任务，不再打断你在 ComfyUI 网页里的其它任务；模型下拉候选合并 `/models/{folder}` 与本地扫描；ComfyUI 模型加载/采样/解码内存可用「释放内存」回收（`/free`）。
+
 **产出、失败与安全**：产物写到 `workspace/generated/`，同名自动加后缀；完成后在对话内联预览（图片缩略图、视频可点击标签，右键另存）。用户提交只写一条提示，成功后才把用户消息与 `已生成: <路径>` 写入会话；失败显示原因但不写入会话/历史；取消会从 ComfyUI 队列删除并 interrupt。结果写回发起会话，跨会话不串台。Base URL 若填远程服务，提示词会发到该机器，属于你主动配置的出网，不受 `ask_cloud` 闸门约束。
 
 **Agent 发起生成（可选，默认关闭）**：开启「安全 → 权限 → 允许 agent 生成媒体」或 `HARNESS_ALLOW_MEDIA=1` 后注册 `generate_media(kind, prompt, input_image="", steps=0, seed=0)`。`kind` 为 `image` / `i2i` / `video` / `i2v` / `audio`（`audio` 走 ACE-Step 1.5 音乐生成）；每次调用都需要 GUI 确认，prompt 过关键词闸门，输入图片按文件路径规则校验。工具只提交后台 `media` 任务并立即返回 `run_id`；完成（或失败/取消）后结果以 `[MEDIA_RESULT_<nonce>]` 回到**发起会话**的 inbox，主 agent 收到后再回复或继续改写生成——支持多模态模型看图后多轮修改。agent 发起的任务同样遵守 `MEDIA_SLEEP_LLM`：仅当当前回合独自等待结果、没有其它并发回合 / 后台任务 / 待处理 inbox 结果时才休眠；媒体完成后先唤醒本地模型再恢复推理。

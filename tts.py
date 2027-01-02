@@ -257,6 +257,15 @@ def _synth_openai(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
         "voice": str(cfg.get("TTS_VOICE") or "alloy"),
         "response_format": "wav",
     }
+    try:
+        spd = float(str(cfg.get("TTS_SPEED") or "").strip())
+        if 0.25 <= spd <= 4.0:
+            body["speed"] = spd
+    except (TypeError, ValueError):
+        pass
+    instr = str(cfg.get("TTS_INSTRUCTIONS") or "").strip()
+    if instr:
+        body["instructions"] = instr
     headers = {"Content-Type": "application/json", "User-Agent": "localharness-tts"}
     key = str(cfg.get("TTS_API_KEY") or "").strip()
     if key:
@@ -290,11 +299,18 @@ def _synth_say(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     cmd = [say]
     if voice:
         cmd += ["-v", voice]
+    try:
+        rate = int(str(cfg.get("TTS_SAY_RATE") or "").strip())
+        if rate > 0:
+            cmd += ["-r", str(rate)]
+    except (TypeError, ValueError):
+        rate = 0
     cmd += ["-o", str(aiff), spoken]
     r = subprocess.run(cmd, capture_output=True, timeout=120)
     if r.returncode != 0 or not aiff.is_file():
-        # 指定的嗓音不存在时退回系统默认
-        r = subprocess.run([say, "-o", str(aiff), spoken],
+        # 指定的嗓音不存在时退回系统默认（保留语速）
+        fb = [say] + (["-r", str(rate)] if rate > 0 else [])
+        r = subprocess.run(fb + ["-o", str(aiff), spoken],
                            capture_output=True, timeout=120)
     if r.returncode != 0 or not aiff.is_file():
         raise TTSError("say 合成失败")
@@ -323,11 +339,18 @@ def _synth_sapi(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
         "if ($env:TTS_SAPI_VOICE) { try { $s.SelectVoice($env:TTS_SAPI_VOICE) } catch {} }; "
+        "if ($env:TTS_SAPI_RATE) { try { $s.Rate = [int]$env.TTS_SAPI_RATE } catch {} }; "
         "$t = [IO.File]::ReadAllText($env:TTS_SAPI_TEXT, [Text.Encoding]::UTF8); "
         "$s.SetOutputToWaveFile($env:TTS_SAPI_OUT); $s.Speak($t); $s.Dispose()"
     )
     env = dict(os.environ)
     env["TTS_SAPI_VOICE"] = str(cfg.get("TTS_SAPI_VOICE") or "").strip()
+    try:
+        _raw_sr = str(cfg.get("TTS_SAPI_RATE") or "").strip()
+        env["TTS_SAPI_RATE"] = (str(max(-10, min(10, int(_raw_sr))))
+                                if _raw_sr else "")
+    except (TypeError, ValueError):
+        env["TTS_SAPI_RATE"] = ""
     env["TTS_SAPI_TEXT"] = str(txt)
     env["TTS_SAPI_OUT"] = str(wav)
     r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
@@ -357,6 +380,12 @@ def _synth_espeak(spoken: str, cfg: dict, cache_dir: Path, tmp: Path) -> Path:
     voice = str(cfg.get("TTS_ESPEAK_VOICE") or "").strip()
     if voice:
         cmd += ["-v", voice]
+    try:
+        espd = int(str(cfg.get("TTS_ESPEAK_SPEED") or "").strip())
+        if espd > 0:
+            cmd += ["-s", str(espd)]
+    except (TypeError, ValueError):
+        pass
     cmd += ["-f", str(txt), "-w", str(wav)]
     r = subprocess.run(cmd, capture_output=True, timeout=120)
     try:
@@ -608,16 +637,21 @@ def _cache_key(spoken: str, cfg: dict, resolved: str = "") -> str:
     elif engine == "openai":
         parts += [str(cfg.get("TTS_BASE_URL") or ""),
                   str(cfg.get("TTS_MODEL") or ""),
-                  str(cfg.get("TTS_VOICE") or "")]
+                  str(cfg.get("TTS_VOICE") or ""),
+                  str(cfg.get("TTS_SPEED") or ""),
+                  str(cfg.get("TTS_INSTRUCTIONS") or "")]
     elif engine == "piper":
         parts += [str(cfg.get("TTS_PIPER_MODEL") or ""),
                   str(cfg.get("TTS_PIPER_ARGS") or "")]
     elif engine == "say":
-        parts += [str(cfg.get("TTS_SAY_VOICE") or "")]
+        parts += [str(cfg.get("TTS_SAY_VOICE") or ""),
+                  str(cfg.get("TTS_SAY_RATE") or "")]
     elif engine == "sapi":
-        parts += [str(cfg.get("TTS_SAPI_VOICE") or "")]
+        parts += [str(cfg.get("TTS_SAPI_VOICE") or ""),
+                  str(cfg.get("TTS_SAPI_RATE") or "")]
     elif engine == "espeak":
-        parts += [str(cfg.get("TTS_ESPEAK_VOICE") or "")]
+        parts += [str(cfg.get("TTS_ESPEAK_VOICE") or ""),
+                  str(cfg.get("TTS_ESPEAK_SPEED") or "")]
     return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
 
 

@@ -118,10 +118,19 @@ around a missing tool with a different one (e.g. shell instead of `web_fetch`).
   (832×480, 2 s = 33 frames at 16fps; duration snaps to 4n+1 frames, 5 s = 81 frames);
   `generate_media` accepts per-call width/height/duration overrides. Settings →
   Media has a "Check" (检测) button next to the image, video and ACE-Step URLs, and the model
-  fields suggest scanned ComfyUI checkpoints / diffusion models / CLIP / VAE files and the
+  fields merge the running ComfyUI `/models` API with scanned checkpoints / diffusion models / CLIP / VAE files and the
   official video model names. It needs a running ACE-Step REST service; a
   remote base receives the prompt. Results return to this conversation's inbox and render as
-  media chips.
+  media chips. A running ComfyUI is integrated via its API: `/ws` progress and node-level
+  errors show on the Tasks page, `/object_info` preflight catches missing nodes/models before
+  submission, `/models` feeds model suggestions, and cancel targets only the matching
+  `prompt_id` (it does not interrupt other ComfyUI jobs); `/free` releases loaded models.
+  Other local model servers are detected as LM Studio / Ollama / llama.cpp / vLLM; model
+  lists, loaded models and context probes use their native APIs where available, while any
+  OpenAI-compatible endpoint keeps working through `/v1`. LM Studio/Ollama also have a Free
+  memory action in Backends. ACE-Step exposes optional lyrics/guidance/BPM/key/language/
+  thinking/task type/shift/audio format; OpenAI-compatible media retries 429 and tolerates
+  polling failures; TTS has OpenAI speed/instructions and system-engine rate controls.
 - **Voice**: Settings → Voice chooses `TTS_ENGINE` (`auto` probes `openai` / `speech` /
   `piper` / `say` / `sapi` / `espeak` in `TTS_AUTO_ORDER`, `TTS_AUTO_PREFER` first; `off`
   disables). `say` is macOS-only, `sapi` (Windows System.Speech) and `espeak` (Linux) are

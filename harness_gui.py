@@ -2731,7 +2731,7 @@ class HarnessGUI:
         mgr = getattr(self.agent, "mcp", None)
         mcp_states = mgr.status_all() if mgr is not None else []
         sig = (tuple((r.get("id"), r.get("status"), r.get("result_preview"),
-                      r.get("finished_at")) for r in runs),
+                      r.get("finished_at"), r.get("progress")) for r in runs),
                tuple((s.get("name"), s.get("state"), s.get("pid"),
                       s.get("calls"), bool(s.get("last_error"))) for s in mcp_states))
         if not force and sig == getattr(self, "_tasks_sig", None):
@@ -2799,6 +2799,9 @@ class HarnessGUI:
                         f"{r.get('prompt','')[:60]}")
             ttk.Label(card, text=head, style="Field.TLabel",
                       wraplength=760, justify="left").pack(anchor="w")
+            if r.get("progress") and st in ("pending", "running"):
+                ttk.Label(card, text=str(r["progress"])[:240], style="Field.TLabel",
+                          wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
             if r.get("result_preview"):
                 ttk.Label(card, text=r["result_preview"][:200], style="Field.TLabel",
                           wraplength=760, justify="left").pack(anchor="w", pady=(4, 0))
@@ -3612,6 +3615,11 @@ class HarnessGUI:
         _probe_row(media_card, "audio", fullM)
         fldM(t("field.media_audio_model"), "MEDIA_AUDIO_MODEL")
         fldM(t("field.media_audio_duration"), "MEDIA_AUDIO_DURATION")
+        fldM(t("field.media_audio_guidance"), "MEDIA_AUDIO_GUIDANCE")
+        fldM(t("field.media_audio_bpm"), "MEDIA_AUDIO_BPM")
+        fldM(t("field.media_audio_key_scale"), "MEDIA_AUDIO_KEY_SCALE")
+        fldM(t("field.media_audio_language"), "MEDIA_AUDIO_LANGUAGE")
+        fldM(t("field.media_audio_format"), "MEDIA_AUDIO_FORMAT")
         fullM(tk.Label(media_card, text=t("media.cfg_hint"), bg=CARD, fg=MUTED,
                        font=(UI_FONT, 9), wraplength=900, justify="left"),
               pady="hint_y")
@@ -3769,6 +3777,8 @@ class HarnessGUI:
         _probe_row(openai_frame, "tts", fullVO)
         fldVO(t("field.tts_model"), "TTS_MODEL", combo=True)
         fldVO(t("field.tts_voice"), "TTS_VOICE")
+        fldVO(t("field.tts_speed"), "TTS_SPEED")
+        fldVO(t("field.tts_instructions"), "TTS_INSTRUCTIONS")
         fullVO(tk.Label(openai_frame, text=t("tts.openai_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -3783,6 +3793,7 @@ class HarnessGUI:
         secVY, fldVY, fullVY, rVY = make_builder(say_frame)
         secVY(t("section.tts_say"))
         fldVY(t("field.tts_say_voice"), "TTS_SAY_VOICE", combo=True)
+        fldVY(t("field.tts_say_rate"), "TTS_SAY_RATE")
         fullVY(tk.Label(say_frame, text=t("tts.say_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -3871,6 +3882,7 @@ class HarnessGUI:
         secVW, fldVW, fullVW, rVW = make_builder(sapi_frame)
         secVW(t("section.tts_sapi"))
         fldVW(t("field.tts_sapi_voice"), "TTS_SAPI_VOICE")
+        fldVW(t("field.tts_sapi_rate"), "TTS_SAPI_RATE")
         fullVW(tk.Label(sapi_frame, text=t("tts.sapi_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -3884,6 +3896,7 @@ class HarnessGUI:
         secVE, fldVE, fullVE, rVE = make_builder(espeak_frame)
         secVE(t("section.tts_espeak"))
         fldVE(t("field.tts_espeak_voice"), "TTS_ESPEAK_VOICE")
+        fldVE(t("field.tts_espeak_speed"), "TTS_ESPEAK_SPEED")
         fullVE(tk.Label(espeak_frame, text=t("tts.espeak_hint"), bg=CARD, fg=MUTED,
                         font=(UI_FONT, 9), wraplength=880, justify="left"),
                pady="hint_y")
@@ -5002,8 +5015,9 @@ class HarnessGUI:
                       lambda: self._open_backend_ui("comfyui"),
                       parent_bg=CARD, radius=8, padx=10,
                       pady=4).pack(side="right", padx=(6, 0))
+        if running and info.get("can_free"):
             self._btn(head, t("backend.free"),
-                      lambda: self._backend_action("free", "comfyui"),
+                      lambda n=name: self._backend_action("free", n),
                       parent_bg=CARD, radius=8, padx=10,
                       pady=4).pack(side="right", padx=(6, 0))
         if name == "comfyui":
@@ -5168,7 +5182,7 @@ class HarnessGUI:
             try:
                 vals = config_store.read_values(self.env_path)
                 if action == "free":
-                    res = backends.free_comfy(vals)
+                    res = backends.free_backend(vals, name)
                 else:
                     b = backends.get(name, vals)
                     if b is None:
@@ -12297,7 +12311,8 @@ class HarnessGUI:
                         elif action == "stop":
                             self._toast(t("backend.stopped"))
                         else:
-                            self._toast(t("backend.freed"))
+                            self._toast(t("backend.freed_llm") if name == "llm"
+                                        else t("backend.freed"))
                         self._refresh_backends(silent=True)
                 elif kind == "backend":
                     info = payload or {}

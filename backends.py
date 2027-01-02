@@ -19,6 +19,7 @@ from win_text import decode_output
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -153,6 +154,7 @@ class Backend:
     model: str = ""
     mode: str = "process"     # process | ondemand | off（语音用）
     engine: str = ""
+    provider: str = ""        # llm: lmstudio | ollama | llamacpp | vllm | openai | ""
 
 
 # ---------------------------------------------------------------- helpers
@@ -404,6 +406,109 @@ def _lms_bin() -> str:
     return ""
 
 
+def _is_local_host(host: str) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("127.0.0.1", "localhost", "::1")
+
+
+def _llm_provider(vals: dict) -> str:
+    """推断本地模型服务类型；显式 BACKEND_LLM_PROVIDER 优先，默认按常见端口判断。"""
+    explicit = str((vals or {}).get("BACKEND_LLM_PROVIDER") or "auto").strip().lower()
+    if explicit in ("lmstudio", "ollama", "llamacpp", "vllm", "openai"):
+        return explicit
+    base = str((vals or {}).get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1")
+    try:
+        u = urllib.parse.urlsplit(base)
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except Exception:
+        return "openai"
+    if not _is_local_host(host):
+        return "openai"
+    return {1234: "lmstudio", 1235: "lmstudio", 11434: "ollama",
+            8000: "vllm", 8080: "llamacpp"}.get(port, "openai")
+
+
+def _which_cmd(names: tuple[str, ...], extra: tuple[str, ...] = ()) -> str:
+    for nm in names:
+        p = shutil.which(nm)
+        if p:
+            return p
+    for raw in extra:
+        try:
+            p = Path(raw).expanduser()
+            if p.is_file():
+                return str(p)
+        except Exception:
+            continue
+    return ""
+
+
+def _ollama_bin() -> str:
+    return _which_cmd(("ollama",), (
+        "/usr/local/bin/ollama", "/opt/homebrew/bin/ollama",
+        str(Path.home() / ".local" / "bin" / "ollama"),
+        str(Path.home() / "Applications" / "Ollama.app" / "Contents" / "Resources" / "ollama")))
+
+
+def _llama_server_bin() -> str:
+    return _which_cmd(("llama-server",), (
+        "/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"))
+
+
+def _vllm_bin() -> str:
+    return _which_cmd(("vllm",), (
+        str(Path.home() / ".local" / "bin" / "vllm"),
+        "/opt/homebrew/bin/vllm", "/usr/local/bin/vllm"))
+
+
+def _probe_json(url: str, *, method: str = "GET", payload: dict | None = None,
+                key: str = "", timeout: float = 1.5) -> tuple[int, Any]:
+    """本机探测用 JSON 请求：不走代理、不跟随重定向；返回 (status, json/None)。"""
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", "local-harness-backends")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with _PROBE_OPENER.open(req, timeout=timeout) as r:
+            raw = r.read(262144)
+            return int(getattr(r, "status", 200) or 200), (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as e:
+        return int(e.code or 0), None
+    except Exception as e:
+        error_log.swallow("backends._probe_json", e)
+        return 0, None
+
+
+def _ollama_models(origin: str, timeout: float = 1.5) -> list[str]:
+    code, obj = _probe_json(origin + "/api/tags", timeout=timeout)
+    if code == 200 and isinstance(obj, dict):
+        out = []
+        for m in obj.get("models") or []:
+            if isinstance(m, dict):
+                nm = m.get("name") or m.get("model") or ""
+                if nm:
+                    out.append(str(nm))
+        return out
+    return []
+
+
+def _ollama_loaded(origin: str, timeout: float = 1.5) -> list[str]:
+    code, obj = _probe_json(origin + "/api/ps", timeout=timeout)
+    if code == 200 and isinstance(obj, dict):
+        out = []
+        for m in obj.get("models") or []:
+            if isinstance(m, dict):
+                nm = m.get("name") or m.get("model") or ""
+                if nm:
+                    out.append(str(nm))
+        return out
+    return []
+
+
 def _comfy_root(vals: dict) -> str:
     root = (vals.get("BACKEND_COMFY_ROOT") or "").strip()
     if root:
@@ -482,19 +587,54 @@ def build(vals: dict) -> list[Backend]:
         log=os.path.join(ace_root, "acestep-api.log") if ace_root else "",
         model=str(vals.get("MEDIA_AUDIO_MODEL") or "")))
 
-    # 本地模型服务（LM Studio 等）
+    # 本地模型服务（LM Studio / Ollama / llama.cpp / vLLM / 任意 OpenAI 兼容）
     llm_url = vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1"
+    provider = _llm_provider(vals)
     lms = _lms_bin()
-    llm_start = _prefer_native_argv(
-        _split(vals.get("BACKEND_LLM_START") or "")
-        or ([lms, "server", "start"] if lms else []))
+    llm_start = _split(vals.get("BACKEND_LLM_START") or "")
+    llm_stop = _split(vals.get("BACKEND_LLM_STOP") or "")
+    llm_log = ""
+    if not llm_start:
+        if provider == "lmstudio":
+            if lms:
+                llm_start = [lms, "server", "start"]
+        elif provider == "ollama":
+            ob = _ollama_bin()
+            if ob:
+                llm_start = [ob, "serve"]
+        elif provider == "llamacpp":
+            lb = _llama_server_bin()
+            model_path = str(vals.get("LOCAL_MODEL") or "").strip()
+            mp = Path(model_path).expanduser() if model_path else None
+            if lb and mp is not None and mp.is_file():
+                try:
+                    u = urllib.parse.urlsplit(llm_url)
+                    host = u.hostname or "127.0.0.1"
+                    port = u.port or 8080
+                except Exception:
+                    host, port = "127.0.0.1", 8080
+                llm_start = [lb, "-m", str(mp), "--host", host, "--port", str(port)]
+        elif provider == "vllm":
+            vb = _vllm_bin()
+            model_id = str(vals.get("LOCAL_MODEL") or "").strip()
+            if vb and model_id:
+                try:
+                    u = urllib.parse.urlsplit(llm_url)
+                    host = u.hostname or "127.0.0.1"
+                    port = u.port or 8000
+                except Exception:
+                    host, port = "127.0.0.1", 8000
+                llm_start = [vb, "serve", model_id, "--host", host, "--port", str(port)]
+    if not llm_stop:
+        if provider == "lmstudio" and lms:
+            llm_stop = [lms, "server", "stop"]
+    llm_start = _prefer_native_argv(llm_start)
+    if provider == "lmstudio" and lms:
+        llm_log = str(Path.home() / ".lmstudio" / "server-logs")
     out.append(Backend(
         name="llm", kind="openai", base=llm_url,
-        start=llm_start,
-        stop=_split(vals.get("BACKEND_LLM_STOP") or "")
-        or ([lms, "server", "stop"] if lms else []),
-        log=str(Path.home() / ".lmstudio" / "server-logs") if lms else "",
-        model=vals.get("LOCAL_MODEL") or ""))
+        start=llm_start, stop=llm_stop, log=llm_log,
+        model=vals.get("LOCAL_MODEL") or "", provider=provider))
 
     # 语音：say / speech / piper 是按次合成（没有常驻进程），openai 引擎才是服务。
     # 标明运行方式，别让人以为「没启动」；auto 显示实际探测到的后端。
@@ -765,6 +905,9 @@ def status(b: Backend, ws: Path) -> dict:
         "current_model": b.model if b.kind == "openai" else "",
         "mode": b.mode,
         "engine": b.engine,
+        "provider": b.provider,
+        "can_free": (bool(b.name == "comfyui" and b.kind == "comfyui")
+                     or (b.name == "llm" and b.provider in ("lmstudio", "ollama"))),
     }
     # 按目录分组（只有 ComfyUI 的模型是文件；LM Studio 给的是模型 key）
     groups: dict[str, list[str]] = {}
@@ -911,14 +1054,34 @@ def models(b: Backend) -> list[str]:
     return list(_cached(key, _scan, ttl=5.0))
 
 
+def _comfy_api_model_names(base: str, folder: str, timeout: float = 1.5) -> list[str]:
+    """ComfyUI 运行中时用 /models/{folder} 获取服务端实际可见的模型清单。"""
+    try:
+        origin, _ = _base_of(base or "")
+        if not origin:
+            return []
+        obj = _http_json(origin + "/models/" + urllib.parse.quote(str(folder)),
+                         timeout=timeout)
+        if isinstance(obj, list):
+            return [str(x) for x in obj if isinstance(x, str) and x.strip()]
+    except Exception as e:
+        error_log.swallow("backends._comfy_api_model_names", e)
+    return []
+
+
 def comfy_dir_names(vals: dict, dirs: tuple[str, ...], limit: int = 60) -> list[str]:
     """ComfyUI 指定 models 子目录（checkpoints / diffusion_models / text_encoders / vae）
-    下可作候选的文件名。"""
+    下可作候选的文件名：优先合并运行中服务的 /models/{folder}，再补磁盘扫描结果。"""
     try:
         b = get("comfyui", vals)
         if b is None:
             return []
         names: list[str] = []
+        if b.base:
+            for folder in dirs:
+                for nm in _comfy_api_model_names(b.base, folder):
+                    if nm not in names:
+                        names.append(nm)
         for p in models(b):
             pp = Path(p)
             if pp.is_file() and pp.parent.name in dirs:
@@ -1020,6 +1183,15 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
                         models.append(str(mid))
     except Exception as e:
         error_log.swallow("backends.probe_openai.parse", e)
+    if 200 <= code < 300 and not models:
+        try:
+            u2 = urllib.parse.urlsplit(b)
+            if _is_local_host(u2.hostname or "") and (u2.port or 80) == 11434:
+                native = _ollama_models(f"{u2.scheme}://{u2.hostname}:{u2.port}")
+                if native:
+                    models = native
+        except Exception as e:
+            error_log.swallow("backends.probe_openai.ollama", e)
     if chat_only and 200 <= code < 300:
         try:
             u2 = urllib.parse.urlsplit(b)
@@ -1043,6 +1215,19 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
         if key:
             return {"ok": False, "detail": f"HTTP {code}", "models": models}
         return {"ok": True, "detail": "auth", "models": models}
+    if not (200 <= code < 300):
+        try:
+            u2 = urllib.parse.urlsplit(b)
+            if _is_local_host(u2.hostname or "") and (u2.port or 80) == 11434:
+                origin = f"{u2.scheme}://{u2.hostname}:{u2.port}"
+                if _probe_json(origin + "/api/tags", timeout=timeout)[0] == 200:
+                    native = _ollama_models(origin, timeout=timeout)
+                    if chat_only:
+                        native = _filter_chat_models(native)
+                    return {"ok": True, "detail": "models" if native else "http",
+                            "models": native}
+        except Exception as e:
+            error_log.swallow("backends.probe_openai.ollama_fallback", e)
     if not need_models and code:
         return {"ok": True, "detail": f"HTTP {code}", "models": models}
     return {"ok": False, "detail": (f"HTTP {code}" if code else "no response"),
@@ -1051,12 +1236,10 @@ def probe_openai(base: str, api_key: str = "", *, need_models: bool = False,
 
 def probe_local_context(base: str, model: str = "", api_key: str = "",
                         timeout: float = 1.5) -> dict:
-    """从 LM Studio 专有 REST（GET {root}/api/v0/models）读取模型上下文上限。
+    """读取本地模型上下文上限：LM Studio /api/v0/models、Ollama /api/show、
+    llama.cpp /props、vLLM/OpenAI /v1/models 的 max_model_len/context_length。
 
-    只读、不走代理、不跟随重定向。不是 LM Studio 或端点不存在时返回 ok=False
-    （调用方据此保持 Max tokens 留空，不猜测）。成功返回：
-    {"ok": True, "base": base, "model": id, "context": int,
-     "loaded": int, "max": int}，context 优先取已加载实例的 loaded_context_length。
+    只读、不走代理、不跟随重定向；都不支持时返回 ok=False（保留 max_tokens 留空）。
     """
     b = _norm_v1(base)
     if not b:
@@ -1068,6 +1251,37 @@ def probe_local_context(base: str, model: str = "", api_key: str = "",
         root = f"{u.scheme}://{u.netloc}"
     except Exception:
         return {"ok": False, "detail": "invalid url"}
+    # 1) LM Studio 专有接口（保持原有最高优先级）
+    r = _probe_lmstudio_context(b, root, model, api_key, timeout)
+    if r.get("ok"):
+        return r
+    # LM Studio 已正常应答但模型名不匹配/无上下文时，不必再试其他引擎
+    if str(r.get("detail") or "") in ("model not found", "ambiguous model",
+                                      "no context length", "no models"):
+        return r
+    # 2) 其它本地引擎 fallback；仅在本机地址时尝试原生接口，再尝试 v1/models 字段
+    if not _is_local_host(u.hostname or ""):
+        r2 = _probe_openai_context(b, root, model, api_key, timeout)
+        return r2 if r2.get("ok") else r
+    tried = [r]
+    for fn in (_probe_ollama_context, _probe_llamacpp_context):
+        try:
+            rr = fn(b, root, model, api_key, timeout)
+        except Exception as e:
+            error_log.swallow(f"backends.{fn.__name__}", e)
+            rr = {"ok": False}
+        if rr.get("ok"):
+            return rr
+        tried.append(rr)
+    rr = _probe_openai_context(b, root, model, api_key, timeout)
+    if rr.get("ok"):
+        return rr
+    tried.append(rr)
+    return r if str(r.get("detail") or "") not in ("HTTP 404", "no response", "") else tried[-1]
+
+
+def _probe_lmstudio_context(b: str, root: str, model: str, api_key: str,
+                            timeout: float) -> dict:
     key = str(api_key or "").strip()
     req = urllib.request.Request(root + "/api/v0/models", method="GET")
     req.add_header("User-Agent", "local-harness-backends")
@@ -1122,12 +1336,104 @@ def probe_local_context(base: str, model: str = "", api_key: str = "",
         return {"ok": False, "detail": "no context length"}
     return {
         "ok": True,
-        "base": str(base or ""),
+        "base": str(b or ""),
         "model": str(pick.get("id") or pick.get("model_key") or want),
         "context": ctx,
         "loaded": loaded,
         "max": mx,
     }
+
+
+def _probe_ollama_context(b: str, root: str, model: str, api_key: str,
+                           timeout: float) -> dict:
+    code, obj = _probe_json(root + "/api/tags", key=api_key, timeout=timeout)
+    if code != 200 or not isinstance(obj, dict):
+        return {"ok": False, "detail": f"HTTP {code}" if code else "no response"}
+    names = [str(m.get("name") or m.get("model") or "")
+             for m in (obj.get("models") or []) if isinstance(m, dict)]
+    names = [n for n in names if n]
+    want = str(model or "").strip()
+    pick = want if (want and want in names) else (names[0] if names else "")
+    if not pick:
+        return {"ok": False, "detail": "no models"}
+    st, info = _probe_json(root + "/api/show", method="POST",
+                           payload={"name": pick}, key=api_key, timeout=timeout)
+    if st != 200 or not isinstance(info, dict):
+        return {"ok": False, "detail": f"HTTP {st}" if st else "no response"}
+    ctx = 0
+    mi = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
+    for k, v in mi.items():
+        if str(k).lower().endswith(".context_length") or str(k).lower() == "context_length":
+            try:
+                ctx = max(ctx, int(v))
+            except (TypeError, ValueError):
+                pass
+    if ctx <= 0:
+        params = str(info.get("parameters") or "")
+        m = re.search(r"(?m)^\s*num_ctx\s+(\d+)", params)
+        if m:
+            ctx = int(m.group(1))
+    if ctx <= 0:
+        return {"ok": False, "detail": "no context length"}
+    return {"ok": True, "base": b, "model": pick, "context": ctx,
+            "loaded": ctx, "max": ctx}
+
+
+def _probe_llamacpp_context(b: str, root: str, model: str, api_key: str,
+                             timeout: float) -> dict:
+    code, obj = _probe_json(root + "/props", key=api_key, timeout=timeout)
+    if code != 200 or not isinstance(obj, dict):
+        return {"ok": False, "detail": f"HTTP {code}" if code else "no response"}
+    ctx = 0
+    for src in (obj.get("default_generation_settings"),
+                obj.get("generation_settings"), obj):
+        if not isinstance(src, dict):
+            continue
+        for k in ("n_ctx", "context_length", "max_context_length"):
+            try:
+                ctx = max(ctx, int(src.get(k) or 0))
+            except (TypeError, ValueError):
+                pass
+    if ctx <= 0:
+        return {"ok": False, "detail": "no context length"}
+    picked = str(obj.get("model_path") or obj.get("model_alias") or model or "llama.cpp")
+    return {"ok": True, "base": b, "model": picked, "context": ctx,
+            "loaded": ctx, "max": ctx}
+
+
+def _probe_openai_context(b: str, root: str, model: str, api_key: str,
+                          timeout: float) -> dict:
+    u = urllib.parse.urlsplit(b)
+    api_base = b.rstrip("/")
+    if not api_base.endswith("/v1"):
+        api_base += "/v1"
+    code, obj = _probe_json(api_base + "/models", key=api_key, timeout=timeout)
+    if code != 200 or not isinstance(obj, dict):
+        return {"ok": False, "detail": f"HTTP {code}" if code else "no response"}
+    rows = [m for m in (obj.get("data") or []) if isinstance(m, dict)]
+    want = str(model or "").strip()
+    pick = None
+    if want:
+        for m in rows:
+            if str(m.get("id") or "") == want:
+                pick = m
+                break
+    if pick is None:
+        pick = rows[0] if len(rows) == 1 else None
+    if pick is None:
+        return {"ok": False, "detail": "model not found"}
+    ctx = 0
+    for k in ("max_model_len", "context_length", "max_context_length",
+              "loaded_context_length"):
+        try:
+            ctx = max(ctx, int(pick.get(k) or 0))
+        except (TypeError, ValueError):
+            pass
+    if ctx <= 0:
+        return {"ok": False, "detail": "no context length"}
+    return {"ok": True, "base": b,
+            "model": str(pick.get("id") or want), "context": ctx,
+            "loaded": 0, "max": ctx}
 
 
 def _lms_models() -> list[str]:
@@ -1158,21 +1464,55 @@ def _lms_models() -> list[str]:
 
 
 def loaded_models(vals: dict) -> list[str]:
-    """当前真正驻留内存的模型：LM Studio 用 lms ps，ComfyUI 无稳定接口则返回空。"""
-    def _run() -> tuple[str, ...]:
-        lms = _lms_bin()
-        if not lms:
-            return ()
-        try:
-            raw = subprocess.check_output([lms, "ps", "--json"], timeout=4,
-                                          stderr=subprocess.DEVNULL).decode().strip()
-            obj = json.loads(raw or "[]")
-            return tuple(str(x.get("identifier") or x.get("modelKey") or x)
-                         for x in obj if isinstance(x, dict))
-        except Exception:
-            return ()
+    """当前真正驻留内存的模型：LM Studio / Ollama / llama.cpp / vLLM 原生接口优先。"""
+    provider = _llm_provider(vals)
+    base = str((vals or {}).get("LOCAL_BASE_URL") or "http://127.0.0.1:1235/v1")
+    try:
+        origin, hp = _base_of(base)
+    except Exception:
+        origin, hp = "", ""
 
-    return list(_cached("lms_ps", _run, ttl=4.0))
+    def _run() -> tuple[str, ...]:
+        if provider == "ollama":
+            out = _ollama_loaded(origin)
+            if out:
+                return tuple(out)
+        lms = _lms_bin() if provider == "lmstudio" else ""
+        if lms:
+            try:
+                raw = subprocess.check_output([lms, "ps", "--json"], timeout=4,
+                                              stderr=subprocess.DEVNULL).decode().strip()
+                obj = json.loads(raw or "[]")
+                out = [str(x.get("identifier") or x.get("modelKey") or x)
+                       for x in obj if isinstance(x, dict)]
+                if out:
+                    return tuple(out)
+            except Exception as e:
+                error_log.swallow("backends.loaded_models.lms", e)
+        # LM Studio HTTP fallback / 其它 OpenAI 兼容服务：仅当端口确实在监听
+        try:
+            host, _, port_s = hp.partition(":")
+            if origin and _port_open(host, int(port_s or 0), timeout=0.3):
+                if provider == "lmstudio":
+                    code, obj = _probe_json(origin + "/api/v0/models", timeout=1.0)
+                    if code == 200 and isinstance(obj, dict):
+                        out = [str(m.get("id") or m.get("model_key") or "")
+                               for m in (obj.get("data") or [])
+                               if isinstance(m, dict)
+                               and str(m.get("state") or "").lower() == "loaded"]
+                        return tuple(x for x in out if x)
+                if provider in ("llamacpp", "vllm", "openai"):
+                    api = origin + "/v1/models"
+                    code, obj = _probe_json(api, timeout=1.0)
+                    if code == 200 and isinstance(obj, dict):
+                        out = [str(m.get("id") or "") for m in (obj.get("data") or [])
+                               if isinstance(m, dict)]
+                        return tuple(x for x in out if x)
+        except Exception as e:
+            error_log.swallow("backends.loaded_models.http", e)
+        return ()
+
+    return list(_cached(f"loaded|{provider}|{base}", _run, ttl=4.0))
 
 
 # ---------------------------------------------------------------- control
@@ -1317,6 +1657,48 @@ def free_comfy(vals: dict) -> dict:
 
 
 # ---------------------------------------------------------------- sleep / wake
+def free_llm(vals: dict) -> dict:
+    """释放本地模型服务里驻留的模型：LM Studio（lms unload / 自定义命令）与 Ollama（keep_alive=0）。"""
+    provider = _llm_provider(vals)
+    if provider == "lmstudio":
+        cmd = _unload_cmd(vals)
+        if not cmd:
+            return {"ok": False, "error": "no_unload_command"}
+        try:
+            proc = subprocess.run(cmd, timeout=45, capture_output=True)
+            return {"ok": proc.returncode == 0, "cmd": cmd,
+                    "output": (decode_output(proc.stdout) + decode_output(proc.stderr))[-300:]}
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:160]}"}
+    if provider == "ollama":
+        base = str(vals.get("LOCAL_BASE_URL") or "http://127.0.0.1:11434/v1")
+        origin, _ = _base_of(base)
+        names = _ollama_loaded(origin)
+        if not names:
+            return {"ok": True, "released": []}
+        done: list[str] = []
+        for nm in names:
+            code, _obj = _probe_json(origin + "/api/generate", method="POST",
+                                     payload={"model": nm, "keep_alive": 0},
+                                     timeout=10)
+            if code == 200:
+                done.append(nm)
+            else:
+                return {"ok": False, "released": done,
+                        "error": f"HTTP {code} unloading {nm}"}
+        return {"ok": True, "released": done}
+    return {"ok": False, "error": "free_not_supported"}
+
+
+def free_backend(vals: dict, name: str) -> dict:
+    nm = str(name or "comfyui").strip().lower()
+    if nm == "comfyui":
+        return free_comfy(vals)
+    if nm == "llm":
+        return free_llm(vals)
+    return {"ok": False, "error": "free_not_supported"}
+
+
 def state_path(ws: Path) -> Path:
     return Path(ws) / STATE_NAME
 

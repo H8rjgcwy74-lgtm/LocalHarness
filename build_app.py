@@ -70,7 +70,7 @@ HIDDEN_IMPORTS = [
     "cache_cleanup", "session_files", "mcp_client", "mcp_manager",
     "backends", "backend_guide", "single_instance", "dsh_plugin_manager",
     "poison_guard", "hooks", "app_meta", "app_cleanup", "updater",
-    "media_gen", "ui_prefs", "tts",
+    "media_gen", "ui_prefs", "tts", "websockets",
 ]
 
 
